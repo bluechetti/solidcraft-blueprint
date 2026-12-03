@@ -51,7 +51,8 @@ pub fn analytic_distance(s: &brep::Surface, p: P3) -> Option<f64> {
         S::Spline { .. }
         | S::RationalSpline { .. }
         | S::PlacedRevolution { .. }
-        | S::Blend { .. } => return None,
+        | S::Blend { .. }
+        | S::Sweep { .. } => return None,
     };
     d.is_finite().then_some(d)
 }

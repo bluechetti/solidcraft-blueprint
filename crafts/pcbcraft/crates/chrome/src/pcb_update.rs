@@ -152,13 +152,11 @@ pub fn report(ui: &mut Ui, messages: &[&Message], filters: &mut Filters, trailin
     let warnings = messages.iter().filter(|m| m.kind == Kind::Warning).count();
     ui.strong("Changes to Be Applied");
     let height = (ui.available_height() - t.control_height * (if trailing_actions { 6. } else { 3. }) - t.space_8 * 4.).max(t.control_height * 2.);
-    kit::report_list(ui, "pcb_update_report", height, |ui| {
-        ui.set_min_height(height);
-        let mut visible = false;
+    let columns = [kit::Column::new("Message", 1.0).flex()];
+    kit::report_list(ui, "pcb_update_report", height, &columns, "No messages match the selected filters.", |ui, table| {
         for (index, message) in messages.iter().enumerate().filter(|(_, m)| filters.includes(m.kind)) {
-            visible = true;
-            ui.push_id(index, |ui| {
-                ui.horizontal_wrapped(|ui| {
+            table.row(ui, &index.to_string(), false, |row| {
+                row.cell(|ui| {
                     let color = match message.kind {
                         Kind::Error => t.error,
                         Kind::Warning => ui.visuals().warn_fg_color,
@@ -173,7 +171,7 @@ pub fn report(ui: &mut Ui, messages: &[&Message], filters: &mut Filters, trailin
                             action.probe = Some(index);
                         }
                     } else {
-                        ui.add(egui::Label::new(text).wrap());
+                        ui.add(egui::Label::new(text).truncate());
                     }
                     if let Some(label) = &message.action {
                         let response = ui.add_enabled_ui(current, |ui| kit::button(ui, label, kit::Button::Normal)).inner;
@@ -184,9 +182,6 @@ pub fn report(ui: &mut Ui, messages: &[&Message], filters: &mut Filters, trailin
                     }
                 });
             });
-        }
-        if !visible {
-            ui.label("No messages match the selected filters.");
         }
     });
     ui.label(format!("Total warnings: {warnings}, errors: {errors}."));

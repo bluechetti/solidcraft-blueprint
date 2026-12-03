@@ -3401,7 +3401,12 @@ impl eframe::App for PcbApp {
     /// A painted pass services timers after explicit actions such as Open have run.
     #[cfg(not(target_arch = "wasm32"))]
     fn logic(&mut self, ctx: &egui::Context, frame: &mut Frame) {
-        if frame.is_logic_only() {
+        // Inside SolidCraft every pass paints, so the painted pass services the timers.
+        #[cfg(feature = "standalone-window")]
+        let logic_only = frame.is_logic_only();
+        #[cfg(not(feature = "standalone-window"))]
+        let logic_only = { let _ = frame; false };
+        if logic_only {
             let now = self.autosave.now();
             self.native_project_tick(ctx, now);
         }
@@ -3413,7 +3418,7 @@ impl eframe::App for PcbApp {
         let before = self.preferences;
         let previous_libraries = self.library_preferences.clone();
         self.frame_inner(ui, !IN_BROWSER);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "standalone-window"))]
         if !self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {
             // Release the native surface after the frame; surviving host/window IDs stay put.
             frame.retire_root_window();

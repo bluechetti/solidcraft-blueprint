@@ -44,7 +44,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 
 # The JS engine - one in the tree (M5.3 F): the post's sandbox (post/js.rs)
 # and the job-script host (app/script) run the same hard-pinned boa.
-boa_engine = "0.21.1"
+boa_engine = "0.22.0" # BluePrint: 0.22 so its icu 2.3 matches SolidCraft's Python engine (monty)
 
 # Cancellable AI HTTP requests (#1945): rustls with ring, no system TLS.
 # MIT OR Apache-2.0. Proxy discovery and redirects are disabled in the client.

@@ -1,0 +1,17 @@
+[package]
+name = "blueprint-crafts"
+description = "SolidCraft: BluePrint Edition: the Crafts (CAM, PCB, simulation, import) linked into one app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+camcraft-app = { path = "../../crafts/camcraft/crates/app" }
+pcbcraft-app = { path = "../../crafts/pcbcraft/crates/app" }
+fieldcraft-ui-egui = { path = "../../crafts/fieldcraft/crates/ui-egui" }
+dutchman-solidcraft = { path = "../../crafts/dutchman/crates/dutchman-solidcraft" }
+
+[lints]
+workspace = true

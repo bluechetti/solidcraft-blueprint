@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "crates/kernel/services", "apps/*", "crates/workspace-hack", "xtask"]
 # Third-party code kept with local fixes (vendor/), and the vendored SolidCore kernel (solidcore/);
 # neither is linted as ours. See CONTRIBUTING.md, "How the code is laid out".
-exclude = ["solidcore", "vendor"]
+exclude = ["solidcore", "vendor", "crafts"]
 
 [workspace.package]
 version = "0.54.0"
@@ -345,3 +345,122 @@ winit = { path = "vendor/winit" }
 [profile.mutants]
 inherits = "ci"
 incremental = true
+
+# BluePrint Edition: the Crafts under crafts/ pull SolidCraft's egui, winit and solidcore from git.
+# Point them at this tree so the whole app has one kernel and one UI stack.
+[patch."https://github.com/tangency-labs/solidcraft"]
+ecolor = { path = "vendor/egui/crates/ecolor" }
+eframe = { path = "vendor/egui/crates/eframe" }
+egui = { path = "vendor/egui/crates/egui" }
+egui-wgpu = { path = "vendor/egui/crates/egui-wgpu" }
+egui-winit = { path = "vendor/egui/crates/egui-winit" }
+egui_glow = { path = "vendor/egui/crates/egui_glow" }
+emath = { path = "vendor/egui/crates/emath" }
+epaint = { path = "vendor/egui/crates/epaint" }
+epaint_default_fonts = { path = "vendor/egui/crates/epaint_default_fonts" }
+winit = { path = "vendor/winit" }
+solidcore = { path = "solidcore/crates/solidcore" }
+solidcore-convert = { path = "solidcore/crates/solidcore-convert" }
+solidcore-ops = { path = "solidcore/crates/solidcore-ops" }
+solidcore-record = { path = "solidcore/crates/solidcore-record" }
+solidcore-step = { path = "solidcore/crates/solidcore-step" }
+solidcore-tess = { path = "solidcore/crates/solidcore-tess" }
+# Every other SolidCraft crate the Crafts reach for, at whatever revision they pinned.
+cad-values = { path = "solidcore/crates/cad-values" }
+craft-plugin = { path = "crates/craft-plugin" }
+solidcore-cadir = { path = "solidcore/crates/solidcore-cadir" }
+solidcraft-cadmpeg = { path = "crates/cadmpeg" }
+solidcraft-color = { path = "crates/color" }
+solidcraft-control = { path = "crates/control" }
+solidcraft-derive = { path = "crates/derive" }
+solidcraft-develop = { path = "crates/develop" }
+solidcraft-doc = { path = "crates/doc" }
+solidcraft-dynamics = { path = "crates/dynamics" }
+solidcraft-engine = { path = "crates/engine" }
+solidcraft-format = { path = "crates/format" }
+solidcraft-geom = { path = "crates/geom" }
+solidcraft-gpu = { path = "crates/gpu" }
+solidcraft-icon-svg = { path = "crates/icon-svg" }
+solidcraft-io = { path = "crates/io" }
+solidcraft-kernel = { path = "crates/kernel" }
+solidcraft-kernel-api = { path = "crates/kernel-api" }
+solidcraft-kernel-services = { path = "crates/kernel/services" }
+solidcraft-look = { path = "crates/look" }
+solidcraft-panel-layout = { path = "crates/panel-layout" }
+solidcraft-profile = { path = "crates/profile" }
+solidcraft-render = { path = "crates/render" }
+solidcraft-sketch = { path = "crates/sketch" }
+solidcraft-smlib = { path = "crates/smlib" }
+solidcraft-space-mouse = { path = "crates/space-mouse" }
+solidcraft-theme = { path = "crates/theme" }
+solidcraft-ui-kit = { path = "crates/ui-kit" }
+solidcraft-ui-registry = { path = "crates/ui-registry" }
+solidcraft-ui-text = { path = "crates/ui-text" }
+solidcraft-viewport = { path = "crates/viewport" }
+solidcraft-viewport-egui = { path = "crates/viewport-egui" }
+solidcraft-viewport-gpu = { path = "crates/viewport-gpu" }
+solidcraft-views = { path = "crates/views" }
+solidcraft-window-gpu = { path = "crates/window-gpu" }
+
+# PCBCraft spells the same repository with .git, which Cargo treats as its own source.
+[patch."https://github.com/tangency-labs/solidcraft.git"]
+ecolor = { path = "vendor/egui/crates/ecolor" }
+eframe = { path = "vendor/egui/crates/eframe" }
+egui = { path = "vendor/egui/crates/egui" }
+egui-wgpu = { path = "vendor/egui/crates/egui-wgpu" }
+egui-winit = { path = "vendor/egui/crates/egui-winit" }
+egui_glow = { path = "vendor/egui/crates/egui_glow" }
+emath = { path = "vendor/egui/crates/emath" }
+epaint = { path = "vendor/egui/crates/epaint" }
+epaint_default_fonts = { path = "vendor/egui/crates/epaint_default_fonts" }
+winit = { path = "vendor/winit" }
+solidcore = { path = "solidcore/crates/solidcore" }
+solidcore-convert = { path = "solidcore/crates/solidcore-convert" }
+solidcore-ops = { path = "solidcore/crates/solidcore-ops" }
+solidcore-record = { path = "solidcore/crates/solidcore-record" }
+solidcore-step = { path = "solidcore/crates/solidcore-step" }
+solidcore-tess = { path = "solidcore/crates/solidcore-tess" }
+cad-values = { path = "solidcore/crates/cad-values" }
+craft-plugin = { path = "crates/craft-plugin" }
+solidcore-cadir = { path = "solidcore/crates/solidcore-cadir" }
+solidcraft-cadmpeg = { path = "crates/cadmpeg" }
+solidcraft-color = { path = "crates/color" }
+solidcraft-control = { path = "crates/control" }
+solidcraft-derive = { path = "crates/derive" }
+solidcraft-develop = { path = "crates/develop" }
+solidcraft-doc = { path = "crates/doc" }
+solidcraft-dynamics = { path = "crates/dynamics" }
+solidcraft-engine = { path = "crates/engine" }
+solidcraft-format = { path = "crates/format" }
+solidcraft-geom = { path = "crates/geom" }
+solidcraft-gpu = { path = "crates/gpu" }
+solidcraft-icon-svg = { path = "crates/icon-svg" }
+solidcraft-io = { path = "crates/io" }
+solidcraft-kernel = { path = "crates/kernel" }
+solidcraft-kernel-api = { path = "crates/kernel-api" }
+solidcraft-kernel-services = { path = "crates/kernel/services" }
+solidcraft-look = { path = "crates/look" }
+solidcraft-panel-layout = { path = "crates/panel-layout" }
+solidcraft-profile = { path = "crates/profile" }
+solidcraft-render = { path = "crates/render" }
+solidcraft-sketch = { path = "crates/sketch" }
+solidcraft-smlib = { path = "crates/smlib" }
+solidcraft-space-mouse = { path = "crates/space-mouse" }
+solidcraft-theme = { path = "crates/theme" }
+solidcraft-ui-kit = { path = "crates/ui-kit" }
+solidcraft-ui-registry = { path = "crates/ui-registry" }
+solidcraft-ui-text = { path = "crates/ui-text" }
+solidcraft-viewport = { path = "crates/viewport" }
+solidcraft-viewport-egui = { path = "crates/viewport-egui" }
+solidcraft-viewport-gpu = { path = "crates/viewport-gpu" }
+solidcraft-views = { path = "crates/views" }
+solidcraft-window-gpu = { path = "crates/window-gpu" }
+
+# CamCraft builds on its own solidcore fork; BluePrint gives it the in-tree kernel like the rest.
+[patch."https://github.com/NeoTech/solidcore"]
+solidcore = { path = "solidcore/crates/solidcore" }
+solidcore-convert = { path = "solidcore/crates/solidcore-convert" }
+solidcore-ops = { path = "solidcore/crates/solidcore-ops" }
+solidcore-record = { path = "solidcore/crates/solidcore-record" }
+solidcore-step = { path = "solidcore/crates/solidcore-step" }
+solidcore-tess = { path = "solidcore/crates/solidcore-tess" }

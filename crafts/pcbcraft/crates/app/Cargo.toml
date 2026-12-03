@@ -11,6 +11,10 @@ publish.workspace = true
 workspace = true
 
 [features]
+# On in the PCBCraft binaries, which build against PCBCraft's patched eframe (vendor/eframe/PATCH.md):
+# logic-only passes and retiring the native root window. Off when PCBCraft runs inside SolidCraft:
+# BluePrint Edition, where the root window is SolidCraft's and its eframe has neither.
+standalone-window = []
 performance-harness = ["dep:sha2", "dep:web-sys"]
 
 [[example]]

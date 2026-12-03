@@ -1125,7 +1125,7 @@ pub fn ribbon_group_with_popups(
     let mut clip = ui.clip_rect();
     clip.max.x = clip.max.x.min(content_left + content_width - 0.5);
     group_ui.set_clip_rect(clip);
-    let output = shared::show(&mut group_ui, &row, shared_rect, &mut |_, _| false);
+    let output = shared::show(&mut group_ui, &row, shared_rect, &mut |_| None);
     let mut picked = output.actions.iter().find_map(|action| match action {
         shared::Action::Run { id, .. } => tools.iter().position(|tool| tool.description == id),
         _ => None,

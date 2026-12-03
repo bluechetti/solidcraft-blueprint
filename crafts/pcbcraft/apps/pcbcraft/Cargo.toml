@@ -11,7 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-pcbcraft-app = { workspace = true }
+pcbcraft-app = { workspace = true, features = ["standalone-window"] }
 eframe = { workspace = true }
 
 [dev-dependencies]
