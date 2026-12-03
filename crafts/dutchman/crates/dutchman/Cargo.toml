@@ -1,0 +1,84 @@
+[package]
+name = "dutchman"
+description = "Ferries CAD designs between formats: decodes native design files into open, editable models (early development)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+build = "build.rs"
+keywords = ["cad", "converter", "step", "3d"]
+categories = ["command-line-utilities", "parser-implementations"]
+
+[[bin]]
+name = "dutchman"
+path = "src/main.rs"
+
+[[bin]]
+name = "dutchman-mcp"
+path = "src/bin/dutchman-mcp.rs"
+
+[features]
+# Thread-local rollout scopes for acceptance tests.
+test-support = []
+default = ["freecad", "pilot"]
+pilot = ["dep:dutchman-pilot"]
+# FreeCAD documents (.FCStd); see dutchman-core's feature of the same name.
+freecad = ["dutchman-core/freecad"]
+
+[dependencies]
+log = "0.4"
+dutchman-telemetry = { path = "../dutchman-telemetry" }
+base64 = "0.23"
+httpdate = "1"
+ring = "0.17"
+url = "2"
+flate2 = "1"
+rpassword = "7"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+ctrlc = { version = "3.5", features = ["termination"] }
+tempfile.workspace = true
+aho-corasick.workspace = true
+clap = { workspace = true, features = ["suggestions"] }
+dutchman-launcher.workspace = true
+dutchman-serve = { path = "../dutchman-serve" }
+dutchman-core = { workspace = true, features = ["formats"] }
+dutchman-dxf.workspace = true
+dutchman-freecad.workspace = true
+dutchman-solidworks.workspace = true
+dutchman-pilot = { workspace = true, optional = true }
+dutchman-solidcraft = { workspace = true, features = ["onshape"] }
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.5", features = ["fs", "process"] }
+
+# The Onshape API keys go in the system credential store (MIT OR Apache-2.0).
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Existing locked Foundation bindings: MIT, MSRV 1.71; safe NSFileManager API.
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSURL"] }
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+sysinfo.workspace = true
+
+[dev-dependencies]
+cadmpeg-ir = { workspace = true }
+cadmpeg-registry.workspace = true
+log = "0.4"
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

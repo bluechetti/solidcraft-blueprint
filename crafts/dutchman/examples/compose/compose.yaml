@@ -1,0 +1,50 @@
+# One address for SolidCraft, Dutchman Web, and a watched shared folder.
+services:
+  proxy:
+    image: caddy:2.10
+    ports:
+      - "${PORT:-8080}:80"
+      # For HTTPS, publish port 80 above as 80:80 and enable this:
+      # - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    restart: unless-stopped
+
+  solidcraft:
+    # Web SolidCraft 0.24.0 or newer opens Dutchman's results on the same origin.
+    image: ghcr.io/tangency-labs/solidcraft-web:latest
+    restart: unless-stopped
+
+  dutchman:
+    # The -solidcraft image includes the checker, so converted histories are checked.
+    image: ghcr.io/dutchman-cad/dutchman:latest-solidcraft
+    entrypoint: ["dutchman-web"]
+    command: ["--base-path", "/dutchman", "--output-dir", "/designs/Converted", "--solidcraft", "/"]
+    environment:
+      DUTCHMAN_WEB_PASSWORD: ${DUTCHMAN_WEB_PASSWORD:?set a password}
+      # Optional if another proxy changes Host; use the browser's exact origin.
+      DUTCHMAN_WEB_PUBLIC_ORIGIN: ${DUTCHMAN_WEB_PUBLIC_ORIGIN:-}
+    user: "${UID:-1000}:${GID:-1000}"
+    volumes:
+      - ${DESIGNS:-./designs}:/designs
+    # One file may hold up to 8 GB (--max-memory); keep room for that.
+    # Lower --runs, --jobs, or --max-memory for this limit; see README.md.
+    mem_limit: 10g
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  watch:
+    image: ghcr.io/dutchman-cad/dutchman:latest
+    entrypoint: ["dutchman"]
+    command: ["watch", "/designs/Inbox", "--out-dir", "/designs/Converted"]
+    user: "${UID:-1000}:${GID:-1000}"
+    volumes:
+      - ${DESIGNS:-./designs}:/designs
+    # The same per-file memory limit applies to watched conversions.
+    mem_limit: 10g
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+volumes:
+  caddy_data:

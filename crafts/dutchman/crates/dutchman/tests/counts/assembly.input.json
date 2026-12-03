@@ -1,0 +1,26 @@
+{
+  "results": [
+    {
+      "ok": true,
+      "input": {
+        "format": "inventor_assembly",
+        "path": "/private/assembly.iam"
+      },
+      "source_version": "25.2.1",
+      "assembly": {
+        "parts": 2
+      },
+      "verification": {
+        "status": "partial"
+      },
+      "elapsed_ms": 60000
+    },
+    {
+      "ok": false,
+      "input": {
+        "format": "unknown-secret-format"
+      },
+      "elapsed_ms": 3600000
+    }
+  ]
+}

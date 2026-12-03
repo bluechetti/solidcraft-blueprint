@@ -1,0 +1,201 @@
+{
+  "appearances": {
+    "bodies": {
+      "unit cube": {
+        "color": [
+          204,
+          51,
+          26
+        ],
+        "name": "#cc331a",
+        "opacity": 1.0
+      }
+    }
+  },
+  "features": [
+    {
+      "id": 1,
+      "name": "Base sketch",
+      "plane": {
+        "name": "XY",
+        "type": "origin"
+      },
+      "sketch": {
+        "constraints": [
+          {
+            "id": "k1",
+            "l": 0,
+            "type": "horizontal"
+          },
+          {
+            "id": "k2",
+            "l": 1,
+            "type": "vertical"
+          },
+          {
+            "a": 0,
+            "b": 3,
+            "id": "k3",
+            "type": "perpendicular"
+          },
+          {
+            "a": 0,
+            "b": 1,
+            "id": "k4",
+            "type": "equal"
+          },
+          {
+            "id": "k5",
+            "l": 0,
+            "param": "side",
+            "type": "length",
+            "value": 10.0
+          },
+          {
+            "id": "k6",
+            "l": 2,
+            "type": "horizontal"
+          },
+          {
+            "id": "k7",
+            "l": 3,
+            "type": "vertical"
+          },
+          {
+            "id": "k8",
+            "p": 1,
+            "q": 0,
+            "type": "coincident"
+          }
+        ],
+        "curves": [
+          {
+            "a": 1,
+            "b": 2,
+            "construction": false,
+            "id": "l1",
+            "type": "line"
+          },
+          {
+            "a": 2,
+            "b": 3,
+            "construction": false,
+            "id": "l2",
+            "type": "line"
+          },
+          {
+            "a": 3,
+            "b": 4,
+            "construction": false,
+            "id": "l3",
+            "type": "line"
+          },
+          {
+            "a": 4,
+            "b": 1,
+            "construction": false,
+            "id": "l4",
+            "type": "line"
+          }
+        ],
+        "points": [
+          {
+            "fixed": true,
+            "id": "origin",
+            "pos": [
+              0.0,
+              0.0
+            ]
+          },
+          {
+            "fixed": false,
+            "id": "p1",
+            "pos": [
+              0.0,
+              0.0
+            ]
+          },
+          {
+            "fixed": false,
+            "id": "p2",
+            "pos": [
+              10.0,
+              0.0
+            ]
+          },
+          {
+            "fixed": false,
+            "id": "p3",
+            "pos": [
+              10.0,
+              10.0
+            ]
+          },
+          {
+            "fixed": false,
+            "id": "p4",
+            "pos": [
+              0.0,
+              10.0
+            ]
+          }
+        ]
+      },
+      "suppressed": false,
+      "type": "sketch"
+    },
+    {
+      "body_names": [
+        "unit cube"
+      ],
+      "extent": {
+        "direction": "positive",
+        "distance": "10 mm"
+      },
+      "id": 2,
+      "name": "Block",
+      "operation": "new_body",
+      "profiles": {
+        "loops": [
+          [
+            "l1",
+            "l2",
+            "l3",
+            "l4"
+          ]
+        ],
+        "type": "curves"
+      },
+      "sketch": 1,
+      "suppressed": false,
+      "type": "extrude"
+    },
+    {
+      "file": "cube.f3d",
+      "id": 3,
+      "name": "Original geometry (imported)",
+      "step": "",
+      "step_blob": "blobs/<sha256>.step",
+      "suppressed": true,
+      "type": "import"
+    }
+  ],
+  "format": "solidcraft/23",
+  "name": "cube",
+  "next_id": 4,
+  "params": [
+    {
+      "expr": "10 mm",
+      "model": true,
+      "name": "d1",
+      "unit": "mm"
+    },
+    {
+      "expr": "10 mm",
+      "model": true,
+      "name": "side",
+      "unit": "mm"
+    }
+  ],
+  "units": "mm"
+}

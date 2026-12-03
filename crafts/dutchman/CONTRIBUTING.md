@@ -1,0 +1,356 @@
+# Contributing to Dutchman
+
+Thank you for helping. Dutchman converts native CAD files into SolidCraft designs; reading the
+native files is done by [cadmpeg](https://github.com/cadmpeg/cadmpeg). Bug reports, small
+synthetic test files and pull requests are all welcome.
+
+## Where to start
+
+Open a pull request when you're ready. For a bigger change, a short comment on the issue first
+helps avoid two people building the same thing; it isn't a reservation.
+
+Pick a CAD program below, then an unchecked item on its parent issue, and open a pull
+request. Every issue labeled [help wanted](https://github.com/dutchman-cad/dutchman/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
+or [good first issue](https://github.com/dutchman-cad/dutchman/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+is open to anyone. Each issue states what is known, what is unknown, and how to verify the change
+with public CC0 files and their STEP exports, so you can hand it straight to an AI agent: start it
+with [AGENTS.md](AGENTS.md). Reading a native file belongs in
+[cadmpeg](https://github.com/cadmpeg/cadmpeg); its issues use the same format. Issues labeled
+`blocked` wait on a cadmpeg piece first; the issue says which.
+
+### Pick a CAD program
+
+Each program has one parent issue. Paste its block into your AI agent: it picks a sub-issue,
+and works it to a pull request.
+
+**SolidWorks** (`.sldprt`, `.sldasm`): [dutchman#866](https://github.com/dutchman-cad/dutchman/issues/866).
+cadmpeg already reads the geometry and the parts of an assembly; this is about feature history,
+holes, fillets, sweeps, lofts, sheet metal and mates.
+
+```
+Read https://github.com/dutchman-cad/dutchman/issues/866
+Pick one unchecked sub-issue that is not labeled blocked
+Clone https://github.com/dutchman-cad/dutchman
+Follow AGENTS.md and docs/agents/solidworks.md
+Open a pull request when the sub-issue's "How to verify" passes
+```
+
+**Solid Edge** (`.par`, `.psm`, `.asm`): [dutchman#840](https://github.com/dutchman-cad/dutchman/issues/840),
+reading first in [cadmpeg#1862](https://github.com/cadmpeg/cadmpeg/issues/1862). Most items wait
+on cadmpeg, so the cadmpeg side is the place to start.
+
+```
+Read https://github.com/dutchman-cad/dutchman/issues/840
+Pick one unchecked sub-issue that is not labeled blocked; if all are blocked, take the
+  open cadmpeg issue one of them depends on instead (its own block is at its top)
+Clone https://github.com/dutchman-cad/dutchman
+Follow AGENTS.md and docs/agents/solid-edge.md
+Open a pull request when the issue's "How to verify" passes
+```
+
+**Onshape** (`.onshape-bundle`): [dutchman#891](https://github.com/dutchman-cad/dutchman/issues/891).
+Dutchman fetches a Part Studio with your own API keys and converts it offline. Reading moves to
+[cadmpeg#1572](https://github.com/cadmpeg/cadmpeg/pull/1572) first; the fetch and docs items are
+open now.
+
+```
+Read https://github.com/dutchman-cad/dutchman/issues/891
+Pick one unchecked sub-issue that is not labeled blocked; if all are blocked, take the
+  open cadmpeg pull request or issue one of them depends on instead
+Clone https://github.com/dutchman-cad/dutchman
+Follow AGENTS.md and docs/agents/onshape.md
+Open a pull request when the issue's "How to verify" passes
+```
+
+**Everything else** (Fusion, Inventor, FreeCAD, CATIA, NX, Creo, Rhino): no parent issue
+yet. Start from a [file that didn't convert](https://github.com/dutchman-cad/dutchman/issues?q=is%3Aissue+is%3Aopen+label%3Aneeds-fixture)
+or the [help wanted](https://github.com/dutchman-cad/dutchman/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
+list, or ask in the [Discord](https://discord.gg/yTcseBEdeu) which program is next.
+
+## Reporting a problem
+
+Start with an anonymous report:
+
+```sh
+dutchman convert-all --out-dir converted --report-anon report-anon.json part.f3d
+```
+
+Replace `part.f3d` with your file or folder. Review `report-anon.json`, then open an issue
+with the cause, counts, and versions it records. Include the three required versions
+as described in [Report what you found](docs/testing-your-library.md#5-report-what-you-found).
+Ordinary logs, JSON output, and journals contain file names and paths; keep them, the report key, and the salt private.
+
+Keep the original design private. You may attach a small rebuilt reproduction if it
+reproduces and you are free to share it; follow the
+[minimum-reproduction guide](docs/minimum-reproduction.md). Never share the original or
+local-key.json. Do not share designs from your employer or customers, or models downloaded
+from libraries. See
+[Testing Dutchman on your library](docs/testing-your-library.md#5-report-what-you-found).
+
+Always report it here, on Dutchman, even when the report names cadmpeg or SolidCraft (an
+`upstream` field, or a `f3d/…`, `inventor/…` or `sldprt/…` loss code). Don't file it on cadmpeg
+or SolidCraft for the initial report: we work out where the fix belongs, take it upstream,
+and tell you here when a Dutchman release has it. To help with a fix, choose the
+[optional contribution tiers](docs/testing-your-library.md#want-to-go-further), using only
+synthetic files. [docs/triage.md](docs/triage.md) says how reports are handled.
+
+To test Dutchman on a whole library of your own without sharing a file, see
+[Testing Dutchman on your library](docs/testing-your-library.md) and its issue form.
+
+## Building and checking
+
+You need Rust 1.88 or newer.
+
+```sh
+cargo build --release
+```
+
+Before you open a pull request, run the checks CI runs (`.github/workflows/ci.yml`):
+
+```sh
+scripts/solidcraft-window.sh --print
+python3 scripts/check-version-gates.py --base HEAD
+python3 scripts/check-test-accept.py
+python3 -m unittest discover -s scripts/tests -v
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+Pull requests and merge groups run formatting, Linux Clippy and x86_64 tests (or the
+focused docs tests), release notes, changelog and version gates. Code merge groups also build
+the shared Linux CLI/server programs and run the small railcore and robot-arm placement checks.
+Pull requests also run Windows and macOS tests when they change tests, platform conditions,
+Cargo manifests or locks, filesystem, process or network code, or the Onshape, sharing,
+report submission or platform modules. History replay tests and writer version gates also
+select SolidCraft 0.18.2 round trips. Mock servers use `accept_blocking` from
+`crates/dutchman/tests/support/net.rs`; include that module by path in test targets.
+The helper bounds accepting by a deadline and restores blocking reads on every platform.
+
+Windows, macOS, ARM64, Rust 1.88, WebAssembly, SolidCraft round trips (including 0.18.2),
+Voron placements and Docker images run after merge on main, nightly, on tags and by hand.
+Platform-only breaks are caught on main right after merge instead of before.
+ARM CI links test programs with LLD and records link durations in the job summary.
+The required `ci-result` enforces the Linux set before merge and the full matrix elsewhere;
+unexpected skips fail it. A failing main check opens or updates one main CI issue, which closes
+when a newer main run is green. Reports follow the newest completed push run of this workflow;
+moving main ahead while a run is still running does not discard its result. Release tags must
+pass the full CI matrix on their exact commit before packaging or creating a release. To run
+everything on a branch before queueing,
+use `gh workflow run ci.yml --ref <branch>`; opt into release archives with `-f release-builds=true`.
+Packaging paths and the former `release-build` label do not start full builds on PRs.
+To run a round trip locally, put a SolidCraft release's `solidcraft-cli`
+where `SOLIDCRAFT_CLI` points:
+
+```sh
+SOLIDCRAFT_CLI=/path/to/solidcraft-cli cargo test -p dutchman-solidcraft --test history --test assembly
+```
+
+### Build Dutchman against a local cadmpeg
+
+The workspace `Cargo.toml` pins every cadmpeg crate it names directly (`cadmpeg-codec-f3d`,
+`cadmpeg-core`, `cadmpeg-ir` and `cadmpeg-registry`) to one cadmpeg Git revision.
+The tagged pin candidate temporarily uses the fork at
+`https://github.com/raykholo/cadmpeg`; see [the release pin policy](docs/releasing.md).
+To try a change in a cadmpeg checkout without pushing it, patch that source to your checkout.
+The `[patch]` header must match the Git URL in `Cargo.toml`: replace the upstream URL
+in the example below with the fork URL while using this candidate. Put this in
+`.cargo/config.toml` in the Dutchman checkout, with cadmpeg cloned beside it (change the
+paths if yours is elsewhere). Every cadmpeg crate in `Cargo.lock` needs a line, because the
+registry pulls in the codecs too:
+
+```toml
+[patch."https://github.com/cadmpeg/cadmpeg"]
+cadmpeg-asm = { path = "../cadmpeg/crates/cadmpeg-asm" }
+cadmpeg-codec-catia = { path = "../cadmpeg/crates/cadmpeg-codec-catia" }
+cadmpeg-codec-creo = { path = "../cadmpeg/crates/cadmpeg-codec-creo" }
+cadmpeg-codec-f3d = { path = "../cadmpeg/crates/cadmpeg-codec-f3d" }
+cadmpeg-codec-freecad = { path = "../cadmpeg/crates/cadmpeg-codec-freecad" }
+cadmpeg-codec-iges = { path = "../cadmpeg/crates/cadmpeg-codec-iges" }
+cadmpeg-codec-inventor = { path = "../cadmpeg/crates/cadmpeg-codec-inventor" }
+cadmpeg-codec-nx = { path = "../cadmpeg/crates/cadmpeg-codec-nx" }
+cadmpeg-codec-pvz = { path = "../cadmpeg/crates/cadmpeg-codec-pvz" }
+cadmpeg-codec-rhino = { path = "../cadmpeg/crates/cadmpeg-codec-rhino" }
+cadmpeg-codec-sat = { path = "../cadmpeg/crates/cadmpeg-codec-sat" }
+cadmpeg-codec-sldprt = { path = "../cadmpeg/crates/cadmpeg-codec-sldprt" }
+cadmpeg-codec-step = { path = "../cadmpeg/crates/cadmpeg-codec-step" }
+cadmpeg-container = { path = "../cadmpeg/crates/cadmpeg-container" }
+cadmpeg-core = { path = "../cadmpeg/crates/cadmpeg-core" }
+cadmpeg-ir = { path = "../cadmpeg/crates/cadmpeg-ir" }
+cadmpeg-measure = { path = "../cadmpeg/crates/cadmpeg-measure" }
+cadmpeg-parasolid = { path = "../cadmpeg/crates/cadmpeg-parasolid" }
+cadmpeg-protein = { path = "../cadmpeg/crates/cadmpeg-protein" }
+cadmpeg-registry = { path = "../cadmpeg/crates/cadmpeg-registry" }
+```
+
+Then build as usual (`cargo build -p dutchman`). The patch changes `Cargo.lock`, which now
+names the local paths. Keep both the `Cargo.lock` change and `.cargo/config.toml` out of
+your commits: do not stage them, or run
+`git update-index --assume-unchanged Cargo.lock .cargo/config.toml`
+(undo with `--no-assume-unchanged`) and `git checkout Cargo.lock` when you are done.
+
+To build against a commit of cadmpeg's `main` instead of a local checkout, run
+`scripts/use-cadmpeg-main.sh <cadmpeg commit sha>`. It moves every pin to that commit and
+updates `Cargo.lock`; do not commit what it changes either.
+
+### Check one file quickly
+
+A `--release` build takes a long time, and a plain debug build converts a large design too
+slowly to wait for. A debug build optimized enough (`opt-level = 2`, no debug information)
+converts one design in reasonable time, and it builds much faster than `--release`:
+
+```sh
+cargo build -p dutchman --config profile.dev.opt-level=2 --config profile.dev.debug=0
+target/debug/dutchman convert path/to/design.f3d --no-verify
+```
+
+Use `--release` for timings and for anything you report as a speed.
+
+### Use CI-built binaries instead of building locally
+
+Pull requests and pushes to main build the debug profile and run the tests, which is what
+checks them. The optimized programs (thin LTO, the same `dutchman`, `dutchman-mcp` and
+`dutchman-gui` a release ships) come from three places:
+
+- `main`: the nightly build, made every day from main and kept for 7 days. The script says which
+  commit and day it took.
+- a release candidate (`rc`, or a tag such as `v0.2.8-rc.1`): the full release build of a
+  candidate tag, kept for 30 days.
+- a pull request: its full build, started by hand with
+  `gh workflow run release-build.yml --ref my-branch`. A full CI dispatch also builds release
+  artifacts, under the CI run in Actions. Packaging changes and labels do not start builds on PRs.
+
+To try a change without building it:
+
+```sh
+scripts/fetch-ci-binary.sh main aarch64-apple-darwin /tmp/dutchman-main           # newest nightly of main
+scripts/fetch-ci-binary.sh 123 x86_64-unknown-linux-gnu /tmp/dutchman-pr-123      # pull request 123 (if it has a full build)
+scripts/fetch-ci-binary.sh v0.2.8-rc.1 x86_64-pc-windows-msvc /tmp/dutchman-rc    # a release candidate (or: rc)
+```
+
+The script needs the `gh` command, signed in, and prints the path of the unpacked `dutchman`.
+To fetch by hand: `gh run download <run> -n <artifact>`; a downloaded
+artifact has lost its executable bit, so `chmod +x` the programs.
+
+## Code style
+
+- **Never crash.** A damaged or unexpected file must come back as an error, never a panic.
+  The workspace lints deny `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!`,
+  `unreachable!` and slice indexing outside tests, and forbid `unsafe`. Use `Result`, `?`,
+  `get()` and checked arithmetic. Every call into cadmpeg is guarded against panics.
+- **Treat file contents as hostile.** Cap sizes and loop counts that come from a file.
+- **Messages are for people.** Say what happened and what to do next, plainly, in sentence
+  case. Say "not supported yet" for a gap in Dutchman or cadmpeg; don't call the user's file
+  corrupt or invalid. Use "convert", not "import", for what Dutchman does.
+- **JSON reports are stable.** Within a schema version (`dutchman.convert/1`), fields are only
+  added. A change that would break a reader needs a new version. Update
+  [docs/json.md](docs/json.md) with any field you add.
+- **Tests use synthetic files only.** See [Test files](#test-files).
+
+## Pull requests
+
+1. Fork the repository and branch from `main`.
+2. Keep each pull request to one topic, with tests for what changed.
+3. Update the docs it affects: [docs/guide.md](docs/guide.md) for commands and messages,
+   [docs/mcp.md](docs/mcp.md) for the MCP tools, [docs/json.md](docs/json.md) for report
+   fields, the format pages, and [skills/](skills/) when a tool or message the skill
+   describes changes. Desktop app text that is in the catalogs changes there; see
+   [docs/translations.md](docs/translations.md).
+4. Add a [changelog.d/](changelog.d/) fragment for the change; do not edit `CHANGELOG.md`.
+   Run `python3 scripts/changelog.py check` and `python3 scripts/changelog.py preview`.
+5. Open the pull request against `main` and make sure CI passes.
+
+A few things reviewers ask about most:
+
+- **Which version a change belongs to.** Better results on formats Dutchman already accepts, a newer
+  cadmpeg pin with no visible change of shape, bug fixes, wording, docs and performance go in a patch
+  release (`0.x.Y`). A new way in (a new format, source or module), a new command, option, setting or
+  app flow, any breaking change (CLI flags or exit codes, output file layout, the plugin manifest,
+  dropping a supported SolidCraft version) or a new newest SolidCraft minor goes in a minor release
+  (`0.X.0`), whose notes carry a "Breaking changes" section when there is one. The full rule is in
+  [docs/releasing.md](docs/releasing.md#choosing-the-version).
+- **SolidCraft versions.** Keep the 0.18.2 opens-in floor, its CI job and all existing writer checks.
+  Before starting, run `scripts/solidcraft-window.sh --print`: new work targets only newest plus releases
+  published in the last 14 days. Never back-port features or add gates older than that window;
+  flatten new features for older targets with a named reason, keeping the file opening.
+- **Keep the default output.** A new behavior that changes what an existing file converts to
+  (orientation, units, placement, names) is opt-in behind a flag, and the default output stays
+  the same. Change a golden file or a placement expectation only when the change means to, and
+  say why in the pull request.
+- **Checks compare with the source.** Blend proving, the partial-history body comparison and the
+  SolidCraft replay compare the written design with the source's coordinates, so a change that
+  transforms the whole output applies it only where the final file is written, after them.
+- **Land what works.** If your change needs an unmerged cadmpeg change, keep it as a draft until
+  cadmpeg merges it and Dutchman's pin includes it, then switch everything on in one pull
+  request. No commented-out code, ignored tests, or docs announcing what the build can't do yet.
+- **Big features land in small pieces on `main`.** Don't keep a feature on a long-lived branch: it
+  drifts from `main` and gets harder to merge each day. Land it as a series of small pull requests
+  behind a setting that is off by default and absent from the docs and the app's visible settings
+  until the feature is finished. The pull request that turns it on is the one that meets the
+  feature's "Done means" list, and it adds the docs and changelog fragment. A branch with unmerged
+  work older than 7 days is a problem to act on: land a piece of it, or close it.
+- **Measure numbers that drive decisions**, such as the memory and time estimates in
+  `crates/dutchman/src/choices.rs`, and put the measurements in the pull request.
+- **Changelog fragments are for users:** one to three short bullets on what they get. Detail
+  belongs in the docs.
+
+Write commit messages and pull request titles in the imperative, in sentence case, saying
+what changes for the user: "Map patterns of features", "Convert SolidWorks parts".
+
+## License
+
+Dutchman is licensed under the [Apache License, Version 2.0](LICENSE). By contributing, you
+agree that your contributions are licensed under the same terms (section 5 of the license).
+There is no separate contributor agreement or sign-off.
+
+## Clean-room rule
+
+Proprietary formats are decoded from public information and from files their owners made
+themselves, never from leaked or confidential material, decompiled programs, or someone
+else's private designs. Native decoding belongs in cadmpeg, not in Dutchman: reading any part
+of a native file's bytes (a zip member, a stream such as `BulkStream.dat`, a table) is
+decoding, and goes there.
+
+- Don't add code, test files or documentation that comes from another CAD program's source,
+  SDK samples or help, or from material under a confidentiality agreement.
+- Don't add third-party CAD files: no designs from model libraries, vendors, employers or
+  customers.
+- New test files are synthetic: built in code, or taken from cadmpeg's public test suite, with
+  their origin written down in `crates/dutchman-core/tests/fixtures/README.md`: the merged
+  cadmpeg commit and path a file was copied from, or how it was generated.
+- Tests for bugs found on private files use generic dimensions and synthetic geometry: never
+  copy a private design's numbers, names or shapes into a test.
+
+## Test files
+
+The files in [`crates/dutchman-core/tests/fixtures/`](crates/dutchman-core/tests/fixtures/)
+are synthetic inputs from cadmpeg's test suite, or generated with cadmpeg's own encoders;
+none is a real design. Their README records where each came from. Expected results are kept
+as golden files in `crates/dutchman-solidcraft/tests/golden/`.
+
+## Moving the cadmpeg pin
+
+Dutchman pins cadmpeg to one commit of its `main` (the `rev` in the workspace `Cargo.toml`).
+Move it after a batch of cadmpeg merges, never for one commit alone: run the tests, the
+SolidCraft round trip and the anonymous-report leak check first (docs/releasing.md).
+
+## Adding a format
+
+Dutchman never parses a native format itself. A new format starts in cadmpeg: once cadmpeg
+publishes a codec for it, Dutchman can convert it. Open the Dutchman pull request when the
+codec is merged into cadmpeg's `main` and the pin includes it, or keep it as a draft until then.
+
+1. Turn the codec on in the `cadmpeg-registry` features in the workspace `Cargo.toml`.
+2. Add the format to `Format` in `crates/dutchman-core/src/format.rs` (its id, extension,
+   name, family and `codec_id`), and to `ALL`. Format ids are part of the JSON reports, so
+   choose them once.
+3. Add its row to `dutchman formats` in `crates/dutchman/src/formats.rs`, saying plainly what
+   converts.
+4. Add a synthetic fixture with its provenance, and tests: decoding in
+   `crates/dutchman-core/tests/decode.rs`, the written design against a golden file in
+   `crates/dutchman-solidcraft/tests/end_to_end.rs`. The hostile-input test
+   (`crates/dutchman-solidcraft/tests/robustness.rs`) picks up every fixture in that folder
+   by itself. Add the fixture to the round-trip job's list in `.github/workflows/ci.yml`.
+5. Write `docs/<format>.md`: what converts, what does not yet, and which upstream gaps stand
+   in the way. List the new extension in the README, [docs/guide.md](docs/guide.md),
+   [docs/json.md](docs/json.md) (`input.format`) and the MCP tool descriptions.

@@ -1,0 +1,39 @@
+[package]
+name = "dutchman-solidcraft"
+description = "SolidCraft adapter for Dutchman: writes the neutral model as a .solidcraft design"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cadmpeg-ir.workspace = true
+# The STEP writer an Import keeps its geometry in.
+cadmpeg-registry = { workspace = true, features = ["step"] }
+dutchman-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+solidcraft-scad.workspace = true
+tempfile.workspace = true
+zip.workspace = true
+
+[features]
+# Reads a neutral design an Onshape feature references (`history/reference.rs`). That is a
+# whole `CadIr` parsed from JSON, which links cadmpeg-ir's serde `Deserialize` for the
+# value tree; only Onshape input produces such a reference, so a build without
+# dutchman-core's `onshape` feature (the SolidCraft plugin) leaves it out.
+onshape = []
+
+[dev-dependencies]
+dutchman-core = { workspace = true, features = ["formats", "freecad"] }
+tempfile.workspace = true
+cadmpeg-ir = { workspace = true }
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true

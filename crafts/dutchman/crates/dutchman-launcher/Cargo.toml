@@ -1,0 +1,15 @@
+[package]
+name = "dutchman-launcher"
+description = "Dispatch installed Dutchman CAD commands"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+semver = "1"
+serde_json.workspace = true
+
+[lints]
+workspace = true

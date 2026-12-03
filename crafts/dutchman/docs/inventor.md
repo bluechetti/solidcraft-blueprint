@@ -1,0 +1,215 @@
+# Inventor: what converts today, and what stands in the way
+
+Dutchman reads Inventor through cadmpeg's Inventor codec (cadmpeg-registry's
+`inventor` feature). Improvements to Inventor decoding land in cadmpeg and reach Dutchman
+when the pin is bumped. This page says what Dutchman makes of what that codec gives, and which
+upstream gaps keep Inventor history from replaying. It drives what is asked of cadmpeg next.
+
+State as of the cadmpeg commit Dutchman pins (`eeccf299ef`, fork stack dutchman-pin-2026-11-29b; see `Cargo.toml`).
+Fixed-spacing rectangular body patterns and more face operands now decode, and resolved
+split targets retain their earlier body producer for history mapping. Body patterns still
+need earlier mapped body names; feature-local body selections remain unsupported.
+
+## Parts (`.ipt`)
+
+| What the codec gives | What Dutchman does |
+|---|---|
+| The part B-rep, from one typed ACIS/ASM kernel carrier (verified for ACIS majors 217 and 218). | Converts it: restated as STEP, written as SolidCraft's import container, like Fusion. |
+| No geometry (empty or invalid carrier: blocking `geometry_not_transferred`). | Stops: "no geometry could be read". |
+| Parameters (closed scalar graphs, including ones whose stored unit type cadmpeg doesn't recognize), with their expression text (`Width / 2 + 5 mm`) and the parameters each one reads. | Mapped to SolidCraft parameters that keep the expression, so editing `Width` in SolidCraft drives every parameter that reads it. User parameters (`Width`) and the `d0`, `d1`, ... parameters Inventor makes for dimensions are both written, the second kind as model parameters. A sketch dimension and a blind extrude distance (one side, or each side of a two-sided extrude) stay driven by their parameter. Unitless numbers in an expression (`ul`) are written plain; an expression with a unit SolidCraft has no name for (`grad`), or with a function SolidCraft lacks, keeps the parameter's value and the report names why. A parameter with no stored expression text (its unit type is only read by record layout) keeps its value. |
+| Planar sketches: points, lines, circles, ellipses, polygons, with typed and native constraints. | Mapped, ellipses as whole ellipses; typed constraints mapped, native ones reported as not carried. The report names each constraint it drops by its position in the sketch and, for a dimension, its parameter (`#4 "d3"`). |
+| Periodic (closed) sketch B-splines, with a full knot vector and polynomial or equal-weight poles. | Mapped exactly by endpoint knot insertion into a clamped SolidCraft control spline. Nonuniform spacing and repeated interior knots become chains of exact spline pieces with shared endpoints, up to 200 pieces; uniform splines stay one spline. Unequal weights remain unsupported because SolidCraft control splines have no weights. |
+| Extrude, hole, constant-radius fillet, equal-distance chamfer, when every property, dimension and selection resolves. | Extrude: mapped when cadmpeg resolves its profile to sketch profiles or regions, blind, through all, or to a resolved plane parallel to the sketch before any body-building feature (including a placed work plane); resolved parallel planar faces on earlier named bodies also map. Native face selections, tilted terminating planes, vertex selections, and to-next-face ends are not mapped yet. Holes map where their placement resolves, drilled the way the hole points; constant-radius fillets and equal-setback chamfers map with proven feature input edge geometry (see guide.md). |
+| Resolved revolve with a sketch profile, axis, and fixed angle. | Maps full turns and one-sided partial solid sweeps when selected profile bounds prove the sweep side about the oriented axis; see [revolve coverage](guide.md). |
+| Mirror of features about a work plane. | Mapped as a SolidCraft mirror pattern of those features about that plane. |
+| Rectangular pattern of features with fixed spacing, in one or two directions. | Mapped as a SolidCraft rectangular pattern of those features. |
+| Rectangular pattern with suppressed instances. | Not mapped yet: SolidCraft's rectangular pattern fills the whole grid. The report names the pattern and how many positions it skips, and the part keeps its exact geometry. |
+| Combine of bodies (cut, join, or intersect), with its target and tool bodies as native references. | Not mapped yet: reported as "its bodies are not resolved" until Dutchman can name the bodies earlier features made. |
+| Move, Move Body, and Rotate of whole bodies (`move_body`). | Not mapped yet, and reported. |
+| Split of a solid by a work plane or a surface (`split_body`). | A split of one body by a placed work plane maps to a SolidCraft split. The piece on the side the plane's normal points to keeps the body's name, and the other piece gets its own. When the source's two result bodies can be told apart by side, later features select the right piece; when they cannot, a later feature selecting one is refused. A split by a surface is reported as not supported yet. |
+| Work planes in the browser, including the origin planes. | Read as datum planes; sketches on them keep their placement. |
+| Stored bodies: a base feature, derived part or composite the codec emits as stored geometry (`stored_geometry`) with the bodies it outputs, solids and sheets. | Written as a SolidCraft Import of exactly those bodies at its place in the timeline; later features that map keep their history. One with no output bodies is reported, not guessed. Where the codec cannot name the bodies it keeps the feature native, which stays unmapped. |
+| Features the codec keeps in native form (`native`). | Not mapped; a part whose every feature is native has no history Dutchman can write. |
+| Suppression and dependency state: unresolved (`suppressed` absent). | Features are treated as active; verification catches a replay that differs and keeps a replayable editable prefix hidden beside the imported final shape when possible. |
+| Product name: none for the root product definition. | cadmpeg's STEP writer then names the product by its id (`inventor:document:product#root`), which SolidCraft shows as the body name. |
+
+Resolved `to_plane` extrude ends map before any body-building feature when the terminating
+plane is parallel to the sketch. The plane origin becomes a fixed SolidCraft To Object point;
+a construction plane or body face need not exist there. After earlier geometry, a `to_plane`
+end maps when the plane is a face's surface (its `source` is `face_surface`): a SolidCraft
+pick of that face ends at the same plane. Other plane ends after earlier geometry (a work
+plane or point) are not supported yet: SolidCraft can reinterpret a point on an existing face
+as a different end, and CADIR supplies no input face geometry to prove which face exists then.
+Final-body faces cannot establish that timeline state. A `from_plane` start parallel to the
+sketch maps as a start offset along the sketch normal. Tilted plane ends and native,
+generated, or historical vertex selections are not supported yet. Symmetric To Object ends
+and non-blind ends against the sketch normal on two-sided extrudes remain unsupported.
+
+Contour-flange history still needs upstream decoding: the pinned Inventor codec does not
+emit CADIR contour-flange operations. Dutchman can map that neutral operation when a codec
+supplies an open line/arc chain and a blind normal sweep; see [sheet metal](history.md#sheet-metal).
+
+On SolidCraft 0.44 and newer, the shared writer can confirm extrude body scope
+at the final body-building feature from resolved modified-body outputs and a
+matching replay against the final source geometry. Intermediate body centers
+cannot confirm scope. A consumed Combine tool without a final body row keeps
+its name only when the source retains exactly one history body whose
+`produced_by` matches its single-output producer, or a complete replay matches
+the final source geometry. Failed or unavailable checks keep the previous mapping.
+Output IDs alone do not prove identity; without proof, later selections keep the
+existing unnamed-body blocker.
+The pinned Inventor reader
+still leaves native body references unresolved; those remain blockers. Dutchman
+does not interpret the native references to infer participants.
+
+Sheet-metal attached plates with their paired bends map to SolidCraft `sheet.flange` using
+a proven point on the base sheet's actual profile edge. On SolidCraft 0.44.1, this includes
+unchanged L-shaped and notched bases with a single simple straight-sided perimeter, including
+attachments at concave edges. The plate must still be rectangular, square to the sheet, span
+its entire selected edge, share its thickness, and start at the bend end or the outer face.
+Height is measured from the outer face; bend radius comes from the paired bend. The writer
+uses the existing `sheet_flange` feature with `edges`, `height`, `angle: "90 deg"`, `radius`,
+and `position: "inside"`; a plate attached along several equal, parallel edges on one face lists
+all of them in `edges`; no new version gate or command inputs are needed.
+
+The attachment proof refuses curved, open, crossing, disconnected, or collinear base edges,
+base profiles with holes or partial regions, and bases changed by earlier solid features.
+The report names the base-profile or selection limitation, and conversion keeps the geometry.
+Historical midpoint, tangent, and both endpoints must match the rebuilt edge; final-body
+edges and a bounding rectangle cannot establish that match. See [sheet metal](history.md#sheet-metal)
+for the remaining plate and bend limits. Synthetic CADIR tests build polygonal bases in code
+and replay L-shaped and notched examples with the released SolidCraft CLI.
+
+Perimeter flanges (one flange around several edges of the base), flanges attached to the tips of
+earlier flanges, and unchanged sheet-metal corners map too. A corner whose relief is a tear or an
+open relief is proved by its bend attachment, on single-edge and perimeter flanges alike, so the
+history continues past it. The corner relief is written as a notch; it is written as a tear only
+for a corner whose stored relief form is proved to be a tear, since the style default Inventor
+stores for an untouched corner is not a decoded tear.
+
+Through-all holes omit the drill-point angle because no bottom forms, for every entry form and
+every target down to SolidCraft 0.18.2. This preserves the geometry without a loss note. Blind
+and to-face counterbores, countersinks, and chamfered entries retain their point on SolidCraft
+0.22.1 and newer; older targets retain the existing refusal and original geometry.
+
+## Upstream gaps, in the order they block history
+
+1. **Native features.** Most Inventor features still come from the codec in native form, so
+   most part histories stop at their first such feature.
+2. **Unresolved sketches and profiles.** Some sketches are not bound to their stored geometry
+   ("the sketch it binds is not resolved"), and some extrude profiles do not resolve to the
+   sketch's loops (profiles built from parts of sketch curves, among them).
+3. **Edge and face selections are native.** Fillet, chamfer and hole carry `Native` edge or
+   face selections, and an extrude to a face names its face natively. SolidCraft finds edges
+   by points on them and faces by points or persistent names, so these need typed historical
+   or generated references (cadmpeg's `Historical`/`Generated` selections) before Dutchman can
+   place them. The same gap holds for Fusion.
+4. **Unresolved revolve controls.** The codec projects its admitted fixed-angle direction
+   with a resolved axis. Other direction controls or unresolved profile/axis operands remain
+   native. Dutchman maps a partial solid sweep only when the selected profile curves can be
+   bounded on one side of that oriented axis; it reports an unproven sweep side otherwise.
+5. **Suppression and dependencies unresolved.** Suppressed Inventor features currently look
+   active.
+6. **STEP product name.** cadmpeg's STEP writer names a product with no name by its
+   product-definition id.
+
+## Assemblies (`.iam`)
+
+Assemblies convert as placed parts, each with its own feature history when that history
+maps (see the parts table above for what blocks Inventor history today):
+
+- cadmpeg gives each occurrence its stored part path (often absolute on the machine that
+  saved it), its rigid placement in millimeters, and its name. Dutchman finds each part as
+  [below](#finding-the-part-files), reads each part file once, and writes one SolidCraft
+  component per part, holding the part's geometry as an import, with one occurrence per
+  placement.
+- Sub-assemblies are read from their own `.iam` files the same way, recursively (up to 32
+  deep; an assembly that places itself, directly or not, is refused). Each becomes a component
+  whose parts are components beneath it, placed by occurrences inside it, so SolidCraft keeps
+  the assembly's structure. The occurrences a parent file records inside its sub-assemblies
+  are taken from the sub-assembly files instead.
+- Left out and reported as Dropped: parts or sub-assemblies that cannot be found or read,
+  scaled placements, and occurrences whose part is not a separate file.
+- Suppressed occurrences are placed hidden at their position, not dropped; an Info
+  `suppressed components` note names them.
+- Occurrences the source hides are placed hidden at their position too.
+- Upstream: cadmpeg leaves local prototypes untransferred. CADIR version 7 (cadmpeg 0.6.3) can
+  carry assembly joints, but the Inventor codec does not read them yet.
+
+### Finding the part files
+
+An assembly stores where its parts were on the machine that saved it. Dutchman finds each one
+as Inventor does, so a project can be converted where it lies:
+
+1. **The stored path.** A relative path is taken from the assembly's folder. An absolute one
+   is tried as it is, then with its drive or root (`C:\`, `\\server\share\`, `/Users/…/`)
+   moved onto this machine: the longest end of the path found under a folder above the
+   assembly, nearest first. Folder and file names may differ in case.
+2. **The project folder.** Otherwise the file is searched for by name under the project
+   folder, with all its subfolders. Of several files with that name, Dutchman takes the one in
+   the most of the stored path's folders (`Parts\Brackets\pin.ipt` matches
+   `…/Parts/Brackets/pin.ipt` before `…/Assemblies/pin.ipt`), then the one nearest the
+   assembly; the report says which it used. Current files are preferred over `OldVersions` backups. If no current copy exists,
+   Dutchman also searches `OldVersions` folders and numbered copies such as `Name.0003.ipt`,
+   matching their original name (`Name.ipt`). The report marks backup use as Info. Stored
+   relative folders break ties before proximity and name alone. Hidden folders and symbolic
+   links are not searched, and the search stops after 200,000 files and folders.
+
+If the file is not under the project folder, the folders its Inventor project file names are
+searched the same way, in order: the workspace, workgroup and library folders in the `.ipj`,
+then its imported-components folder in each workspace. The project file is the nearest `.ipj`
+in or above the project folder, else above the assembly, so a project folder given inside a
+larger project still reaches the rest of it. Its paths are taken from its own folder; a path
+from another machine is found by its longest tail below that folder, and one that is not on
+this machine is skipped. After those come the folders given with `--search DIR` (the MCP tools'
+`search`), in order: a shared library of standard parts, say. The report says which folders
+were searched (`parts search`).
+
+A folder below the project folder that holds a project file of its own, such as a Pack and Go
+copy, is another project, and its copies of the files are not searched.
+
+The project folder is, first found:
+
+- the folder given: `--project DIR` (the MCP tools' `project`); `convert-all` uses each folder
+  it is given;
+- the nearest folder above the assembly holding an Inventor project file (`.ipj`);
+- two folders above the assembly's, but never your home folder or a whole drive.
+
+A part found nowhere is left out and reported, `Dropped`, naming the project folder searched
+and how many other folders were.
+In the desktop app, the file's card names the parts not found: **Search a folder…** or **Find a
+file…** (whose folder is then searched) converts it again with that folder searched too. The
+app's **Inventor project** row under **Advanced** sets `--project` for a whole run.
+
+Every file found is named as its folder lists it, whatever case the assembly stored it in.
+
+## Testing without real Inventor files
+
+cadmpeg publishes no Inventor part with geometry or history, and Dutchman never uses customer
+files. `crates/dutchman-core/tests/fixtures/inventor_parameter_expressions.ipt` is a CC0 block
+made on purpose in Inventor 2016 with user parameters, model parameters and expressions that read
+each other; `an_inventor_part_keeps_its_parameter_expressions` converts it. `crates/dutchman-core/tests/fixtures/synthetic_cube.ipt` is generated from cadmpeg's own
+synthetic sources (its README has the recipe). History behavior is tested on CADIR built in
+the tests in the shape the Inventor codec emits, until cadmpeg publishes generated Inventor
+goldens with a design segment (sketch and extrude).
+
+
+Parallel directed hole placements on one entry plane can supply complete locations
+without a source sketch. For SolidCraft 0.44.1 or newer, Dutchman writes an editable
+location sketch and a multi-point hole. The hole's form and termination must also
+be supported. Each placement still passes the single-hole entry-face checks. Different drilling directions, different entry planes, and
+multiple unsigned axes remain not supported yet; the original geometry is retained.
+Older targets report `multiple spatial hole locations need SolidCraft 0.44 patch 1 or newer`.
+
+A single solid body may contain disconnected lumps. The STEP encoder writes one
+solid per connected region, which SolidCraft displays separately even when editable
+history retains one body. A `MANIFOLD_SOLID_BREP` has one outer shell;
+`BREP_WITH_VOIDS` adds cavity shells, not disconnected outer regions. SolidCraft can
+keep an all-closed `SHELL_BASED_SURFACE_MODEL` together; a model mixing open and closed
+shells splits its solids from its sheets. Dutchman retains the encoder's solid-per-region
+STEP representation and reconciles the body grouping during verification. It compares
+the lumps' combined volume, surface area and bounds, and still rejects missing lumps; see
+[How a history is checked](history.md#how-a-history-is-checked).
+
+When no placement survives, the error includes counts for the leading lookup, read, or
+transform reasons. Supply the project folder with `--search DIR` and check these reasons.

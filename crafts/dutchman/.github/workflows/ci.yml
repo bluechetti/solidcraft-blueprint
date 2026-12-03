@@ -1,0 +1,904 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * *"
+  # The merge queue runs Linux checks; selected PRs add platform coverage.
+  merge_group:
+    types: [checks_requested]
+  # Started by hand, and by the SolidCraft window workflow for the pull request it opens (pull
+  # requests opened with the default token do not start workflows). Runs the full matrix.
+  workflow_dispatch:
+    inputs:
+      release-builds:
+        description: Also build all release archives and installers
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Main commits have separate groups so a stuck run cannot hold up newer commits,
+# and every commit still finishes. PRs and merge groups keep their ref-based groups.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  # Every commit on main finishes its run; a newer push cancels an older one elsewhere.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+# Rust build caches (Swatinem/rust-cache): every job names a shared-key per platform and profile,
+# so a pull request restores the cache main saved for the same job. Only pushes to main (and
+# runs started by hand on main) save, so pull requests and merge queue groups never evict each other's or main's cache.
+
+jobs:
+  # Pull requests add selected platform checks; queue groups keep Linux coverage. Other runs
+  # always exercise the full matrix after merge.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # pick-runners.sh reads the repository's queued and running jobs.
+      actions: read
+    outputs:
+      # 'true' when our Mac runner is idle (scripts/pick-runners.sh); otherwise macOS jobs use GitHub's.
+      mac: ${{ steps.runners.outputs.mac }}
+      full: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+      rust: ${{ steps.diff.outputs.rust }}
+      code: ${{ steps.diff.outputs.code }}
+      docker: ${{ steps.diff.outputs.docker }}
+      # A pull request that moves the cadmpeg pin or changes assembly code also runs the two
+      # small placement sets, so a part that moves shows on the pull request, not first in the queue.
+      placements: ${{ steps.diff.outputs.placements }}
+      # A change to Cargo.toml or Cargo.lock (Dependabot's included) runs the Rust 1.88 build too,
+      # so a dependency that moves past the minimum Rust version is caught before it merges.
+      lockfile: ${{ steps.diff.outputs.lockfile }}
+      # A pull request that touches the plugin, its packaging or the cadmpeg pin also builds the
+      # plugin component and imports the Fusion fixtures through it (the plugin-host job).
+      plugin: ${{ steps.diff.outputs.plugin }}
+      platform: ${{ steps.platform.outputs.platform }}
+      floor: ${{ steps.platform.outputs.floor }}
+      # Self-hosted 'flyer' runners: the merge queue and pushes to main only. Every pull request
+      # runs on GitHub-hosted runners (free for a public repository, and parallel), so PRs never
+      # hold flyer slots the queue and main need. FLYER=off sends everything to GitHub.
+      flyer: ${{ vars.FLYER != 'off' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && steps.runners.outputs.flyer == 'true' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # Our self-hosted runners supplement GitHub's: a job uses ours only when ours is idle.
+      - id: runners
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FLYER_SLOTS: ${{ vars.FLYER_SLOTS }}
+        run: bash scripts/pick-runners.sh
+      - id: diff
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          if [ "${{ github.event_name }}" != pull_request ] && [ "${{ github.event_name }}" != merge_group ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+            echo "placements=true" >> "$GITHUB_OUTPUT"
+            echo "lockfile=true" >> "$GITHUB_OUTPUT"
+            echo "plugin=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+            echo "placements=true" >> "$GITHUB_OUTPUT"
+            echo "lockfile=true" >> "$GITHUB_OUTPUT"
+            echo "plugin=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "$BASE" HEAD | grep -qE '(^|/)Cargo\.(toml|lock)$'; then
+            echo "lockfile=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "lockfile=false" >> "$GITHUB_OUTPUT"
+          fi
+          if git diff --name-only "$BASE" HEAD | grep -qE '^(crates/dutchman-plugin/|scripts/package-plugin\.sh$)' \
+            || git diff "$BASE" HEAD -- Cargo.toml Cargo.lock | grep -qE '^[-+][^-+].*cadmpeg'; then
+            echo "plugin=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "plugin=false" >> "$GITHUB_OUTPUT"
+          fi
+          if git diff --name-only "$BASE" HEAD | grep -qE '^crates/dutchman-(core|solidcraft)/src/assembly' \
+            || git diff "$BASE" HEAD -- Cargo.toml Cargo.lock | grep -qE '^[-+][^-+].*cadmpeg'; then
+            echo "placements=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "placements=false" >> "$GITHUB_OUTPUT"
+          fi
+          # Anything besides Markdown, docs/, assets/, images, changelog fragments and the GitHub issue and PR forms
+          # (text people fill in) is code.
+          if git diff --name-only "$BASE" HEAD \
+            | grep -qvE '(\.md$|^docs/|^assets/|^changelog\.d/|^\.github/ISSUE_TEMPLATE/|^\.github/pull_request_template\.md$|\.(png|jpe?g|svg|webp)$)'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+          if git diff --name-only "$BASE" HEAD \
+            | grep -qE '^(crates/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain|\.github/workflows/ci\.yml$)'; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+          fi
+          # Keep main's existing image path filter; PRs never build the image.
+          if [ "${{ github.event_name }}" = push ]; then
+            image='^(crates/|Cargo\.(toml|lock)$|Dockerfile$|\.dockerignore$|\.github/workflows/ci\.yml$)'
+          else
+            image='^(Dockerfile$|\.dockerignore$|crates/dutchman-web/|docs/docker\.md$|\.github/workflows/ci\.yml$)'
+          fi
+          if git diff --name-only "$BASE" HEAD | grep -qE "$image"; then
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docker=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Select platform and compatibility coverage
+        id: platform
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
+        run: python3 scripts/ci-platform-tests.py --base "$BASE" >> "$GITHUB_OUTPUT"
+
+  fmt:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ${{ needs.changes.outputs.flyer == 'true' && fromJSON('["self-hosted", "flyer"]') || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  release-notes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+      - run: python3 -m unittest discover -s scripts/tests -v
+      - name: Check SolidCraft version gates
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          if [ "${{ github.event_name }}" = workflow_dispatch ]; then
+            BASE=$(git merge-base origin/main HEAD)
+          fi
+          # A first push without a base still audits against HEAD; PR and queue bases must exist.
+          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ]; then
+            BASE=HEAD
+          fi
+          python3 scripts/check-version-gates.py --base "$BASE"
+      - run: python3 scripts/check-test-accept.py
+      - run: python3 scripts/changelog.py check
+      - run: python3 scripts/check-safe-output.py
+      - run: python3 scripts/check-american-english.py
+      # The installed guidance (docs/, skills/) the archives and installer carry: a change to docs/
+      # no longer starts the release builds, so check here that it still stages.
+      - run: python3 scripts/package-docs.py "$RUNNER_TEMP/guide" --wix "$RUNNER_TEMP/guide.wxs"
+
+  clippy:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ${{ needs.changes.outputs.flyer == 'true' && fromJSON('["self-hosted", "flyer"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      # flyer is shared with other work: cap cargo's parallelism there so a burst of
+      # these jobs does not push the box to load 100. GitHub-hosted runners are untouched.
+      - name: Cap cargo parallelism on the shared flyer runner
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+      # A flyer runner's reused workspace can hold a clone missing objects it claims
+      # ("remote did not send all necessary objects"); start that workspace clean.
+      - name: Clear a corrupt reused workspace
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/.git" ] && ! git -C "$GITHUB_WORKSPACE" fsck --connectivity-only --no-progress >/dev/null 2>&1; then
+            echo "::warning::corrupt git workspace on $RUNNER_NAME; clearing it before checkout"
+            find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          fi
+      - uses: actions/checkout@v7
+      # Self-hosted runners use the toolchain their owner keeps current (checked, never installed).
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.environment == 'github-hosted'
+        with:
+          components: clippy
+      # Self-hosted runners keep their build between runs (target outside the cleaned checkout).
+      - name: Keep the build on the self-hosted runner
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_WORKSPACE/../target-$RUNNER_NAME-clippy" >> "$GITHUB_ENV"
+          if command -v sccache >/dev/null; then echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"; fi
+          bash scripts/ci-runner-toolchain.sh clippy
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+        with:
+          shared-key: clippy-linux-debug
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # The plugin build: the core libraries must keep compiling for WebAssembly, so a native-only
+  # change (a thread, a process, a platform call) fails here instead of in the plugin.
+  # dutchman-solidcraft turns on every input format plus FreeCAD, so the codecs are checked too.
+  wasm:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.code == 'true'
+    # Stays on GitHub-hosted runners: it needs the wasm32-wasip2 target, which the shared runners do not carry,
+    # and a job must not install targets on a shared box.
+    runs-on: ${{ needs.changes.outputs.flyer == 'true' && fromJSON('["self-hosted", "flyer"]') || 'ubuntu-latest' }}
+    # A cold wasm32 build of the plugin takes longer than 5 minutes; the tight limit cancelled it
+    # on release-candidate runs.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2,wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wasm32-wasip2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check --locked --target wasm32-wasip2 -p dutchman-core -p dutchman-solidcraft --no-default-features
+      # The SolidCraft plugin component: wasm32-unknown-unknown, no WASI (docs/plugin.md).
+      - run: cargo check --locked --target wasm32-unknown-unknown -p dutchman-plugin
+
+  # The plugin's wasm build, run: the component host test imports every Fusion fixture through the
+  # real component, so code that only fails on wasm32-unknown-unknown (a thread that cannot start)
+  # stops here as a trap instead of in SolidCraft. Needs the wasm32 target, so GitHub-hosted.
+  plugin-host:
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && (needs.changes.outputs.full == 'true' || needs.changes.outputs.plugin == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Keep tests out of the runner's own Dutchman folders
+        shell: bash
+        run: echo "DUTCHMAN_USER_DIR=$RUNNER_TEMP/dutchman-user" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: plugin-host
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Add swap for the plugin build
+        run: |
+          sudo fallocate -l 12G /plugin-swap
+          sudo chmod 600 /plugin-swap
+          sudo mkswap /plugin-swap
+          sudo swapon /plugin-swap
+      - run: cargo install --locked wasm-tools --version 1.263.0
+      - name: Build and package the plugin
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked --target wasm32-unknown-unknown -p dutchman-plugin
+          # The byte budget is for the release build; this one skips LTO.
+          PLUGIN_WASM_MAX_BYTES=200000000 bash scripts/package-plugin.sh target/wasm32-unknown-unknown/release/dutchman_plugin.wasm plugin-out
+      - name: Import the Fusion fixtures through the component
+        env:
+          DUTCHMAN_PLUGIN_COMPONENT: ${{ github.workspace }}/plugin-out/dutchman.wasm
+        run: cargo test --release --locked -p dutchman-plugin --features host-tests --test component fusion_designs_do_not_trap -- --nocapture
+
+  test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.platform == 'true')
+    # Debug-profile build and tests on Linux x86_64 and ARM64 and Windows (macOS is test-macos
+    # below). Inventor and SolidWorks users are mostly on Windows; macOS has a case-insensitive
+    # filesystem. Both matter to finding an assembly's part files. The optimised release builds
+    # are not made here: release-build.yml makes them on tags and by hand.
+    strategy:
+      fail-fast: false
+      matrix:
+        # ARM64 is test-arm below, which gets a second try when its runner is shut down.
+        os: ${{ fromJSON((github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.changes.outputs.platform != 'true')) && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+    # Linux runs on the self-hosted 'flyer' runners when needs.changes.outputs.flyer is 'true':
+    # the merge queue, main, and pull requests from this repository by people (never forks or
+    # bots). Warm build: about 6 min against 12 on GitHub. Set the repository variable FLYER to
+    # 'off' to send these runs back to GitHub.
+    runs-on: ${{ (matrix.os == 'ubuntu-latest' && needs.changes.outputs.flyer == 'true') && fromJSON('["self-hosted", "flyer"]') || matrix.os }}
+    # 35 on flyer while a new cadmpeg revision builds cold (about 27 min); back to 25 once the
+    # cadmpeg decode slowdown in debug builds is fixed.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 40 || (needs.changes.outputs.flyer == 'true' && 35 || 45) }}
+    env:
+      # Debug info is most of a cold Windows build's time and is not needed to run the tests.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      # Keep the low-space fallback for older images without deleting 19 GiB on every run.
+      # flyer is shared with other work: cap cargo's parallelism there so a burst of
+      # these jobs does not push the box to load 100. GitHub-hosted runners are untouched.
+      - name: Cap cargo parallelism on the shared flyer runner
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+      # A flyer runner's reused workspace can hold a clone missing objects it claims
+      # ("remote did not send all necessary objects"); start that workspace clean.
+      - name: Clear a corrupt reused workspace
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/.git" ] && ! git -C "$GITHUB_WORKSPACE" fsck --connectivity-only --no-progress >/dev/null 2>&1; then
+            echo "::warning::corrupt git workspace on $RUNNER_NAME; clearing it before checkout"
+            find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          fi
+      - uses: actions/checkout@v7
+      - name: Keep tests out of the runner's own Dutchman folders
+        shell: bash
+        run: echo "DUTCHMAN_USER_DIR=$RUNNER_TEMP/dutchman-user" >> "$GITHUB_ENV"
+      - name: Check free disk space
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: bash scripts/ci-disk-space.sh
+      # Self-hosted runners use the toolchain their owner keeps current; a job that installs or
+      # updates it can pull files from under another runner's build.
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.environment == 'github-hosted'
+      # Self-hosted runners keep their build between runs (target outside the cleaned checkout).
+      - name: Keep the build on the self-hosted runner
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_WORKSPACE/../target-$RUNNER_NAME" >> "$GITHUB_ENV"
+          if command -v sccache >/dev/null; then echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"; fi
+          # Check, never install: the doc-tests need rustdoc and the default link needs rust-lld.
+          bash scripts/ci-runner-toolchain.sh
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+        with:
+          shared-key: test-${{ matrix.os }}-debug
+          # Save the build even when a test fails, so the next run does not start cold.
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The desktop app's test seams (fixed checker text, previews, isolated folders) sit behind
+      # its test-support feature. Turning it on in the workspace run tests them on every platform
+      # in one build; a separate `-p dutchman-gui` run resolves its dependencies' features apart
+      # from the workspace and so compiled every crate a second time.
+      - run: cargo test --workspace --locked --features dutchman-gui/test-support
+      # Releases convert the smoke board through the packaged module; do it here too with the
+      # locked module in the per-user modules folder, so a release is never the first place a
+      # module change or a fixture change shows up.
+      - name: Convert the smoke board with the locked electronics module
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          # This checks the normal per-user modules folder, so the job's DUTCHMAN_USER_DIR is off here.
+          unset DUTCHMAN_USER_DIR
+          data=$(mktemp -d)
+          bash scripts/fetch-electronics.sh x86_64-unknown-linux-gnu "$data/dutchman/modules"
+          cargo build --locked -p dutchman
+          XDG_DATA_HOME="$data" bash scripts/smoke-electronics.sh "${CARGO_TARGET_DIR:-target}/debug/dutchman"
+      # A build without FreeCAD says it leaves FreeCAD files out. This checks feature gating, not
+      # the platform, and on another OS it would rebuild every crate a second time.
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked -p dutchman --no-default-features
+
+  # The tests on Linux ARM64, as test runs them. GitHub's ARM runners are sometimes shut down
+  # mid-job (exit code 143, "The runner has received a shutdown signal") or freeze until the
+  # job times out; test-arm-again retries once, and ci-result counts that second try.
+  test-arm:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.code == 'true'
+    name: test (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 230
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      # Two compile jobs at a time keep the build within the ARM runner's memory; with one per
+      # core it is shut down while compiling the desktop app and web crates.
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ github.workspace }}/scripts/ci-linker.py
+      DUTCHMAN_LINK_TIMES: ${{ github.workspace }}/link-times
+    steps:
+      - name: Install LLD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+      - uses: actions/checkout@v7
+      - name: Keep tests out of the runner's own Dutchman folders
+        shell: bash
+        run: echo "DUTCHMAN_USER_DIR=$RUNNER_TEMP/dutchman-user" >> "$GITHUB_ENV"
+      - name: Check free disk space
+        run: bash scripts/ci-disk-space.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-ubuntu-24.04-arm-debug
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --workspace --locked --features dutchman-gui/test-support
+      - name: Record link durations
+        if: always()
+        run: python3 scripts/ci-linker.py --summary "$DUTCHMAN_LINK_TIMES" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: arm-link-times-${{ github.job }}
+          path: ${{ github.workspace }}/link-times
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Retry test-arm after a timeout or runner shutdown; never retry a cancelled workflow or test failure.
+  test-arm-again:
+    needs: [changes, test-arm]
+    if: always() && !cancelled() && needs.changes.outputs.full == 'true' && needs.changes.outputs.code == 'true' && (needs.test-arm.result == 'failure' || needs.test-arm.result == 'cancelled')
+    name: test (ubuntu-24.04-arm, again)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 230
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      # Two compile jobs at a time keep the build within the ARM runner's memory; with one per
+      # core it is shut down while compiling the desktop app and web crates.
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ github.workspace }}/scripts/ci-linker.py
+      DUTCHMAN_LINK_TIMES: ${{ github.workspace }}/link-times
+    steps:
+      - name: Retry only after a timeout or runner shutdown
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          record=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs" --paginate \
+            -q '.jobs[] | select(.name == "test (ubuntu-24.04-arm)") | [.id, .conclusion, .check_run_url] | @tsv' | head -1)
+          IFS=$'\t' read -r job conclusion check_url <<<"$record"
+          [ -n "$job" ] || { echo "test (ubuntu-24.04-arm) not found in this run" >&2; exit 1; }
+          if [ "$conclusion" = timed_out ]; then
+            echo "The ARM job timed out; trying the tests once more."
+            exit 0
+          fi
+          [ "$conclusion" = failure ] || { echo "The ARM job was not a failure or timeout; not retried." >&2; exit 1; }
+          notes=$(gh api "$check_url/annotations" -q '.[].message')
+          echo "$notes"
+          if grep -qE 'exit code 143|shutdown signal' <<<"$notes"; then
+            echo "The ARM runner was shut down; trying the tests once more."
+          else
+            echo "test (ubuntu-24.04-arm) failed on its own; not retried." >&2
+            exit 1
+          fi
+      - name: Install LLD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+      - uses: actions/checkout@v7
+      - name: Keep tests out of the runner's own Dutchman folders
+        shell: bash
+        run: echo "DUTCHMAN_USER_DIR=$RUNNER_TEMP/dutchman-user" >> "$GITHUB_ENV"
+      - name: Check free disk space
+        run: bash scripts/ci-disk-space.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-ubuntu-24.04-arm-debug
+          save-if: false
+      - run: cargo test --workspace --locked --features dutchman-gui/test-support
+      - name: Record link durations
+        if: always()
+        run: python3 scripts/ci-linker.py --summary "$DUTCHMAN_LINK_TIMES" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: arm-link-times-${{ github.job }}
+          path: ${{ github.workspace }}/link-times
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Docs-only changes skip the build jobs above; the tests that read README.md and docs/formats.md
+  # still check them against the program.
+  docs:
+    needs: changes
+    if: needs.changes.outputs.code == 'false'
+    runs-on: ${{ needs.changes.outputs.flyer == 'true' && fromJSON('["self-hosted", "flyer"]') || 'ubuntu-latest' }}
+    timeout-minutes: ${{ needs.changes.outputs.flyer == 'true' && 25 || 45 }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      # flyer is shared with other work: cap cargo's parallelism there so a burst of
+      # these jobs does not push the box to load 100. GitHub-hosted runners are untouched.
+      - name: Cap cargo parallelism on the shared flyer runner
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+      # A flyer runner's reused workspace can hold a clone missing objects it claims
+      # ("remote did not send all necessary objects"); start that workspace clean.
+      - name: Clear a corrupt reused workspace
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/.git" ] && ! git -C "$GITHUB_WORKSPACE" fsck --connectivity-only --no-progress >/dev/null 2>&1; then
+            echo "::warning::corrupt git workspace on $RUNNER_NAME; clearing it before checkout"
+            find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          fi
+      - uses: actions/checkout@v7
+      - name: Keep tests out of the runner's own Dutchman folders
+        shell: bash
+        run: echo "DUTCHMAN_USER_DIR=$RUNNER_TEMP/dutchman-user" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.environment == 'github-hosted'
+      # Self-hosted runners keep their build between runs (target outside the cleaned checkout).
+      - name: Keep the build on the self-hosted runner
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_WORKSPACE/../target-$RUNNER_NAME" >> "$GITHUB_ENV"
+          if command -v sccache >/dev/null; then echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"; fi
+          bash scripts/ci-runner-toolchain.sh
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+        with:
+          shared-key: test-ubuntu-latest-debug
+          save-if: false
+      - run: cargo test --locked -p dutchman --test readme
+      - run: cargo test --locked -p dutchman --test cli formats_markdown_matches_the_formats_page
+
+  # macOS runs for selected platform-sensitive PRs and Rust changes in full runs.
+  test-macos:
+    name: test (macos-latest)
+    needs: changes
+    if: (needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true') || (github.event_name == 'pull_request' && needs.changes.outputs.platform == 'true')
+    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || needs.changes.outputs.mac != 'true') && 'macos-latest' || fromJSON('["self-hosted","macOS","ARM64","mini256"]') }}
+    timeout-minutes: 95
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Keep tests out of the runner's own Dutchman folders
+        shell: bash
+        run: echo "DUTCHMAN_USER_DIR=$RUNNER_TEMP/dutchman-user" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-macos-latest-debug
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --workspace --locked
+
+  # Builds the Docker image (docs/docker.md), converts a fixture in it, starts its MCP server,
+  # and converts a fixture through its web server (docs/web.md).
+  docker:
+    needs: [changes, placements]
+    if: always() && !cancelled() && needs.changes.outputs.full == 'true' && needs.changes.outputs.docker == 'true' && (needs.changes.outputs.full != 'true' || needs.placements.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    # Reports, never blocks: a slow or failed image build here doesn't fail CI or hold a release.
+    # The published image is checked before it is pushed (release-image.yml).
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          fetch-depth: 0
+      - name: Select source Docker coverage
+        timeout-minutes: 2
+        id: source
+        if: needs.changes.outputs.full == 'true'
+        env:
+          BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
+        run: python3 scripts/ci-docker-source.py --base "$BASE" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        timeout-minutes: 5
+        if: needs.changes.outputs.full == 'true'
+        with:
+          name: dutchman-bin
+          path: bin
+      - name: Prepare the image from the placement programs
+        timeout-minutes: 2
+        if: needs.changes.outputs.full == 'true'
+        run: |
+          mkdir -p build-context/image/amd64/licences
+          cp bin/dutchman bin/dutchman-mcp bin/dutchman-web LICENSE NOTICE build-context/image/amd64/
+          cp licences/*.txt build-context/image/amd64/licences/
+          # The image bundles the electronics module and its notices, as the release archive does.
+          scripts/fetch-electronics.sh x86_64-unknown-linux-gnu build-context/image/amd64
+      - uses: docker/setup-buildx-action@v4
+        timeout-minutes: 5
+      - name: Build the source Dockerfile
+        # A cold cache compiles everything (84-91 min on GitHub runners); a warm one takes ~2.
+        timeout-minutes: 160
+        uses: docker/build-push-action@v7
+        if: needs.changes.outputs.full != 'true' || steps.source.outputs.required == 'true'
+        with:
+          context: .
+          load: true
+          tags: dutchman:ci
+          # Two compile jobs keep the release build within the runner's memory; with one per
+          # core the hosted runner was shut down mid-build.
+          build-args: |
+            CARGO_BUILD_JOBS=2
+          cache-from: type=gha,timeout=5m
+          # Export only final-image layers, with a deadline for cache service stalls.
+          # Only main writes the layer cache; a pull request reads it.
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=min,timeout=5m' || '' }}
+      - name: Build the image from the placement programs
+        timeout-minutes: 15
+        if: needs.changes.outputs.full == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: build-context
+          file: docker/release.Dockerfile
+          load: true
+          tags: dutchman:ci
+          cache-from: type=gha,scope=ci-runtime,timeout=5m
+          # Queue groups and tags restore but never compete to write the runtime cache.
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=min,scope=ci-runtime,timeout=5m' || '' }}
+      - name: Convert a fixture in the image
+        timeout-minutes: 5
+        run: |
+          fixtures="$PWD/crates/dutchman-core/tests/fixtures"
+          docker run --rm -v "$fixtures:/work:ro" -v "$RUNNER_TEMP:/out" --user "$(id -u):$(id -g)" \
+            dutchman:ci convert --json generated_unit_cube.f3d /out/cube.solidcraft | tee report.json
+          grep -q '"ok":true' report.json
+          test -s "$RUNNER_TEMP/cube.solidcraft"
+      - name: Convert a circuit board through the bundled electronics module
+        timeout-minutes: 5
+        run: |
+          fixtures="$PWD/crates/dutchman-core/tests/fixtures"
+          docker run --rm -v "$fixtures:/work:ro" -v "$RUNNER_TEMP:/out" --user "$(id -u):$(id -g)" \
+            dutchman:ci convert electronics-smoke.kicad_pcb /out/board.sc --no-verify
+          test -s "$RUNNER_TEMP/board.sc"
+      - name: Start the MCP server in the image
+        timeout-minutes: 2
+        run: |
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
+            | docker run --rm -i --entrypoint dutchman-mcp dutchman:ci | grep -q '"result"'
+      - name: Convert through the web server in the image
+        timeout-minutes: 5
+        run: |
+          docker run -d --name web -p 8080:8080 -e DUTCHMAN_WEB_PASSWORD=ci --entrypoint dutchman-web dutchman:ci
+          for _ in $(seq 30); do curl -fs http://127.0.0.1:8080/healthz && break; sleep 1; done
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/)" = 401
+          curl -fsS -u dutchman:ci -F files=@crates/dutchman-core/tests/fixtures/generated_unit_cube.f3d \
+            http://127.0.0.1:8080/api/convert | tee web.json
+          grep -q '"converted":1' web.json
+          download=$(grep -o '"download":"[^"]*"' web.json | cut -d'"' -f4)
+          curl -fsS -u dutchman:ci -o cube.solidcraft "http://127.0.0.1:8080/$download"
+          test -s cube.solidcraft
+          docker rm -f web
+
+  msrv:
+    needs: changes
+    if: (needs.changes.outputs.full == 'true' && needs.changes.outputs.code == 'true') || needs.changes.outputs.lockfile == 'true'
+    # Stays on GitHub-hosted runners: it needs the pinned older toolchain (1.88), and a job must not
+    # install a toolchain on a shared box.
+    runs-on: ${{ needs.changes.outputs.flyer == 'true' && fromJSON('["self-hosted", "flyer"]') || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: msrv-linux-check
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check --workspace --locked
+
+  # Opens converted designs in the newest and oldest releases in the rolling 14-day
+  # window (NEWEST_SOLIDCRAFT and WINDOW_OLDEST), plus the fixed 0.18.2 opens-in floor.
+  # Full runs check both versions; selected PRs check the fixed opens-in floor.
+  solidcraft-roundtrip:
+    name: solidcraft-roundtrip (${{ matrix.solidcraft.version }})
+    needs: changes
+    # The merge queue replays every code change in the newest SolidCraft too: these history
+    # tests run only with a SolidCraft, so a pull request's own checks never see them.
+    if: (needs.changes.outputs.full == 'true' && needs.changes.outputs.code == 'true') || (github.event_name == 'merge_group' && needs.changes.outputs.code == 'true') || (github.event_name == 'pull_request' && needs.changes.outputs.floor == 'true')
+    runs-on: ${{ needs.changes.outputs.flyer == 'true' && fromJSON('["self-hosted", "flyer"]') || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        solidcraft: ${{ fromJSON((needs.changes.outputs.full == 'true' || github.event_name == 'merge_group') && '[{"version":"0.18.2","sha256":"9d0c922ac72204f34ad22ca7a171be78016ab002e304ace3c07d34d187d830ff"},{"version":"newest"}]' || '[{"version":"0.18.2","sha256":"9d0c922ac72204f34ad22ca7a171be78016ab002e304ace3c07d34d187d830ff"}]') }}
+    env:
+      SOLIDCRAFT_VERSION: ${{ matrix.solidcraft.version }}
+      SOLIDCRAFT_SHA256: ${{ matrix.solidcraft.sha256 }}
+      # Full debug info for the whole workspace filled the runner: the linker died with a bus
+      # error. The checks need only the dutchman binary and no debug info.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      # Debug=0 jobs on current images have ample disk; clean only smaller images.
+      # flyer is shared with other work: cap cargo's parallelism there so a burst of
+      # these jobs does not push the box to load 100. GitHub-hosted runners are untouched.
+      - name: Cap cargo parallelism on the shared flyer runner
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+      # A flyer runner's reused workspace can hold a clone missing objects it claims
+      # ("remote did not send all necessary objects"); start that workspace clean.
+      - name: Clear a corrupt reused workspace
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/.git" ] && ! git -C "$GITHUB_WORKSPACE" fsck --connectivity-only --no-progress >/dev/null 2>&1; then
+            echo "::warning::corrupt git workspace on $RUNNER_NAME; clearing it before checkout"
+            find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          fi
+      - uses: actions/checkout@v7
+      - name: Keep tests out of the runner's own Dutchman folders
+        shell: bash
+        run: echo "DUTCHMAN_USER_DIR=$RUNNER_TEMP/dutchman-user" >> "$GITHUB_ENV"
+      - name: Check free disk space
+        if: runner.environment == 'github-hosted'
+        run: bash scripts/ci-disk-space.sh
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.environment == 'github-hosted'
+      # Self-hosted runners keep their build between runs (target outside the cleaned checkout).
+      - name: Keep the build on the self-hosted runner
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_WORKSPACE/../target-$RUNNER_NAME-roundtrip" >> "$GITHUB_ENV"
+          if command -v sccache >/dev/null; then echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"; fi
+          bash scripts/ci-runner-toolchain.sh
+      # The Linux test job's build covers this one: restoring its cache keeps a second copy of the
+      # same dependencies out of the repository's cache storage.
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+        with:
+          shared-key: test-ubuntu-latest-debug
+          save-if: false
+      - run: cargo build --locked -p dutchman --bin dutchman
+      - name: Name the built program
+        run: echo "DUTCHMAN_BIN=${CARGO_TARGET_DIR:-target}/debug/dutchman" >> "$GITHUB_ENV"
+      - run: df -h / .
+      # Fetched archives are kept between runs, so a release server outage doesn't fail the
+      # check: the script still verifies a cached archive against the release checksum.
+      - uses: actions/cache@v6
+        with:
+          path: solidcraft-cache
+          key: solidcraft-${{ matrix.solidcraft.version }}-${{ hashFiles('crates/dutchman-solidcraft/src/verify.rs') }}
+          restore-keys: solidcraft-${{ matrix.solidcraft.version }}-
+      - name: Fetch SolidCraft
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOLIDCRAFT_CACHE: solidcraft-cache
+        run: |
+          # "newest" follows NEWEST_SOLIDCRAFT (0.54); retain the separate 0.18.2 floor job.
+          if [ "$SOLIDCRAFT_VERSION" = newest ]; then
+            SOLIDCRAFT_VERSION=$(sed -n 's/^pub const NEWEST_SOLIDCRAFT: \[u64; 2\] = \[0, \([0-9]*\)\];$/0.\1/p' crates/dutchman-solidcraft/src/verify.rs)
+            [[ $SOLIDCRAFT_VERSION =~ ^0\.[0-9]+$ ]] || { echo "NEWEST_SOLIDCRAFT not found" >&2; exit 1; }
+          fi
+          version=$(scripts/solidcraft-window.sh --fetch "$SOLIDCRAFT_VERSION" "$SOLIDCRAFT_SHA256")
+          echo "SOLIDCRAFT_VERSION=$version" >> "$GITHUB_ENV"
+      # Part fixtures hold a 10 mm cube; the assembly places two of those cubes. SolidWorks
+      # designs stand up by convention (+90° about +X), so their boxes span -10..0 in Y.
+      - name: Check converted geometry in SolidCraft
+        run: |
+          cube=1000:6:0,0,0:10,10,10
+          fixtures=crates/dutchman-core/tests/fixtures
+          scripts/solidcraft-roundtrip.sh "solidcraft-${SOLIDCRAFT_VERSION}-linux-x86_64/bin/solidcraft-cli" "$DUTCHMAN_BIN" \
+            "$fixtures/generated_unit_cube.f3d=$cube" \
+            "$fixtures/synthetic_cube.ipt=$cube" \
+            "$fixtures/solidworks_cube.sldprt=1000:6:0,-10,0:10,0,10" \
+            "$fixtures/placed_cubes.sldasm=2000:12:0,-10,0:30,0,10"
+      - name: Replay histories in SolidCraft
+        run: |
+          export SOLIDCRAFT_CLI="$PWD/solidcraft-${SOLIDCRAFT_VERSION}-linux-x86_64/bin/solidcraft-cli"
+          cargo test --locked -p dutchman-solidcraft --test history --test assembly --test topological_edges --test drawing
+      - name: Test written-design comparison in SolidCraft
+        if: matrix.solidcraft.version == 'newest'
+        env:
+          BODY_COMPARE_NO_SCOPE: "1"
+        run: |
+          export SOLIDCRAFT_CLI="$PWD/solidcraft-${SOLIDCRAFT_VERSION}-linux-x86_64/bin/solidcraft-cli"
+          python3 -m unittest discover -s scripts/tests -p test_written_design_compare.py -v
+
+  # Share the Linux tools; queue groups run only the small placement smoke checks.
+  placements:
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || (github.event_name == 'merge_group' && needs.changes.outputs.code == 'true') || (github.event_name == 'pull_request' && needs.changes.outputs.placements == 'true')
+    uses: ./.github/workflows/placements.yml
+    # A called workflow can't hold more than its caller grants: its runner pick reads jobs (actions: read).
+    permissions:
+      contents: read
+      actions: read
+    with:
+      smoke-only: ${{ github.event_name == 'merge_group' || github.event_name == 'pull_request' }}
+
+  release-build:
+    # Tags build directly in release-build.yml; main has the nightly builds. Queue groups
+    # check every platform above, without building release archives and installers again.
+    if: github.event_name == 'workflow_dispatch' && inputs.release-builds
+    # A called workflow can't hold more than its caller grants: release-build.yml asks for actions: read.
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/release-build.yml
+
+  # The only required branch check. Accept skips only for the event and path filters above;
+  # an unexpectedly skipped dependency must never turn a partial run green.
+  ci-result:
+    needs: [changes, fmt, release-notes, clippy, wasm, test, test-arm, test-arm-again, docs, test-macos, docker, msrv, solidcraft-roundtrip, placements, release-build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the results of every job
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          RELEASE_BUILDS: ${{ inputs.release-builds }}
+        run: |
+          echo "$RESULTS" | python3 -c '
+          import json, os, sys
+          needs = json.load(sys.stdin)
+          event = os.environ["EVENT"]
+          outputs = needs["changes"]["outputs"]
+          full = outputs.get("full") == "true"
+          code = outputs.get("code") == "true"
+          native = full and code
+          required = {
+              "changes": True, "release-notes": True,
+              "fmt": code, "clippy": code,
+              "test": code or (event == "pull_request" and outputs.get("platform") == "true"), "docs": not code,
+              "wasm": native, "msrv": native or outputs.get("lockfile") == "true",
+              "solidcraft-roundtrip": native or (event == "merge_group" and code) or (event == "pull_request" and outputs.get("floor") == "true"),
+              "test-macos": (full and outputs.get("rust") == "true") or (event == "pull_request" and outputs.get("platform") == "true"),
+              "placements": full or (event == "merge_group" and code) or (event == "pull_request" and outputs.get("placements") == "true"),
+              "release-build": event == "workflow_dispatch" and os.environ["RELEASE_BUILDS"] == "true",
+          }
+          bad = {}
+          for job, run in required.items():
+              expected = "success" if run else "skipped"
+              result = needs[job]["result"]
+              if result != expected:
+                  bad[job] = result + " (expected " + expected + ")"
+          # The retry gate accepts only timeouts or runner shutdowns, never an ordinary test failure.
+          arm = needs["test-arm"]["result"]
+          retry = needs["test-arm-again"]["result"]
+          if (native and (arm, retry) not in (("success", "skipped"), ("failure", "success"), ("cancelled", "success"))) or (not native and (arm, retry) != ("skipped", "skipped")):
+              bad["test-arm"] = arm + "; retry: " + retry
+          if any(outputs.get(key) not in ("true", "false") for key in ("full", "code", "rust", "docker", "platform", "floor")):
+              bad["changes"] = "missing or unexpected filter outputs"
+          if event not in ("pull_request", "merge_group"):
+              if not full or not code or outputs.get("rust") != "true" or outputs.get("docker") != "true":
+                  bad["changes"] = "full matrix filters must all be true"
+          if event in ("pull_request", "merge_group") and full:
+              bad["changes"] = "pre-merge checks must use selective coverage"
+          # The image build is reported, not required: release-image.yml checks the published image.
+          if needs["docker"]["result"] not in ("success", "skipped"):
+              print("docker (reported only): " + needs["docker"]["result"])
+          for job, need in sorted(needs.items()):
+              print(job + ": " + need["result"])
+          sys.exit(f"unexpected job results: {bad}" if bad else 0)
+          '
+
+  main-ci-signal:
+    needs: [test, test-arm, test-arm-again, test-macos, wasm, msrv, solidcraft-roundtrip, placements, docker]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Update the main CI issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-main-signal.py
