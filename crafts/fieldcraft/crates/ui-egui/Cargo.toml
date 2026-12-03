@@ -1,0 +1,44 @@
+[package]
+name = "fieldcraft-ui-egui"
+description = "FieldCraft desktop interface (egui + wgpu): viewport, model tree, commands, status bar and the control channel's request handling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fieldcraft-model = { workspace = true }
+fieldcraft-engine = { workspace = true }
+fieldcraft-render = { workspace = true }
+fieldcraft-explicit = { workspace = true }
+fieldcraft-geometry = { workspace = true }
+fieldcraft-decks = { workspace = true }
+# Releases and staged installs, for the update notice (the host does the downloading).
+fieldcraft-update = { workspace = true }
+egui = { workspace = true }
+solidcraft-ui-kit = { workspace = true }
+solidcraft-theme = { workspace = true }
+solidcraft-look = { workspace = true }
+solidcraft-ui-registry = { workspace = true }
+solidcraft-ui-text = { workspace = true }
+solidcraft-panel-layout = { workspace = true }
+egui-wgpu = { workspace = true }
+fieldcraft-gpu = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+web-time = { workspace = true }
+png = { workspace = true }
+
+# 3D-mouse settings and motion processing (pure, builds everywhere): the browser keeps the settings
+# too (Settings › 3D Mouse, view.spacemouse.*), it only has no device to apply them to.
+fieldcraft-spacemouse = { workspace = true }
+
+# The installed fonts for the characters the interface's faces lack (`fonts`), and the 3D mouse's
+# HID device layer: the desktop only; the browser build has none of them.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+fontdb = { workspace = true }
+skrifa = { workspace = true }
+fieldcraft-spacemouse-hid = { workspace = true }

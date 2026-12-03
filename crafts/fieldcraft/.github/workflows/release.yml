@@ -1,0 +1,631 @@
+# Release builds (docs/releasing.md), after SolidCraft's and VectorCraft's release.yml
+# (MIT OR Apache-2.0; see ATTRIBUTION.md).
+#
+# A push to `main` (fast-forwarded from a verified `develop` commit; main holds released code only)
+# builds every package and creates or updates the
+# DRAFT GitHub Release "FieldCraft v<version>", with SHA256SUMS.txt (signed with the release key
+# into SHA256SUMS.txt.minisig when the FIELDCRAFT_SIGNING_KEY secret exists) and generated notes. The
+# version is [workspace.package] version in Cargo.toml; a suffix (0.2.0-rc.1) makes a
+# pre-release. Every package, and the release itself, carries THIRD-PARTY-LICENSES.txt, generated
+# here by `cargo xtask licences` (it is not committed). A person verifies the draft and publishes
+# it; this workflow never publishes a release (only the nightly pre-releases below), and pushes
+# to develop or tags never build one.
+#
+#   macOS aarch64 (Apple silicon)      .dmg with FieldCraft.app, the CLI as a .zip   packaging/macos
+#   Linux x86_64 (glibc 2.35+)         .tar.gz, .AppImage, .deb and .rpm              packaging/linux
+#   Linux x86_64 Flatpak               .flatpak (built from source, freedesktop 26.08) packaging/linux/flatpak
+#                                      (a workflow artifact only, not yet in the release: see the job)
+#   Windows x64                        .zip with fieldcraft.exe and fieldcraft-cli.exe packaging/windows
+#
+# macOS: signed with a Developer ID and notarized when the APPLE_* secrets exist, ad-hoc
+# otherwise (the release notes say which). Linux and Windows builds are not signed.
+#
+# The verify jobs run everything CI can: the full `cargo xtask ci`, `cargo xtask test --heavy` and
+# `cargo xtask oracle` on Linux, and the oracle on macOS. Develop's CI tests only what each change
+# affects (ci.yml), so this is where a release proves all of it. The packaging jobs build in
+# parallel with them and only upload workflow artifacts; the `release` job, the only one that
+# signs SHA256SUMS.txt or touches a GitHub Release, needs every verify and packaging job, so a
+# failing verify means no draft and no signature.
+#
+# Nightly (docs/releasing.md, "Nightly builds"; after SolidCraft's nightly mode): CI's scheduled
+# nightly run on `develop` (ci.yml, 03:23 UTC) starts this workflow when it completes (the
+# `workflow_run` trigger). packaging/nightly.sh builds that run's commit, and skips the night when
+# the run failed (a red develop), when it is the weekly macOS-oracle run, or when the commit is the
+# newest nightly's. That run already passed the full gate, the heavy tests and the oracle, so a
+# nightly reuses its result: the verify jobs do not run again. The same packaging jobs build
+# version `<MAJOR.MINOR.PATCH>-nightly.<YYYYMMDD>.<run>.<attempt>` of that commit, and the
+# `release` job signs SHA256SUMS.txt as for a release and PUBLISHES the pre-release
+# "FieldCraft v<version> (nightly)" (never Latest), then deletes all but the newest
+# NIGHTLY_KEEP nightlies. Every other completed CI run on develop (each merge's) starts a run too,
+# whose version job is skipped, so it builds nothing.
+#
+# Signing secrets (docs/releasing.md, "Where the secrets live") live in the `release` environment.
+# The version job's `environment` output, the one place that decides, names it for a run on
+# `main` and for a nightly, and for nothing else (a dry run on any branch builds unsigned). A
+# nightly may use it because a `workflow_run` run always executes the workflow file of the
+# default branch, `develop`, which changes only through reviewed pull requests, and a scheduled CI
+# run exists only on that branch of this repository (a fork's pull request starts a CI run whose
+# event is `pull_request`, whatever its branch is called). The `release` environment therefore
+# allows `main` and `develop` as deployment branches; on `develop` only this condition names it.
+#
+# Dry run: `gh workflow run release.yml --ref <branch>` verifies and builds everything and uploads the
+# `release-assets` artifact without creating a release. `-f draft=true` on `main` retries
+# the draft.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  # A nightly, when CI's nightly run on develop completes; its result is what a nightly reuses.
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [develop]
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: "Create/update the draft release (main only; off: build artifacts only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Nightlies queue apart from the runs every other CI run on develop starts (skipped at once), so
+# those never replace a nightly that is waiting its turn.
+concurrency:
+  group: release-${{ github.ref }}-${{ github.event_name }}-${{ github.event.workflow_run.event }}
+  # Never cancel a run mid-notarization or mid-upload; a newer push waits its turn.
+  cancel-in-progress: false
+
+env:
+  # The same CARGO_* environment as ci.yml: rust-cache hashes it into the cache key, so a
+  # difference would stop the verify jobs restoring develop's caches. (rust-cache already sets
+  # CARGO_INCREMENTAL=0 for every job.)
+  CARGO_TERM_COLOR: always
+  # The nightlies kept (docs/releasing.md, "Nightly builds"): a week of them.
+  NIGHTLY_KEEP: 7
+
+jobs:
+  # The version and verify jobs run on Blacksmith (it sponsors the CI minutes); the jobs that sign
+  # or publish keep their GitHub runners. Fallback: change the `blacksmith-*` labels back to
+  # `ubuntu-24.04` (the verify-oracle matrix too).
+  version:
+    # A `workflow_run` run is a nightly only when CI's run was the scheduled one.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'schedule'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    outputs:
+      # The environment of every job that reads a secret (see the header): `release` on `main` and
+      # for a nightly (a `workflow_run` of CI's scheduled run, which runs develop's reviewed
+      # workflow file), none otherwise.
+      environment: >-
+        ${{ (github.ref == 'refs/heads/main' ||
+        (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'schedule'))
+        && 'release' || '' }}
+      build: ${{ steps.nightly.outputs.build }}
+      sha: ${{ steps.nightly.outputs.sha }}
+      gate: ${{ steps.nightly.outputs.gate }}
+      nightly: ${{ steps.v.outputs.nightly }}
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      draft: ${{ steps.v.outputs.draft }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: nightly
+        name: Choose the commit (a nightly builds the commit of the CI nightly run that started it, or skips)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATE_RUN_ID: ${{ github.event.workflow_run.id }}
+          GATE_SHA: ${{ github.event.workflow_run.head_sha }}
+          GATE_URL: ${{ github.event.workflow_run.html_url }}
+          GATE_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: packaging/nightly.sh decide
+      # The commit built, whose Cargo.toml has the version (a nightly's may be older than develop's
+      # head). The nightly tooling stays this run's own (the checkout above).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.nightly.outputs.build == 'true'
+        with:
+          ref: ${{ steps.nightly.outputs.sha }}
+          path: build
+      - id: v
+        if: steps.nightly.outputs.build == 'true'
+        name: Resolve the version
+        env:
+          REQUEST_DRAFT: ${{ github.event_name == 'push' || inputs.draft }}
+          SHA: ${{ steps.nightly.outputs.sha }}
+        run: |
+          . build/packaging/env.sh
+          nightly=false
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
+            nightly=true
+            VERSION="$(packaging/nightly.sh version "$VERSION")"
+          fi
+          if ! printf '%s' "$VERSION" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
+            echo "::error::Cargo.toml must contain a version like 1.2.3 or 1.2.3-rc.1, not '$VERSION'"
+            exit 1
+          fi
+          if [ "$REQUEST_DRAFT" = true ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Draft releases are built from main only"
+            exit 1
+          fi
+          case "$VERSION" in *-*) pre=true ;; *) pre=false ;; esac
+          { echo "version=$VERSION"; echo "prerelease=$pre"; echo "draft=$REQUEST_DRAFT"; echo "nightly=$nightly"; } >>"$GITHUB_OUTPUT"
+          echo "### FieldCraft v$VERSION (\`${SHA::9}\`)" >>"$GITHUB_STEP_SUMMARY"
+
+  # The full gate, the heavy tests and the oracle on Linux and macOS: the `release` job needs them,
+  # so a release never drafts or signs a commit that fails any of them. Each restores the cache of
+  # its ci.yml counterpart on develop (same shared-key), so it starts warm.
+  verify-ci:
+    name: Verify (cargo xtask ci)
+    # A nightly reuses CI's nightly run of the same commit (packaging/nightly.sh).
+    if: github.event_name != 'workflow_run'
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@1.99.1  # the version in rust-toolchain.toml
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci
+          # Release runs are rare: only release-branch runs keep a cache, so dry runs don't evict CI's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # As ci.yml's gate: the GPU suites run on lavapipe (software Vulkan). Without it they fall
+      # back to llvmpipe's OpenGL, whose EGL setup fails when tests run in parallel.
+      - name: Software GPU (lavapipe), so headless snapshots run the GPU pipeline
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Fetch every locked package for this host (ui-egui's kit test runs `cargo metadata --offline`, which needs them all, #1051)
+        run: |
+          cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+      - run: cargo xtask ci
+        env:
+          # The drawing tests run on lavapipe and fail, instead of skipping, without it.
+          FIELDCRAFT_GPU: software
+          FIELDCRAFT_REQUIRE_GPU: "1"
+
+  verify-heavy:
+    name: Verify (cargo xtask test --heavy)
+    # A nightly reuses CI's nightly run of the same commit (packaging/nightly.sh).
+    if: github.event_name != 'workflow_run'
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@1.99.1  # the version in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: heavy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo xtask test --heavy
+        env:
+          # Blacksmith's image has a software Vulkan adapter that GitHub's ubuntu-24.04 lacks; the
+          # GPU throughput benchmark needs more per buffer (131 MB) than it allows (128 MB), so the
+          # heavy tests stay off the GPU here, as they were on GitHub's runners.
+          FIELDCRAFT_GPU: cpu
+
+  verify-oracle:
+    name: Verify (cargo xtask oracle, ${{ matrix.os }})
+    # A nightly reuses CI's nightly run of the same commit (packaging/nightly.sh).
+    if: github.event_name != 'workflow_run'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: blacksmith-8vcpu-ubuntu-2404
+            cache: oracle
+          - os: macos-15
+            cache: oracle-macos
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@1.99.1  # the version in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ matrix.cache }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo xtask oracle --nightly
+      - name: docs/oracle.md is current
+        run: git diff --exit-code docs/oracle.md
+
+  macos:
+    name: macOS aarch64
+    needs: version
+    if: needs.version.outputs.build == 'true'
+    # The secrets' environment: `release` on main and for a nightly only (the version job).
+    environment: ${{ needs.version.outputs.environment }}
+    runs-on: macos-15
+    # A cold release build with thin LTO takes about an hour; a warm one far less.
+    timeout-minutes: 120
+    outputs:
+      signing: ${{ steps.package.outputs.signing }}
+    env:
+      FIELDCRAFT_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@1.99.1  # the version in rust-toolchain.toml
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-macos-aarch64
+          # A late failure (notarization) keeps the compiled crates, so its rerun starts warm.
+          cache-on-failure: true
+          # Only release and nightly runs keep a cache, so dry runs don't evict CI's. A nightly's
+          # (saved on develop, the default branch) is one every branch may restore, main's too.
+          save-if: ${{ github.ref == 'refs/heads/main' || needs.version.outputs.nightly == 'true' }}
+      - name: Generate THIRD-PARTY-LICENSES.txt (fails when a crate's licence can't be resolved)
+        run: cargo xtask licences
+      - name: Import the signing certificate (skipped without APPLE_CERTIFICATE)
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: packaging/macos/import-cert.sh
+      - name: Build, sign, notarize and package (the dmg is mounted and checked)
+        id: package
+        env:
+          # The analytics project key (docs/privacy.md), built in; never printed.
+          FIELDCRAFT_POSTHOG_KEY: ${{ secrets.POSTHOG_KEY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: packaging/macos/package.sh --arch aarch64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos
+          path: dist/release/*
+          if-no-files-found: error
+      - name: Remove the temporary keychain
+        if: always()
+        run: |
+          if [ -n "${MACOS_KEYCHAIN:-}" ]; then security delete-keychain "$MACOS_KEYCHAIN" || true; fi
+
+  linux:
+    name: Linux x86_64
+    needs: version
+    if: needs.version.outputs.build == 'true'
+    # The oldest GitHub-hosted image, so the binaries need only glibc >= 2.35.
+    # The secrets' environment: `release` on main and for a nightly only (the version job).
+    environment: ${{ needs.version.outputs.environment }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      FIELDCRAFT_VERSION: ${{ needs.version.outputs.version }}
+      # The .deb and .rpm builders (both MIT), pinned.
+      CARGO_DEB_VERSION: 3.8.0
+      CARGO_GENERATE_RPM_VERSION: 0.21.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends desktop-file-utils lintian rpm
+      - uses: dtolnay/rust-toolchain@1.99.1  # the version in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-linux-x86_64
+          # Only release and nightly runs keep a cache, so dry runs don't evict CI's. A nightly's
+          # (saved on develop, the default branch) is one every branch may restore, main's too.
+          save-if: ${{ github.ref == 'refs/heads/main' || needs.version.outputs.nightly == 'true' }}
+      - name: Generate THIRD-PARTY-LICENSES.txt (fails when a crate's licence can't be resolved)
+        run: cargo xtask licences
+      - name: Install cargo-deb and cargo-generate-rpm
+        run: |
+          cargo install --locked --version "$CARGO_DEB_VERSION" cargo-deb
+          cargo install --locked --version "$CARGO_GENERATE_RPM_VERSION" cargo-generate-rpm
+      - name: Build and package (tar.gz, AppImage, deb, rpm)
+        env:
+          # The analytics project key (docs/privacy.md), built in; never printed.
+          FIELDCRAFT_POSTHOG_KEY: ${{ secrets.POSTHOG_KEY }}
+        run: packaging/linux/package.sh
+      - name: Check the packages
+        run: |
+          . packaging/env.sh
+          base="fieldcraft-$VERSION-linux-x86_64"
+          deb="dist/release/fieldcraft_${VERSION}_amd64.deb"
+          rpm="dist/release/fieldcraft-$VERSION.x86_64.rpm"
+          list="$(tar -tzf "dist/release/$base.tar.gz")"
+          for f in bin/fieldcraft bin/fieldcraft-cli "share/applications/$APP_ID.desktop" \
+            share/doc/fieldcraft/THIRD-PARTY-LICENSES.txt; do
+            grep -Fx -- "$base/$f" <<<"$list"
+          done
+          # The .deb and .rpm carry the tar.gz's files under /usr (the .deb adds its copyright
+          # file); their lists live in apps/fieldcraft/Cargo.toml, so a drift fails here.
+          files() { grep -v '/$' | sed -E "s#^(\./|/|$base/)##; s#^usr/##" | grep -vx 'share/doc/fieldcraft/copyright' | sort; }
+          diff <(files <<<"$list") <(dpkg-deb --fsys-tarfile "$deb" | tar -t | files)
+          diff <(files <<<"$list") <(rpm -qpl "$rpm" | files)
+          dpkg-deb --info "$deb"
+          rpm -qpi "$rpm"
+          echo "rpm requires:"; rpm -qpR "$rpm"
+          # The release notes live on GitHub, so the package has no Debian changelog (a native
+          # package built upstream, not by a distribution).
+          lintian --info --fail-on error --suppress-tags no-changelog "$deb"
+          ldd target/release/fieldcraft
+          for appimage in dist/release/*.AppImage; do
+            chmod +x "$appimage"
+            APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --version
+          done
+      - name: Install the .deb and .rpm in containers
+        run: |
+          # The oldest supported Ubuntu (the build's glibc) and a current Fedora. Recommended and
+          # weak dependencies (GPU drivers) are skipped to keep it quick; the hard ones must resolve.
+          # Both images leave out documentation when installing (dpkg path-exclude, dnf nodocs), so
+          # the licences are checked in the package's file list rather than on disk.
+          docker run --rm -v "$PWD/dist/release:/dist:ro" ubuntu:22.04 bash -euxc '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /dist/*.deb
+            fieldcraft-cli --version
+            fieldcraft --version
+            dpkg -L fieldcraft | grep -Fx /usr/share/doc/fieldcraft/THIRD-PARTY-LICENSES.txt'
+          docker run --rm -v "$PWD/dist/release:/dist:ro" fedora:44 bash -euxc '
+            dnf install -y -q --setopt=install_weak_deps=False /dist/*.rpm
+            fieldcraft-cli --version
+            fieldcraft --version
+            rpm -ql fieldcraft | grep -Fx /usr/share/doc/fieldcraft/THIRD-PARTY-LICENSES.txt
+            dnf install -y -q rpmlint
+            rpmlint /dist/*.rpm || true'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-x86_64
+          path: dist/release/*
+          if-no-files-found: error
+
+  # Not yet part of the release: the `release` job neither waits for it nor attaches its bundle
+  # (the artifact name is outside `release-*`) until a dry run has built it, so a failure here costs
+  # no draft and no signature. It runs on every release run and dry run, and uploads the bundle as
+  # the `flatpak-x86_64` workflow artifact (docs/releasing.md, "Flatpak repository").
+  flatpak:
+    name: Flatpak x86_64
+    needs: version
+    if: needs.version.outputs.build == 'true'
+    # The secrets' environment: `release` on main and for a nightly only (the version job).
+    environment: ${{ needs.version.outputs.environment }}
+    # 24.04 for a newer flatpak-builder than 22.04 ships. The Rust build runs inside
+    # flatpak-builder on the freedesktop SDK, so it has its own glibc and needs no old image.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      FIELDCRAFT_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      # The host's cargo vendors the crates and generates the licences; the build uses the SDK's.
+      - uses: dtolnay/rust-toolchain@1.99.1  # the version in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-flatpak
+          # Only release and nightly runs keep a cache, so dry runs don't evict CI's. A nightly's
+          # (saved on develop, the default branch) is one every branch may restore, main's too.
+          save-if: ${{ github.ref == 'refs/heads/main' || needs.version.outputs.nightly == 'true' }}
+      - name: Install flatpak-builder
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          # Ubuntu 24.04's AppArmor blocks the unprivileged user namespaces bubblewrap needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Generate THIRD-PARTY-LICENSES.txt (fails when a crate's licence can't be resolved)
+        run: cargo xtask licences
+      - name: Build the bundle, install it and run it
+        env:
+          # The analytics project key (docs/privacy.md), built in; never printed.
+          FIELDCRAFT_POSTHOG_KEY: ${{ secrets.POSTHOG_KEY }}
+        run: packaging/linux/flatpak-bundle.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flatpak-x86_64
+          path: dist/release/*.flatpak
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64
+    needs: version
+    if: needs.version.outputs.build == 'true'
+    # The secrets' environment: `release` on main and for a nightly only (the version job).
+    environment: ${{ needs.version.outputs.environment }}
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      FIELDCRAFT_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@1.99.1  # the version in rust-toolchain.toml
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-windows-x64
+          # Only release and nightly runs keep a cache, so dry runs don't evict CI's. A nightly's
+          # (saved on develop, the default branch) is one every branch may restore, main's too.
+          save-if: ${{ github.ref == 'refs/heads/main' || needs.version.outputs.nightly == 'true' }}
+      - name: Generate THIRD-PARTY-LICENSES.txt (fails when a crate's licence can't be resolved)
+        run: cargo xtask licences
+      - name: Build and package (zip)
+        shell: pwsh
+        env:
+          # The analytics project key (docs/privacy.md), built in; never printed.
+          FIELDCRAFT_POSTHOG_KEY: ${{ secrets.POSTHOG_KEY }}
+        run: ./packaging/windows/package.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-x64
+          path: dist/release/*
+          if-no-files-found: error
+
+  release:
+    name: Draft release, nightly or dry-run artifacts
+    # The only job that publishes anything: it waits for every verify and packaging job, but a
+    # nightly, whose verify jobs reuse CI's nightly run and are skipped (packaging/nightly.sh).
+    needs: [version, verify-ci, verify-heavy, verify-oracle, macos, linux, windows]
+    if: >-
+      !cancelled() && needs.version.outputs.build == 'true' &&
+      needs.macos.result == 'success' && needs.linux.result == 'success' && needs.windows.result == 'success' &&
+      (needs.version.outputs.nightly == 'true' ||
+        (needs.verify-ci.result == 'success' && needs.verify-heavy.result == 'success' && needs.verify-oracle.result == 'success'))
+    # The secrets' environment: `release` on main and for a nightly only (the version job).
+    environment: ${{ needs.version.outputs.environment }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      MACOS_SIGNING: ${{ needs.macos.outputs.signing }}
+      SHA: ${{ needs.version.outputs.sha }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      # The nightly tooling of this run's own commit (the commit built may be older).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.version.outputs.nightly == 'true'
+        with:
+          path: nightly-tools
+          sparse-checkout: packaging/nightly.sh
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: artifacts
+          merge-multiple: true
+      - uses: dtolnay/rust-toolchain@1.99.1  # the version in rust-toolchain.toml
+      # The same file every package carries, attached to the release on its own.
+      - name: Generate THIRD-PARTY-LICENSES.txt
+        run: cargo xtask licences && cp THIRD-PARTY-LICENSES.txt artifacts/
+      - name: Version-less copies for permanent download links
+        # The README links to releases/latest/download/<name>, which must not change between
+        # releases: fieldcraft-<version>-windows-x64.zip is also uploaded as
+        # fieldcraft-windows-x64.zip, and so on for the main packages. A published release is
+        # immutable, so the copies are made here and go up with the rest.
+        working-directory: artifacts
+        run: |
+          cp -- "fieldcraft-$VERSION-windows-x64.zip" fieldcraft-windows-x64.zip
+          cp -- "fieldcraft-$VERSION-macos-aarch64.dmg" fieldcraft-macos-aarch64.dmg
+          cp -- "fieldcraft-$VERSION-linux-x86_64.AppImage" fieldcraft-linux-x86_64.AppImage
+          cp -- "fieldcraft-$VERSION-linux-x86_64.tar.gz" fieldcraft-linux-x86_64.tar.gz
+          cp -- "fieldcraft-$VERSION.x86_64.rpm" fieldcraft-linux-x86_64.rpm
+          cp -- "fieldcraft_${VERSION}_amd64.deb" fieldcraft-linux-x86_64.deb
+      - name: Check the set and write the checksums
+        run: |
+          for f in "fieldcraft-$VERSION-macos-aarch64.dmg" "fieldcraft-cli-$VERSION-macos-aarch64.zip" \
+            "fieldcraft-$VERSION-linux-x86_64.tar.gz" "fieldcraft-$VERSION-linux-x86_64.AppImage" \
+            "fieldcraft_${VERSION}_amd64.deb" "fieldcraft-$VERSION.x86_64.rpm" \
+            "fieldcraft-$VERSION-windows-x64.zip" THIRD-PARTY-LICENSES.txt; do
+            test -s "artifacts/$f" || { echo "::error::missing $f"; exit 1; }
+          done
+          (cd artifacts && sha256sum -- * | tee SHA256SUMS.txt)
+      - name: Sign SHA256SUMS.txt with the release key (skipped without FIELDCRAFT_SIGNING_KEY)
+        id: sign
+        env:
+          FIELDCRAFT_SIGNING_KEY: ${{ secrets.FIELDCRAFT_SIGNING_KEY }}
+          # rsign2 (MIT), a minisign-compatible signer, pinned.
+          RSIGN_VERSION: 0.6.7
+        run: |
+          if [ -z "$FIELDCRAFT_SIGNING_KEY" ]; then
+            echo "::warning::FIELDCRAFT_SIGNING_KEY is not set: SHA256SUMS.txt is not signed, so the app cannot install this release itself (docs/releasing.md)"
+            echo "signed=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cargo install --locked --quiet --root "$RUNNER_TEMP/rsign" rsign2 --version "$RSIGN_VERSION"
+          rsign="$RUNNER_TEMP/rsign/bin/rsign"
+          key="$RUNNER_TEMP/release.key"
+          (umask 077 && printf '%s\n' "$FIELDCRAFT_SIGNING_KEY" >"$key")
+          "$rsign" sign -W -s "$key" -t "FieldCraft v$VERSION SHA256SUMS.txt" -x artifacts/SHA256SUMS.txt.minisig artifacts/SHA256SUMS.txt
+          rm -f "$key"
+          # The signature must verify with the public key the app is built with.
+          public="$(sed -n 's/^pub const PUBLIC_KEY: &str = "\(.*\)";$/\1/p' crates/update/src/lib.rs)"
+          "$rsign" verify -q -P "$public" -x artifacts/SHA256SUMS.txt.minisig artifacts/SHA256SUMS.txt
+          echo "signed=true" >>"$GITHUB_OUTPUT"
+      - name: Write the notes
+        env:
+          SIGNED: ${{ steps.sign.outputs.signed }}
+          NIGHTLY: ${{ needs.version.outputs.nightly }}
+          GATE: ${{ needs.version.outputs.gate }}
+        run: |
+          # The macOS paragraph says how the app was signed (packaging/macos/package.sh).
+          case "$MACOS_SIGNING" in
+            notarized) macos="The macOS app is signed with a Developer ID and notarized by Apple." ;;
+            signed) macos="The macOS app is signed with a Developer ID but **not notarized**: the first time, right-click \`FieldCraft.app\` in Applications and choose **Open**." ;;
+            *) macos="The macOS app is **ad-hoc signed and not notarized**: macOS blocks the first launch. Right-click \`FieldCraft.app\` in Applications and choose **Open** (then **Open** again), or run \`xattr -dr com.apple.quarantine /Applications/FieldCraft.app\`." ;;
+          esac
+          # The updates paragraph says whether the app can install this release itself.
+          if [ "$SIGNED" = true ]; then
+            updates="\`SHA256SUMS.txt\` is signed with the FieldCraft release key (\`SHA256SUMS.txt.minisig\`), so FieldCraft's Help › Check for Updates can verify and install this release."
+          else
+            updates="This release's \`SHA256SUMS.txt\` is **not signed**: FieldCraft's in-app updates can't verify it and won't install it; download it from this page instead."
+          fi
+          # A nightly says what it is first (docs/releasing.md, "Nightly builds").
+          if [ "$NIGHTLY" = true ]; then
+            printf '%s\n\n' "**Nightly build** of \`develop\` at \`${SHA::9}\`, which passed [CI's nightly run]($GATE) (the full gate, the heavy tests and the oracle). Nightlies are for trying what is coming; the newest $NIGHTLY_KEEP are kept. FieldCraft installed from a nightly is offered newer nightlies and newer releases; one installed from a release is never offered a nightly." >notes.md
+          fi
+          awk -v v="$VERSION" -v m="$macos" -v u="$updates" '{ gsub(/\{version\}/, v); gsub(/\{macos_signing\}/, m); gsub(/\{update_signing\}/, u); print }' \
+            .github/release-notes.md >>notes.md
+          cat notes.md >>"$GITHUB_STEP_SUMMARY"
+      - name: Upload the dry-run artifacts
+        if: needs.version.outputs.draft != 'true' && needs.version.outputs.nightly != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: |
+            artifacts/*
+            notes.md
+          if-no-files-found: error
+      - name: Create or update the draft release
+        if: needs.version.outputs.draft == 'true'
+        working-directory: artifacts
+        run: |
+          tag="v$VERSION"
+          title="FieldCraft v$VERSION"
+          if gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref' | grep -Fxq "refs/tags/$tag"; then
+            echo "::error::Tag $tag already exists. Choose a new version; never move a release tag."
+            exit 1
+          fi
+          if draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$draft" != true ]; then
+              echo "::error::Release $tag is already published. Bump the version before releasing."
+              exit 1
+            fi
+            # A rebuild of the same version replaces the draft's assets (removing names it no longer
+            # makes); its notes are kept.
+            assets="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+            while IFS= read -r asset; do
+              if [ -n "$asset" ]; then gh release delete-asset "$tag" "$asset" --yes; fi
+            done <<<"$assets"
+            gh release edit "$tag" --draft --title "$title" --target "$GITHUB_SHA" --prerelease="$PRERELEASE"
+            gh release upload "$tag" -- *
+          else
+            gh release create "$tag" --draft --title "$title" --target "$GITHUB_SHA" \
+              --notes-file ../notes.md --generate-notes --prerelease="$PRERELEASE" -- *
+          fi
+          echo "Draft release **$title** at \`${GITHUB_SHA::9}\`: $(gh release view "$tag" --json url --jq .url)" >>"$GITHUB_STEP_SUMMARY"
+      - name: Publish the nightly pre-release
+        if: needs.version.outputs.nightly == 'true'
+        working-directory: artifacts
+        run: |
+          tag="v$VERSION"
+          # The generated notes start at the newest published release, nightlies included; left
+          # to GitHub they start at the Latest release and grow with every nightly.
+          start=()
+          prev="$(gh release list --exclude-drafts --limit 30 --json tagName,publishedAt --jq 'sort_by(.publishedAt) | last | .tagName // empty')"
+          if [ -n "$prev" ]; then start=(--notes-start-tag "$prev"); fi
+          # Every file is uploaded to a draft first, so the published release is never partial;
+          # the version is new every run, so a published tag is never replaced.
+          gh release create "$tag" --draft --prerelease --latest=false \
+            --title "FieldCraft v$VERSION (nightly)" --target "$SHA" \
+            --notes-file ../notes.md --generate-notes "${start[@]}" -- *
+          gh release edit "$tag" --draft=false --prerelease --latest=false
+          echo "### Published nightly $tag (\`${SHA::9}\`): $(gh release view "$tag" --json url --jq .url)" >>"$GITHUB_STEP_SUMMARY"
+      - name: Keep the newest nightlies
+        if: needs.version.outputs.nightly == 'true'
+        run: nightly-tools/packaging/nightly.sh prune "$NIGHTLY_KEEP"

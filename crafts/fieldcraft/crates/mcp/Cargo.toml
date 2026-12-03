@@ -1,0 +1,20 @@
+[package]
+name = "fieldcraft-mcp"
+description = "FieldCraft's MCP server: JSON-RPC 2.0 over stdio, driving a headless session or the running app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fieldcraft-engine = { workspace = true }
+fieldcraft-gpu = { workspace = true }
+fieldcraft-io = { workspace = true }
+fieldcraft-render = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+fieldcraft-geometry = { workspace = true }
+fieldcraft-testkit = { workspace = true }

@@ -1,0 +1,918 @@
+//! The 3D viewport: the model drawn on the GPU (or on the CPU without one), camera navigation,
+//! the navigation bar (bottom centre) and the orientation gizmo (top right), as in SolidCraft.
+//!
+//! Navigation ([`crate::navigation`] presets, chosen in the display menu): by default left drag
+//! orbits (or pans or zooms: the navigation bar's modes), right or middle drag (or Shift + left
+//! drag) pans, Ctrl + left drag from empty space orbits. An orbit turns about the model point
+//! under the press (marked while orbiting), or the centre of what is drawn from empty space. The
+//! wheel or a pinch zooms toward the model point under the cursor; a double click or F frames
+//! the model. The gizmo's axis tips turn the view to look along them. The bar and the gizmo
+//! follow SolidCraft's `viewport.rs` (MIT OR Apache-2.0), see ATTRIBUTION.md.
+//!
+//! On the desktop a 3D mouse (SpaceMouse) moves the model as if held in the hand, while the window
+//! has focus ([`crate::spacemouse`]): push to pan, pull or push to zoom, twist and tilt to turn
+//! it about the selection, the model point at the view centre or the centre of what is drawn.
+//!
+//! Selection ([`crate::selection`]): what a click would pick is highlighted under the pointer; a
+//! click selects it (Shift adds, Cmd/Ctrl adds or removes, a click on nothing clears), Escape
+//! clears. The selection bar (top centre) chooses what is picked and turns on box selection,
+//! where a left drag selects the visible nodes, element faces or elements inside the box. A
+//! right click offers a set made from the selection, and on a datum or a partition's cut face
+//! that item's menu ([`crate::menu`]), as its browser row does.
+
+use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
+use fieldcraft_render::{StandardView, Vec3};
+
+use crate::browser::Def;
+use crate::gpu::{Frame, GpuScene, ViewportCallback};
+use crate::menu::{self, Target};
+use crate::navigation::{self, NavButton};
+use crate::selection::{Filter, Mode};
+use crate::theme::Tokens;
+use crate::{ModelApp, NavMode};
+use solidcraft_ui_kit as kit;
+
+/// Wheel zoom per point scrolled.
+const ZOOM_PER_POINT: f64 = 0.0015;
+/// The smallest pinch factor a zoom divides by.
+const MIN_PINCH: f64 = 1e-3; // unit-factors: a zoom ratio
+/// A zoom factor this close to 1 is no zoom.
+const NO_ZOOM: f64 = 1e-9; // unit-factors: a zoom ratio
+
+pub fn show(app: &mut ModelApp, ui: &mut egui::Ui) {
+    let rect = ui.available_rect_before_wrap();
+    // A resize that cuts off a model that was framed frames it again (a model already partly out
+    // of view, zoomed in on purpose, is left as it is).
+    let resized = app.viewport.rect.is_some_and(|old| (old.size() - rect.size()).length() > 0.5);
+    if resized && app.framed() {
+        app.viewport.recheck = crate::framing::RECHECK_FRAMES;
+    }
+    app.viewport.rect = Some(rect);
+    app.place("viewport", rect);
+    let t = Tokens::get(app.ui.dark);
+    // The view runs under the cards; its overlays keep to the part clear of them.
+    let content = beside_card(app, rect);
+    // The selection bar (an area of its own) is laid out before the overlays are measured, so a
+    // model framed this frame keeps clear of it from the first frame on.
+    let empty = app.display().bounds.is_empty() && app.busy().is_none();
+    let external = fieldcraft_engine::external_view::visible(&app.session).is_some();
+    if !empty && !external {
+        selection_bar(app, ui, content);
+    }
+    app.viewport.overlays = overlays(app, ui, rect, content, &t);
+    // The overlays settle a frame or two after a resize or another step: the model is checked
+    // again until they have.
+    if app.viewport.recheck > 0 {
+        app.viewport.recheck -= 1;
+        app.reframe = crate::framing::Reframe::merge(app.reframe, crate::framing::Reframe::IfOffscreen);
+        ui.ctx().request_repaint();
+    }
+    // The 3D mouse moves the camera before the mouse does (and drops a framing still waiting).
+    // An offscreen capture (`ui.capture`) draws the camera as it is: the live device queue is
+    // left for the window's next real frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    if !app.capturing {
+        app.spacemouse_frame(ui.ctx());
+    }
+    // A device button may have opened the 3D mouse menu.
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::spacemouse::menu(app, ui);
+    app.apply_reframe();
+    let response = ui.allocate_rect(rect, Sense::click_and_drag());
+    let boxing = !external && app.pick.box_mode && app.pick.filter.boxes();
+    if !external {
+        node_drag(app, ui, &response, boxing);
+    }
+    navigate(app, ui, &response, rect, boxing);
+    if boxing && app.viewport.drag.is_none() {
+        box_drag(app, ui, &response);
+    }
+    if !external
+        && response.clicked()
+        && let Some(at) = response.interact_pointer_pos()
+    {
+        click(app, at, rect, mode(ui.input(|i| i.modifiers)));
+    }
+    if !external && !app.capturing {
+        hover(app, &response);
+    }
+    if !external {
+        context_menu(app, &response);
+    }
+    let painter = ui.painter_at(rect);
+    gradient(&painter, rect, t.viewport_top, t.viewport_bottom);
+    if app.viewport.gpu.is_some() {
+        paint_gpu(app, ui, &painter, rect);
+        labels(app, &painter, &t);
+    } else {
+        paint_cpu(app, ui, &painter, rect);
+    }
+    if !external {
+        sampled_note(app, &painter, content, &t);
+        hover_label(app, &painter, &t);
+    }
+    pivot_marker(app, &painter, &t);
+    if let Some((a, b)) = app.pick.dragging {
+        let r = Rect::from_two_pos(a, b);
+        painter.rect(r, 0.0, t.pick_selected.gamma_multiply(0.12), Stroke::new(1.0, t.pick_selected), egui::StrokeKind::Inside);
+    }
+    crate::results_panel::show(app, ui, rect, &t);
+    if !external {
+        crate::path_panel::overlay(app, &painter, rect, &t);
+    }
+    axis_view(app, ui, content);
+    navigation::bar(app, ui, content);
+    status_toast(app, ui, content);
+}
+
+/// How long an information message stays in the view (seconds), SolidCraft's six.
+const STATUS_TOAST_SECONDS: f64 = 6.0;
+
+/// The status message as the kit's view toast, above the navigation bar in the view's content, as
+/// SolidCraft's (`viewport.rs` `transient_messages`). Information goes by itself after
+/// [`STATUS_TOAST_SECONDS`], its countdown ring shrinking round the ×; an error stays until its ×
+/// is clicked.
+fn status_toast(app: &mut ModelApp, ui: &egui::Ui, content: Rect) {
+    let Some(status) = app.status.clone() else { return };
+    let shown_for = app.now - status.at;
+    // A clock that went back, or no clock (headless tests), shows it as new.
+    let shown_for = if shown_for.is_finite() && shown_for >= 0.0 { shown_for } else { 0.0 };
+    if !status.error && shown_for >= STATUS_TOAST_SECONDS {
+        app.status = None;
+        return;
+    }
+    let k = solidcraft_theme::Tokens::get();
+    let nav = navigation::bar_rect(app.viewport.rect.unwrap_or(content), content);
+    let free = Rect::from_min_max(content.min, pos2(content.right(), nav.top().min(content.bottom()))).shrink(k.space_8);
+    let countdown = (!status.error).then(|| (kit::toast::countdown_left(0.0, shown_for, STATUS_TOAST_SECONDS), STATUS_TOAST_SECONDS));
+    let extras = kit::toast::Extras { close: Some("toast:status:close"), countdown, ..Default::default() };
+    let lead = kit::toast::Lead::Dot(status.error);
+    if let Some(toast) = kit::toast::show(ui, free, kit::toast::Place::Corner, status.text, lead, &[], extras) {
+        app.place("toast", toast.rect);
+        if toast.closed {
+            app.status = None;
+        }
+    }
+    if !status.error {
+        // One frame when it is due to go, not a frame every half second while it shows.
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(STATUS_TOAST_SECONDS - shown_for + 0.01));
+    }
+}
+
+/// The part of the viewport `rect` clear of the cards over it, a shell gap from each: below the
+/// top cards, between the browser card and the right cards, and clear of History (above it at
+/// the bottom dock, below it at the top), as SolidCraft's `shell::content`. The overlays (the
+/// legend, the selection bar, the compass, the navigation bar and the sampled-symbols note) keep
+/// to it; all of `rect` without cards.
+pub(crate) fn beside_card(app: &ModelApp, rect: Rect) -> Rect {
+    let gap = kit::SHELL_GAP;
+    let mut content = rect;
+    for card in app.shell.cards.iter().filter(|c| c.intersects(rect)) {
+        content.min.y = kit::within(card.bottom() + gap, content.top(), content.bottom());
+    }
+    if let Some(top) = app.shell.top_dock_bottom {
+        content.min.y = kit::within(top + gap, content.top(), content.bottom());
+    }
+    if let Some(bottom) = app.shell.bottom_dock_top {
+        content.max.y = kit::within(bottom - gap, content.top(), content.bottom());
+    }
+    if let Some(left) = app.shell.left_dock_right {
+        content.min.x = kit::within(left + gap, content.left(), content.right());
+    }
+    if let Some(right) = app.shell.right_dock_left {
+        content.max.x = kit::within(right - gap, content.left(), content.right());
+    }
+    if let Some(left) = app.shell.transient.iter().filter(|c| c.intersects(rect)).map(|c| c.left()).reduce(f32::min) {
+        content.max.x = kit::within(left - gap, content.left(), content.right());
+    }
+    content
+}
+
+/// Where this frame's overlays go over the viewport `rect`, in its `content` ([`beside_card`]):
+/// the results legend, the selection bar (where it was drawn last), the orientation gizmo, the
+/// navigation bar and the cards.
+fn overlays(app: &mut ModelApp, ui: &egui::Ui, rect: Rect, content: Rect, t: &Tokens) -> Vec<Rect> {
+    let mut out: Vec<Rect> =
+        [axis_view_rect(content), navigation::bar_rect(rect, content)].into_iter().filter(|r| content.contains_rect(*r)).collect();
+    out.extend(app.shell.covered());
+    if let Some(plot) = app.plot() {
+        let bar = selection_bar_rect(ui.ctx());
+        let legend = crate::results_panel::legend_rect(&plot, &ui.painter_at(rect), rect, content, bar, t);
+        app.place("legend", legend);
+        out.push(legend);
+    }
+    out.extend(selection_bar_rect(ui.ctx()));
+    out
+}
+
+/// A click at `at` in the viewport `rect` with the modifier keys' `mode`.
+fn click(app: &mut ModelApp, at: Pos2, rect: Rect, mode: Mode) {
+    // With Relax Nodes open a plain click on the mesh places its sphere (#398); Shift or Ctrl
+    // picks faces to relax (#471), and so does every click once the form lists faces.
+    let plain = mode == Mode::Replace;
+    let placed =
+        app.path_pick_at(at) || app.relaxing() && plain && !app.relax_by_faces() && app.surface_point(at).is_some_and(|p| app.relax_place(p));
+    if placed {
+        return;
+    }
+    // On a results plot a plain click probes and keeps the selection; Shift or Ctrl selects.
+    if plain && app.plot().is_some() {
+        probe_at(app, at, rect);
+    } else {
+        let _ = app.select_at(at, mode);
+    }
+}
+
+/// A click on a results plot probes the node nearest to the face under the pointer; a click on
+/// empty space closes the probe.
+fn probe_at(app: &mut ModelApp, at: Pos2, rect: Rect) {
+    let Some(plot) = app.plot() else { return };
+    let (origin, dir) = app.cam.ray(f64::from(at.x - rect.left()), f64::from(at.y - rect.top()), f64::from(rect.width()), f64::from(rect.height()));
+    if let Some((node, _)) = plot.display.pick(origin, dir) {
+        // A failure (a stale result) shows in the status bar.
+        let _ = app.probe_node(node);
+    } else {
+        app.close_probe();
+    }
+}
+
+/// How a click with these modifier keys changes the selection: Cmd/Ctrl adds or removes, Shift
+/// adds, a plain click replaces.
+fn mode(m: egui::Modifiers) -> Mode {
+    if m.command || m.ctrl {
+        Mode::Toggle
+    } else if m.shift {
+        Mode::Add
+    } else {
+        Mode::Replace
+    }
+}
+
+/// Box selection: a left drag draws the box; on release, what is visible inside it is selected
+/// (with the release's modifier keys).
+fn box_drag(app: &mut ModelApp, ui: &egui::Ui, response: &egui::Response) {
+    let pointer = response.interact_pointer_pos();
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        app.pick.dragging = pointer.map(|p| (p, p));
+    } else if let (Some((a, _)), Some(p)) = (app.pick.dragging, pointer)
+        && response.dragged_by(egui::PointerButton::Primary)
+    {
+        app.pick.dragging = Some((a, p));
+    }
+    if response.drag_stopped_by(egui::PointerButton::Primary)
+        && let Some((a, b)) = app.pick.dragging.take()
+        && a.distance(b) > 3.0
+    {
+        app.select_box(a, b, mode(ui.input(|i| i.modifiers)));
+    }
+}
+
+/// The Move Nodes tool: with its form open, a plain left drag that starts on the mesh moves the
+/// node under the press in the screen plane ([`crate::node_move`]); release runs the move.
+fn node_drag(app: &mut ModelApp, ui: &egui::Ui, response: &egui::Response, boxing: bool) {
+    if response.drag_started_by(egui::PointerButton::Primary)
+        && app.moving_nodes()
+        && !boxing
+        && mode(ui.input(|i| i.modifiers)) == Mode::Replace
+        && let Some(at) = ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos())
+    {
+        app.node_move_grab(at);
+    }
+    // A changed form is prepared once it settles (here, before the overlay is drawn): draw
+    // again then.
+    if app.moving_nodes() {
+        app.node_move_preview();
+    }
+    if app.node_move_pending() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(crate::node_move::DEBOUNCE));
+    }
+    if app.node_drag.is_none() {
+        return;
+    }
+    // The release is handled on the next frame even when no more input comes.
+    ui.ctx().request_repaint();
+    if response.dragged_by(egui::PointerButton::Primary)
+        && let Some(at) = response.interact_pointer_pos()
+    {
+        app.node_move_drag(at);
+    }
+    if response.drag_stopped_by(egui::PointerButton::Primary) || !response.dragged() {
+        // A failure shows in the status bar.
+        let _ = app.node_move_release();
+    }
+}
+
+/// What a click would pick under the pointer, worked out again when the pointer, the camera, the
+/// scene or the filter change.
+fn hover(app: &mut ModelApp, response: &egui::Response) {
+    let at = response.hover_pos().filter(|_| !response.dragged() && app.pick.dragging.is_none());
+    let key = (at, app.cam, app.scene_key(), app.pick.filter, app.viewport.rect);
+    if app.pick.hover_key == Some(key) {
+        return;
+    }
+    app.pick.hover_key = Some(key);
+    app.pick.hover_at = at;
+    let item = at.and_then(|p| app.pick_at(p));
+    app.set_hover(item);
+}
+
+/// The hovered item's name beside the pointer.
+fn hover_label(app: &ModelApp, painter: &egui::Painter, t: &Tokens) {
+    let (Some(item), Some(at)) = (&app.pick.hover, app.pick.hover_at) else { return };
+    if !painter.clip_rect().contains(at) {
+        return;
+    }
+    let k = solidcraft_theme::Tokens::get();
+    let galley = painter.layout_no_wrap(item.describe(), egui::FontId::proportional(k.font_body), t.overlay_text);
+    let pad = vec2(k.space_4, k.space_2);
+    let r = Rect::from_min_size(at + vec2(k.space_14, k.space_14), galley.size()).expand2(pad);
+    painter.rect_filled(r, k.radius_sm, t.overlay);
+    painter.galley(r.min + pad, galley, t.overlay_text);
+}
+
+/// The right-click menu: a set from the selection, clearing it, and the filter.
+/// Most screen distance (points) from a datum's drawn lines at which a right click is on it.
+const DATUM_REACH: f32 = 6.0;
+
+/// The datum drawn under window point `at`: the nearest shown datum whose lines pass within
+/// [`DATUM_REACH`].
+fn datum_at(app: &mut ModelApp, at: Pos2) -> Option<String> {
+    if app.plot().is_some() || !app.ui.show_geometry {
+        return None;
+    }
+    let bounds = app.display().bounds;
+    let colors = Tokens::get(app.ui.dark).glyph_colors();
+    let names: Vec<String> =
+        app.session.model.datums().keys().filter(|n| app.session.shows(fieldcraft_engine::ItemKind::Datum, n)).cloned().collect();
+    let mut best: Option<(f32, String)> = None;
+    for name in names {
+        let mut drawn = fieldcraft_render::Scene::default();
+        fieldcraft_render::glyphs::datums(&app.session.model, &bounds, &|n| n == name, None, &colors, &mut drawn);
+        for l in &drawn.lines {
+            let (Some(a), Some(b)) = (to_screen(app, l.a), to_screen(app, l.b)) else { continue };
+            let xy = |p: Pos2| [f64::from(p.x), f64::from(p.y)];
+            let d = fieldcraft_render::pick::segment_distance(xy(at), xy(a), xy(b)).0 as f32;
+            if d <= DATUM_REACH && best.as_ref().is_none_or(|(e, _)| d < *e) {
+                best = Some((d, name.clone()));
+            }
+        }
+    }
+    best.map(|(_, n)| n)
+}
+
+/// The partition whose cut face is under window point `at` (`partition:<name>:a|b`).
+fn partition_at(app: &mut ModelApp, at: Pos2) -> Option<String> {
+    let rect = app.viewport.rect.filter(|r| r.contains(at))?;
+    let proj = app.projector()?;
+    let local = [f64::from(at.x - rect.left()), f64::from(at.y - rect.top())];
+    let item = app.with_picker(|p| p.pick(&proj, local, Filter::Faces))?;
+    let crate::selection::Item::Geometry(g) = item else { return None };
+    let name = g.entity.name()?.strip_prefix("partition:")?.split(':').next()?.to_string();
+    app.session.model.partitions().iter().any(|p| p.name == name).then_some(name)
+}
+
+/// What a right click at `at` offers its item menu for: a datum drawn there, else a partition
+/// whose cut face is there.
+pub(crate) fn menu_target(app: &mut ModelApp, at: Pos2) -> Option<Target> {
+    if let Some(name) = datum_at(app, at) {
+        return Some(Target::Def(Def::Datum, name));
+    }
+    partition_at(app, at).map(|name| Target::Def(Def::Partition, name))
+}
+
+/// The hover text of the viewport menu's Create set from selection….
+pub(crate) const CREATE_SET_TIP: &str = "Make a set whose members are the selection";
+
+fn context_menu(app: &mut ModelApp, response: &egui::Response) {
+    if response.secondary_clicked() {
+        app.viewport.menu_target = response.interact_pointer_pos().and_then(|at| menu_target(app, at));
+    }
+    if !kit::Menu::context_active(response) {
+        return;
+    }
+    let target = app.viewport.menu_target.clone();
+    let mut items = Vec::new();
+    match &target {
+        Some(target @ Target::Def(def, name)) => {
+            items.push(kit::Item::heading(&format!("{} {name}", def.label())));
+            items.extend(menu::items(app, target));
+            items.push(kit::Item::sep());
+        }
+        // A part of the model that is not a definition has no menu here.
+        Some(_) => return,
+        None => {}
+    }
+    let has = !app.pick.selection.is_empty();
+    items.push(kit::Item { tip: Some(CREATE_SET_TIP.into()), ..kit::Item::action(CREATE_SET, "Create set from selection…", "").on(has) });
+    items.push(kit::Item::action(CLEAR_SELECTION, "Clear selection", "").key("Esc").on(has || app.shown_probe().is_some()));
+    items.push(kit::Item::sep());
+    items.extend(
+        Filter::ALL
+            .into_iter()
+            .map(|f| kit::Item::action(f.label(), &format!("Select {}", f.label().to_lowercase()), "").checked(app.pick.filter == f)),
+    );
+    let Some(picked) = kit::Menu::context_items(response, &items) else { return };
+    match picked.id.as_str() {
+        CREATE_SET => {
+            let _ = app.create_set_from_selection();
+        }
+        CLEAR_SELECTION => app.clear_picks(),
+        id => {
+            if let Some(f) = Filter::ALL.into_iter().find(|f| f.label() == id) {
+                app.pick.filter = f;
+            } else if let (Some(target), Some(action)) = (target, menu::picked(&picked)) {
+                menu::apply(app, target, action);
+            }
+        }
+    }
+}
+
+/// The ids of the viewport menu's selection rows.
+const CREATE_SET: &str = "selection.create_set";
+const CLEAR_SELECTION: &str = "selection.clear";
+
+const SELECTION_BAR: &str = "fc_selection_bar";
+
+/// Where the selection bar was drawn last: egui keeps an area's rectangle after it stops being
+/// drawn, so a hidden bar (the Start screen) still answers with where it was.
+pub(crate) fn selection_bar_rect(ctx: &egui::Context) -> Option<Rect> {
+    ctx.memory(|m| m.area_rect(egui::Id::unique(SELECTION_BAR)))
+}
+
+/// The selection bar, top centre: what a click picks, box selection, and what is selected.
+fn selection_bar(app: &mut ModelApp, ui: &mut egui::Ui, rect: Rect) {
+    let k = solidcraft_theme::Tokens::get();
+    let card = kit::Container::new(ui.ctx(), kit::Surface::Navigation);
+    let area = card
+        .area(egui::Id::unique(SELECTION_BAR))
+        .fixed_pos(pos2(rect.center().x, rect.top() + 10.0))
+        .pivot(egui::Align2::CENTER_TOP)
+        .constrain_to(rect)
+        .order(egui::Order::Middle);
+    let shown = area.show(ui.ctx(), |ui| {
+        // The kit's selection card surface, as SolidCraft's selection card.
+        let frame = card
+            .frame(ui.ctx(), k.dialog_body, kit::frame::Side::Left)
+            .corner_radius(k.space_24 as u8)
+            .inner_margin(egui::Margin::symmetric(k.space_8 as i8, k.space_3 as i8));
+        card.show_frame(ui, frame, rect, |ui| {
+            // Centred on one line: the label sits on the taller drop-down's middle.
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let label = kit::text(ui, "Select", kit::Text::Inline).rect;
+                app.place("selection_bar:label", label);
+                let filter = kit::bounded_dropdown_menu(ui, "fc_selection_filter", app.pick.filter.label(), 110.0, |ui| {
+                    for (i, f) in Filter::ALL.into_iter().enumerate() {
+                        // Geometry, then the mesh.
+                        if i > 0 && Filter::ALL.get(i - 1).is_some_and(|p| p.geometry() != f.geometry()) {
+                            crate::frame::menu_separator(ui);
+                        }
+                        let mut row = kit::MenuItem::new(f.label(), f.label(), "");
+                        row.checked = Some(app.pick.filter == f);
+                        if row.show(ui).clicked() {
+                            app.pick.filter = f;
+                        }
+                    }
+                });
+                app.place("selection_bar:filter", filter.rect);
+                let boxes = app.pick.filter.boxes();
+                let tip = if boxes {
+                    "Box selection: a left drag selects the visible items inside the box (right or middle drag pans)"
+                } else {
+                    "Box selection picks nodes, element faces and elements"
+                };
+                if kit::compact_button(ui, "Box", tip, boxes, app.pick.box_mode && boxes).clicked() {
+                    app.pick.box_mode = !app.pick.box_mode;
+                }
+                if !app.pick.selection.is_empty() {
+                    let mut text = app.pick.selection.summary();
+                    if app.pick.selection.capped() {
+                        text.push_str(" (capped)");
+                    }
+                    let clear =
+                        kit::StageAction { icon: Some("close"), label: "Clear the selection (Esc)", enabled: true, primary: false, reason: None };
+                    if kit::selection_actions(ui, &text, &[clear]) == Some(0) {
+                        app.clear_picks();
+                    }
+                }
+            });
+        });
+    });
+    app.place("selection_bar", shown.response.rect);
+}
+
+/// Camera navigation. A drag's effect is chosen when it starts ([`navigation::drag_mode`]: the
+/// preset's bindings, the bar's mode for the left button); an orbit turns about the model point
+/// under the press, or the centre of what is drawn when it starts on empty space, and keeps that
+/// point still on screen. The wheel (raw, so a notch zooms in full on the frame it arrives) and a
+/// pinch zoom toward the model point under the cursor, or the point at the target's depth.
+fn navigate(app: &mut ModelApp, ui: &egui::Ui, response: &egui::Response, rect: Rect, boxing: bool) {
+    let (w, h) = (f64::from(rect.width()), f64::from(rect.height()));
+    let (mods, press) = ui.input(|i| (i.modifiers, i.pointer.press_origin()));
+    for (pressed, button) in [
+        (egui::PointerButton::Primary, NavButton::Left),
+        (egui::PointerButton::Middle, NavButton::Middle),
+        (egui::PointerButton::Secondary, NavButton::Right),
+    ] {
+        // A Move Nodes drag is no navigation.
+        if response.drag_started_by(pressed) && app.node_drag.is_none() {
+            let at = press.or(response.interact_pointer_pos());
+            let preset = navigation::preset(&app.ui.nav_preset);
+            // The pick is needed only for an orbit's pivot and an unbound Ctrl + left drag.
+            let picked = preset.mode(button, mods).is_none() && button == NavButton::Left && (mods.ctrl || mods.command);
+            let hit = if picked { at.and_then(|a| app.surface_point(a)) } else { None };
+            app.viewport.drag = navigation::drag_mode(preset, button, mods, app.nav, boxing, hit.is_some());
+            app.viewport.orbit_pivot = None;
+            if app.viewport.drag == Some(NavMode::Orbit) {
+                let hit = if picked { hit } else { at.and_then(|a| app.surface_point(a)) };
+                app.viewport.orbit_pivot = Some(hit.unwrap_or_else(|| app.drawn_centre()));
+            }
+        }
+    }
+    let d = response.drag_delta();
+    let (dx, dy) = (f64::from(d.x), f64::from(d.y));
+    if response.dragged() && (dx != 0.0 || dy != 0.0) {
+        match app.viewport.drag {
+            Some(NavMode::Orbit) => match app.viewport.orbit_pivot {
+                Some(p) => app.cam.orbit_about(p, dx, dy),
+                None => app.cam.orbit(dx, dy),
+            },
+            Some(NavMode::Pan) => app.cam.pan(dx, dy, h),
+            Some(NavMode::Zoom) => app.cam.zoom_at((dy * ZOOM_PER_POINT * 4.0 * zoom_sign(app)).exp(), None),
+            None => {}
+        }
+    }
+    if !response.dragged() {
+        app.viewport.drag = None;
+        app.viewport.orbit_pivot = None;
+    }
+    if response.double_clicked() || (response.hovered() && ui.input(|i| i.key_pressed(egui::Key::F) && i.modifiers.is_none())) {
+        app.fit_view();
+    }
+    // The wheel belongs to the topmost surface under the pointer: a panel, card or menu over the
+    // viewport (docked, floating or transient: `Shell::covered`, or an egui layer above the
+    // viewport's) scrolls itself, and the viewport does not zoom under it.
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    let covered = pointer.is_some_and(|p| app.shell.covered().any(|r| r.contains(p)) || ui.ctx().layer_id_at(p).is_some_and(|l| l != ui.layer_id()));
+    if response.hovered() && !covered {
+        let options = ui.ctx().options(|o| o.input_options);
+        let (scroll, pinch, at) = ui.input(|i| (wheel_points(i, &options), i.zoom_delta(), i.pointer.hover_pos()));
+        let factor = (-f64::from(scroll) * ZOOM_PER_POINT * zoom_sign(app)).exp() / f64::from(pinch).max(MIN_PINCH);
+        // Alt + scroll sizes the Relax Nodes sphere, or the Move Nodes radius, instead of zooming.
+        let alt = ui.input(|i| i.modifiers.alt) && scroll != 0.0;
+        let step = (f64::from(scroll) * ZOOM_PER_POINT).exp();
+        let sized = alt && ((app.relaxing() && app.relax_scale_radius(step)) || (app.moving_nodes() && app.node_move_scale_radius(step)));
+        // The 3Dconnexion driver, running alongside, can turn cap motion into wheel events.
+        #[cfg(not(target_arch = "wasm32"))]
+        let sized = sized || (scroll != 0.0 && app.spacemouse_wheel_blocked());
+        if !sized && (factor - 1.0).abs() > NO_ZOOM {
+            let anchor = at.and_then(|p| {
+                app.surface_point(p).or_else(|| app.cam.target_plane_point(f64::from(p.x - rect.left()), f64::from(p.y - rect.top()), w, h))
+            });
+            app.cam.zoom_at(factor, anchor);
+        }
+    }
+}
+
+/// This frame's wheel and trackpad scrolling, vertical, in points, as it arrived: egui's smoothed
+/// delta spreads a notch over the next frames and loses its tail when no more frames come (a
+/// hidden window). Lines count as egui counts them; scrolling with the zoom modifier is egui's
+/// zoom ([`egui::InputState::zoom_delta`]) and left out.
+fn wheel_points(i: &egui::InputState, options: &egui::InputOptions) -> f32 {
+    i.events
+        .iter()
+        .filter_map(|e| match e {
+            egui::Event::MouseWheel { unit, delta, modifiers, .. } if !modifiers.matches_any(options.zoom_modifier) => Some(match unit {
+                egui::MouseWheelUnit::Point => delta.y,
+                egui::MouseWheelUnit::Line => delta.y * options.line_scroll_speed,
+                egui::MouseWheelUnit::Page => delta.y * i.viewport_rect().height(),
+            }),
+            _ => None,
+        })
+        .filter(|d| d.is_finite())
+        .sum()
+}
+
+/// −1 when the wheel is reversed (the preference), else 1.
+fn zoom_sign(app: &ModelApp) -> f64 {
+    if app.ui.reverse_zoom { -1.0 } else { 1.0 }
+}
+
+/// The orbit's pivot, while orbiting with the mouse or the 3D mouse: a small ring with a dot.
+fn pivot_marker(app: &ModelApp, painter: &egui::Painter, t: &Tokens) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let pivot = app.viewport.orbit_pivot.or_else(|| app.spacemouse_marker());
+    #[cfg(target_arch = "wasm32")]
+    let pivot = app.viewport.orbit_pivot;
+    if let Some(at) = pivot.and_then(|p| to_screen(app, p)) {
+        painter.circle_filled(at, 2.5, t.accent);
+        painter.circle_stroke(at, 6.0, Stroke::new(1.5, t.accent));
+    }
+}
+
+/// A vertical gradient behind the model.
+fn gradient(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn paint_gpu(app: &mut ModelApp, ui: &egui::Ui, painter: &egui::Painter, rect: Rect) {
+    let ppp = ui.ctx().pixels_per_point();
+    // The symbols first: the scene's clipping radius holds them.
+    let symbols_key = app.symbols().0;
+    if app.viewport.symbols_uploaded != Some(symbols_key)
+        && let Ok(mut slot) = app.viewport.symbols_slot.lock()
+    {
+        *slot = Some(GpuScene::from_scene(&app.symbols.1, ppp));
+        app.viewport.symbols_uploaded = Some(symbols_key);
+    }
+    let key = app.scene().0;
+    let radius = app.scene.1.radius;
+    if app.viewport.uploaded != Some(key) {
+        let g = GpuScene::from_scene(&app.scene.1, ppp);
+        if let Ok(mut slot) = app.viewport.slot.lock() {
+            *slot = Some(g);
+            app.viewport.uploaded = Some(key);
+        }
+    }
+    let cam = app.cam;
+    let (overlay_key, overlay) = app.overlay();
+    if app.viewport.overlay_uploaded != Some(overlay_key)
+        && let Ok(mut slot) = app.viewport.overlay_slot.lock()
+    {
+        *slot = Some(GpuScene::from_scene(&overlay, ppp));
+        app.viewport.overlay_uploaded = Some(overlay_key);
+    }
+    let cb = ViewportCallback {
+        key,
+        slot: app.viewport.slot.clone(),
+        symbols_key,
+        symbols_slot: app.viewport.symbols_slot.clone(),
+        overlay_key,
+        overlay_slot: app.viewport.overlay_slot.clone(),
+        frame: Frame::of(&cam, rect.width() * ppp, rect.height() * ppp, radius),
+    };
+    painter.add(egui_wgpu::Callback::new_paint_callback(rect, cb));
+}
+
+/// Without a GPU: the CPU rasterizer into a texture, redrawn when the scene, camera or size
+/// changes.
+fn paint_cpu(app: &mut ModelApp, ui: &egui::Ui, painter: &egui::Painter, rect: Rect) {
+    let ppp = ui.ctx().pixels_per_point();
+    // A window larger than the renderer's limit, or than the largest texture the context takes,
+    // is drawn smaller and scaled up.
+    let (w, h) = cpu_size((rect.width() * ppp) as usize, (rect.height() * ppp) as usize, ui.ctx().input(|i| i.max_texture_side));
+    let size = [w, h];
+    let cam = app.cam;
+    let (overlay_key, overlay) = app.overlay();
+    let symbols_key = app.symbols().0;
+    let key = (app.scene().0, symbols_key, overlay_key);
+    let fresh = app.viewport.cpu.as_ref().is_some_and(|(_, k, c, s)| *k == key && *c == cam && *s == size);
+    // A scene the renderer refused is reported once and not retried until it changes.
+    if !fresh && app.viewport.cpu_failed != Some(key.0) {
+        let c = match fieldcraft_render::render_layers(&app.scene.1, &[&app.symbols.1, &overlay], &cam, w, h) {
+            Ok(c) => c,
+            Err(e) => {
+                app.viewport.cpu = None;
+                app.viewport.cpu_failed = Some(key.0);
+                app.set_status(format!("Viewport: {e}"), true);
+                return;
+            }
+        };
+        app.viewport.cpu_failed = None;
+        let image = egui::ColorImage::from_rgba_unmultiplied([c.w, c.h], &c.rgba);
+        let tex = match app.viewport.cpu.take() {
+            Some((mut tex, ..)) => {
+                tex.set(image, egui::TextureOptions::LINEAR);
+                tex
+            }
+            None => ui.ctx().load_texture("fc_viewport_cpu", image, egui::TextureOptions::LINEAR),
+        };
+        app.viewport.cpu = Some((tex, key, cam, size));
+    }
+    if let Some((tex, ..)) = &app.viewport.cpu {
+        painter.image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    }
+}
+
+/// The CPU viewport image's size for a viewport of `w` × `h` pixels: within the renderer's limits
+/// and no side above `max_side`, the aspect kept.
+fn cpu_size(w: usize, h: usize, max_side: usize) -> (usize, usize) {
+    let (w, h) = fieldcraft_render::fit_size(w, h);
+    let longest = w.max(h);
+    if max_side == 0 || longest <= max_side {
+        return (w, h);
+    }
+    let k = max_side as f64 / longest as f64;
+    let fit = |v: usize| ((v as f64 * k).floor() as usize).clamp(1, max_side);
+    (fit(w), fit(h))
+}
+
+/// The scene's labels (reference point names) beside their points, with the interface's font.
+/// The CPU renderer draws them into its image.
+fn labels(app: &mut ModelApp, painter: &egui::Painter, t: &Tokens) {
+    app.symbols();
+    app.scene();
+    let labels: Vec<(Vec3, String)> = app.scene.1.labels.iter().chain(&app.symbols.1.labels).map(|l| (l.p, l.text.clone())).collect();
+    let offset = fieldcraft_render::LABEL_OFFSET as f32;
+    let k = solidcraft_theme::Tokens::get();
+    for (p, text) in labels {
+        if let Some(at) = to_screen(app, p) {
+            let galley = painter.layout_no_wrap(text, egui::FontId::proportional(k.font_body), t.overlay_text);
+            let pad = vec2(k.space_4, k.space_2);
+            let r = Rect::from_min_size(at + vec2(offset, -offset - galley.size().y), galley.size()).expand2(pad);
+            painter.rect_filled(r, k.radius_sm, t.overlay);
+            painter.galley(r.min + pad, galley, t.overlay_text);
+        }
+    }
+}
+
+/// Bottom left: the definitions whose symbols are a sample of their nodes or faces, wrapped to
+/// the room left of the navigation bar (lines are added upwards).
+fn sampled_note(app: &ModelApp, painter: &egui::Painter, rect: Rect, t: &Tokens) {
+    let show = app.ui.show();
+    let notes = &app.glyph_notes();
+    if notes.is_empty() || !(show.loads || show.interactions) {
+        return;
+    }
+    let text = format!("Symbols sampled: {}", notes.join("; "));
+    let room = sampled_note_width(app.viewport.rect.unwrap_or(rect), rect);
+    let k = solidcraft_theme::Tokens::get();
+    let galley = painter.layout(text, egui::FontId::proportional(k.font_small), t.text_dim, room);
+    painter.galley(pos2(rect.left() + k.space_10, rect.bottom() - k.space_10 - galley.size().y), galley, t.text_dim);
+}
+
+/// How wide the sampled-symbols note may be in `rect`: up to the navigation bar (placed on the
+/// viewport `view`), with a gap.
+fn sampled_note_width(view: Rect, rect: Rect) -> f32 {
+    let bar = navigation::bar_rect(view, rect);
+    let right = if rect.contains_rect(bar) { bar.left() - 12.0 } else { rect.right() - 10.0 };
+    (right - rect.left() - 10.0).max(80.0)
+}
+
+/// The standard view looking along `d` from outside (the one whose eye side is nearest `d`).
+fn view_along(d: Vec3) -> StandardView {
+    let mut best = (StandardView::Front, f64::NEG_INFINITY);
+    for v in StandardView::ALL.into_iter().filter(|v| *v != StandardView::Iso) {
+        let mut c = fieldcraft_render::Camera::default();
+        c.set_view(v);
+        let score = c.back().dot(d);
+        if score > best.1 {
+            best = (v, score);
+        }
+    }
+    best.0
+}
+
+fn axis_view_rect(rect: Rect) -> Rect {
+    Rect::from_center_size(pos2(rect.right() - 68.0, rect.top() + 68.0), Vec2::splat(116.0))
+}
+
+/// The orientation gizmo (top right): the kit's view compass, the six signed axes as the camera
+/// poses them, as SolidCraft draws it. Clicking a tip looks along it, the house returns to the
+/// home view.
+fn axis_view(app: &mut ModelApp, ui: &mut egui::Ui, rect: Rect) {
+    let area = axis_view_rect(rect);
+    if !rect.contains_rect(area) {
+        return;
+    }
+    app.place("axis_view", area);
+    let (r, u, b) = app.cam.basis();
+    let compass = kit::view_compass::Compass {
+        clip: rect,
+        centre: area.center(),
+        axes: kit::view_compass::ViewAxes { right: [r.x, r.y, r.z], up: [u.x, u.y, u.z], back: [b.x, b.y, b.z] },
+        hover: ui.input(|i| i.pointer.hover_pos()).filter(|p| area.contains(*p)),
+        orbiting: false,
+        snap_hint: false,
+        home_label: "Home view".into(),
+        turn_around_label: None,
+    };
+    match kit::view_compass::show(ui, &compass) {
+        Some(kit::view_compass::ViewAction::Snap { direction: [x, y, z], .. }) => app.set_view(view_along(Vec3::new(x, y, z))),
+        Some(kit::view_compass::ViewAction::Home) => app.home_view(),
+        Some(kit::view_compass::ViewAction::TurnAround) | None => {}
+    }
+}
+
+/// The screen point (points) of a world point in the viewport drawn last frame.
+pub fn to_screen(app: &ModelApp, p: Vec3) -> Option<Pos2> {
+    let rect = app.viewport.rect?;
+    // The projection picking uses ([`ModelApp::projector`]).
+    let (x, y, _) = app.cam.to_screen(p, f64::from(rect.width()), f64::from(rect.height()), app.scene.1.radius)?;
+    Some(pos2(rect.left() + x as f32, rect.top() + y as f32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{click, cpu_size, sampled_note_width};
+    use crate::ModelApp;
+    use crate::selection::Mode;
+
+    /// On a results plot a plain click probes and leaves the selection alone (its fill would hide
+    /// the contours being probed); Shift still selects, without probing (A4-7). A plain click on
+    /// empty space closes the probe.
+    #[test]
+    fn a_click_on_results_probes_without_selecting() {
+        let mut app = ModelApp::new(crate::results::tests::solved_cantilever());
+        app.run("results.contour", serde_json::json!({"step": "Load", "field": "von_mises"})).unwrap();
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        app.viewport.rect = Some(rect);
+        app.fit_view();
+        app.pick.filter = crate::selection::Filter::Elements; // the sample has no geometry faces
+        assert!(app.plot().is_some());
+        click(&mut app, rect.center(), rect, Mode::Replace);
+        assert!(app.probe.is_some(), "probed");
+        assert!(app.pick.selection.is_empty(), "nothing selected");
+        app.probe = None;
+        click(&mut app, rect.center(), rect, Mode::Add);
+        assert!(!app.pick.selection.is_empty() && app.probe.is_none(), "Shift selects");
+        // A plain click on empty space closes the probe and keeps the selection.
+        click(&mut app, rect.center(), rect, Mode::Replace);
+        assert!(app.probe.is_some(), "probed again");
+        click(&mut app, rect.left_top() + egui::vec2(2.0, 2.0), rect, Mode::Replace);
+        assert!(app.probe.is_none(), "a click on empty space closes the probe");
+        assert!(!app.pick.selection.is_empty(), "and leaves the selection");
+    }
+
+    /// The CPU viewport never asks for a texture larger than the context takes (#237: a Retina
+    /// window 2300 pixels wide on a 2048 limit).
+    #[test]
+    fn the_cpu_image_fits_the_texture_limit() {
+        assert_eq!(cpu_size(2300, 1412, 2048), (2048, 1257));
+        assert_eq!(cpu_size(1412, 2300, 2048), (1257, 2048));
+        assert_eq!(cpu_size(800, 600, 2048), (800, 600));
+        assert_eq!(cpu_size(800, 600, 0), (800, 600));
+        let (w, h) = cpu_size(100_000, 3, 2048);
+        assert!(w <= 2048 && h >= 1);
+    }
+
+    /// With History docked at the top, the view's overlays go below it (and below the top
+    /// cards); docked at the bottom, above it.
+    #[test]
+    fn the_content_keeps_clear_of_history_at_either_dock() {
+        let mut app = ModelApp::new(fieldcraft_engine::Session::default());
+        let view = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(1400.0, 900.0));
+        let gap = solidcraft_ui_kit::SHELL_GAP;
+        app.shell.clear(crate::shell::HistoryDock::Top);
+        app.shell.cards = vec![egui::Rect::from_min_max(egui::pos2(7.0, 47.0), egui::pos2(1393.0, 157.0))];
+        app.shell.record_top_dock(egui::Rect::from_min_max(egui::pos2(7.0, 164.0), egui::pos2(1393.0, 204.0)));
+        let top = super::beside_card(&app, view);
+        assert_eq!((top.top(), top.bottom()), (204.0 + gap, 900.0));
+        app.shell.clear(crate::shell::HistoryDock::Bottom);
+        app.shell.cards = vec![egui::Rect::from_min_max(egui::pos2(7.0, 47.0), egui::pos2(1393.0, 157.0))];
+        app.shell
+            .set_panel_geometry(solidcraft_panel_layout::Zone::Bottom, egui::Rect::from_min_max(egui::pos2(7.0, 853.0), egui::pos2(1393.0, 893.0)));
+        let bottom = super::beside_card(&app, view);
+        assert_eq!((bottom.top(), bottom.bottom()), (157.0 + gap, 853.0 - gap));
+    }
+
+    /// The sampled-symbols note stops short of the navigation bar (#206).
+    #[test]
+    fn the_sampled_note_stays_left_of_the_navigation_bar() {
+        let view = egui::Rect::from_min_size(egui::pos2(300.0, 80.0), egui::vec2(900.0, 700.0));
+        let w = sampled_note_width(view, view);
+        assert!(view.left() + 10.0 + w < crate::navigation::bar_rect(view, view).left());
+    }
+
+    /// A status message is the kit's toast in the view, above the navigation bar: information goes
+    /// after six seconds, an error stays until its × is clicked.
+    #[test]
+    fn status_messages_are_a_toast_that_information_leaves_and_an_error_keeps() {
+        let mut app = ModelApp::new(fieldcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        let draw = |app: &mut ModelApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui(ui));
+            out.textures_delta.clear();
+        };
+        app.now = 10.0;
+        app.set_status("Saved", false);
+        draw(&mut app, vec![]);
+        let toast = app.layout.get("toast").copied().expect("the toast");
+        let view = app.layout.get("viewport").copied().unwrap_or(egui::Rect::NOTHING);
+        assert!(toast.bottom() < crate::navigation::bar_rect(view, super::beside_card(&app, view)).top(), "{toast:?}");
+        app.now = 16.5;
+        draw(&mut app, vec![]);
+        assert!(app.status.is_none() && !app.layout.contains_key("toast"), "information goes");
+        app.set_status("No such node", true);
+        app.now = 100.0;
+        draw(&mut app, vec![]);
+        assert!(app.status.is_some() && app.layout.contains_key("toast"), "an error stays");
+        let close = solidcraft_ui_registry::handle_at("toast:status:close").expect("its ×");
+        let press = |pressed| egui::Event::PointerButton { pos: close, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        draw(&mut app, vec![egui::Event::PointerMoved(close)]);
+        draw(&mut app, vec![press(true)]);
+        draw(&mut app, vec![press(false)]);
+        assert!(app.status.is_none(), "the × dismisses it");
+    }
+}

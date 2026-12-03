@@ -1,0 +1,544 @@
+//! What a command needs in the session before it can run: its [`Requirement`]s.
+//!
+//! Each [`crate::CommandSpec`] lists its requirements (`requires`) next to its id. A requirement
+//! is something the command cannot run without — an open design to mesh, a material to give
+//! plasticity to, a result to contour — never a workflow order: a script that builds a model step
+//! by step meets each command's requirements as it goes.
+//!
+//! [`Session::execute`] checks them before running a command, so a command whose requirement is
+//! missing fails at once, with no partial work, naming each missing piece and the toolbar entry
+//! that provides it ([`Unavailable`]). The desktop UI reads the same check
+//! ([`Session::availability`]) to grey the ribbon buttons, the command search and Solve, with the
+//! same text as their tooltip. Every check is a count or a few comparisons, cheap enough to run
+//! for every button on every frame.
+
+use serde::Serialize;
+
+use crate::{CommandSpec, Session, catalogue};
+
+/// Something a command needs in the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Requirement {
+    /// An open SolidCraft design (`geometry.open`).
+    Design,
+    /// Geometry to mesh: an open design or an imported surface.
+    Geometry,
+    /// A datum plane, axis or point.
+    Datum,
+    /// A datum plane (what a partition cuts by).
+    DatumPlane,
+    DatumAxis,
+    DatumPoint,
+    /// A partition of the design.
+    Partition,
+    /// A face merge.
+    FaceMerge,
+    /// A stitch.
+    Stitch,
+    /// A face split.
+    FaceSplit,
+    /// A defeature.
+    Defeature,
+    /// An edge seed.
+    Seed,
+    /// A size control.
+    SizeControl,
+    /// A saved mesh plan.
+    MeshPlan,
+    /// A relaxation field kept by `mesh.node.relax`.
+    Relaxation,
+    /// At least one mesh node.
+    Nodes,
+    /// At least one element.
+    Mesh,
+    /// Something to analyse: elements, point masses or springs, or only fluid steps (whose
+    /// domains carry their own grid) — the model check's first rule.
+    Analysable,
+    /// A material for the elements: met when there is a material or no element.
+    ElementMaterial,
+    /// A section for the elements: met when there is a section or no element.
+    ElementSection,
+    Set,
+    /// A set or a reference point (what boundary conditions, masses and springs act on).
+    Target,
+    Material,
+    Section,
+    ReferencePoint,
+    Coupling,
+    Contact,
+    Tie,
+    Mass,
+    Spring,
+    BoundaryCondition,
+    Load,
+    /// An amplitude.
+    Amplitude,
+    FluidDomain,
+    /// An initial field.
+    InitialField,
+    Step,
+    /// No static step that activates none of the model's boundary conditions and loads
+    /// ([`fieldcraft_model::Model::idle_steps`]).
+    ActiveStep,
+    /// A solved step's result (current or stale).
+    Result,
+    /// A grid or time series imported from VTU.
+    ExternalResults,
+    /// A native result or the visible imported time series.
+    AnimationSource,
+    /// Results on the display.
+    ResultsShown,
+    /// A flow result (a fluid step's): what slices, flow on surfaces, streamlines and flow
+    /// measurements draw.
+    FluidResult,
+    /// Modes to show (a frequency, buckling or cavity step's).
+    ModalResult,
+    /// A displacement field to deform the shape by (static, frequency or explicit steps).
+    DisplacementResult,
+    /// Stresses and reactions (static or explicit steps).
+    StressResult,
+    /// A saved view.
+    SavedView,
+    /// A render.
+    Render,
+}
+
+use crate::results::Kind;
+
+/// Whether some solved step is of a kind `fits` accepts (the results tools take a `step`, so the
+/// step shown does not decide).
+fn solved_kinds(s: &Session, fits: impl Fn(&Kind<'_>) -> bool) -> bool {
+    s.result_steps().filter_map(|(name, _)| s.latest_result(name)).any(|(r, _)| fits(&r.kind()))
+}
+
+impl Requirement {
+    /// Whether the session meets it.
+    pub fn met(self, s: &Session) -> bool {
+        let m = &s.model;
+        let has_elements = !m.elements().is_empty();
+        match self {
+            Requirement::Design => s.design.is_some(),
+            Requirement::Geometry => s.design.is_some() || !s.surfaces.is_empty(),
+            Requirement::Datum => !m.datums().is_empty(),
+            Requirement::DatumPlane => m.datums().values().any(|d| d.plane().is_some()),
+            Requirement::DatumAxis => m.datums().values().any(|d| d.axis().is_some()),
+            Requirement::DatumPoint => m.datums().values().any(|d| d.point().is_some()),
+            Requirement::Partition => !m.partitions().is_empty(),
+            Requirement::FaceMerge => !m.face_merges().is_empty(),
+            Requirement::Stitch => !m.stitches().is_empty(),
+            Requirement::FaceSplit => !m.face_splits().is_empty(),
+            Requirement::Defeature => !m.defeatures().is_empty(),
+            Requirement::Seed => !m.seeds().is_empty(),
+            Requirement::SizeControl => !m.size_controls().is_empty(),
+            Requirement::MeshPlan => !m.mesh_plans().is_empty(),
+            Requirement::Relaxation => !m.relaxations().is_empty(),
+            Requirement::Nodes => !m.nodes().is_empty(),
+            Requirement::Mesh => has_elements,
+            Requirement::Analysable => {
+                has_elements
+                    || !m.masses().is_empty()
+                    || !m.springs().is_empty()
+                    || (!m.steps().is_empty() && m.steps().iter().all(|st| st.procedure.fluid_domain().is_some()))
+            }
+            Requirement::ElementMaterial => !has_elements || !m.materials().is_empty(),
+            Requirement::ElementSection => !has_elements || !m.sections().is_empty(),
+            Requirement::Set => !m.sets().is_empty(),
+            Requirement::Target => !m.sets().is_empty() || !m.reference_points().is_empty(),
+            Requirement::Material => !m.materials().is_empty(),
+            Requirement::Section => !m.sections().is_empty(),
+            Requirement::ReferencePoint => !m.reference_points().is_empty(),
+            Requirement::Coupling => !m.couplings().is_empty(),
+            Requirement::Contact => !m.contacts().is_empty(),
+            Requirement::Tie => !m.ties().is_empty(),
+            Requirement::Mass => !m.masses().is_empty(),
+            Requirement::Spring => !m.springs().is_empty(),
+            Requirement::BoundaryCondition => !m.boundary_conditions().is_empty(),
+            Requirement::Load => !m.loads().is_empty(),
+            Requirement::Amplitude => !m.amplitudes().is_empty(),
+            Requirement::FluidDomain => !m.fluid_domains().is_empty(),
+            Requirement::InitialField => !m.initial_fields().is_empty(),
+            Requirement::Step => !m.steps().is_empty(),
+            Requirement::ActiveStep => m.idle_steps().next().is_none(),
+            Requirement::Result => s.result_steps().next().is_some(),
+            Requirement::FluidResult => solved_kinds(s, |k| matches!(k, Kind::Fluid(_))),
+            Requirement::ModalResult => solved_kinds(s, |k| matches!(k, Kind::Frequency(_) | Kind::Buckling(_) | Kind::Cavity(_))),
+            Requirement::DisplacementResult => solved_kinds(s, |k| matches!(k, Kind::Static(_) | Kind::Frequency(_) | Kind::Explicit(_))),
+            Requirement::StressResult => solved_kinds(s, |k| matches!(k, Kind::Static(_) | Kind::Explicit(_))),
+            Requirement::ExternalResults => s.external_results().is_some(),
+            Requirement::AnimationSource => {
+                if crate::external_view::visible(s).is_some() {
+                    s.external_results().is_some_and(|data| data.frames.len() > 1)
+                } else {
+                    s.result_steps().next().is_some()
+                }
+            }
+            Requirement::ResultsShown => s.results_view.is_some() || crate::external_view::visible(s).is_some(),
+            Requirement::SavedView => !s.view.views.is_empty(),
+            Requirement::Render => !s.view.renders.is_empty(),
+        }
+    }
+
+    /// What is missing, as a noun phrase ("a material").
+    pub fn what(self) -> &'static str {
+        match self {
+            Requirement::Design => "an open design",
+            Requirement::Geometry => "geometry (an open design or an imported surface)",
+            Requirement::Datum => "a datum",
+            Requirement::DatumPlane => "a datum plane",
+            Requirement::DatumAxis => "a datum axis",
+            Requirement::DatumPoint => "a datum point",
+            Requirement::Partition => "a partition",
+            Requirement::FaceMerge => "a face merge",
+            Requirement::Stitch => "a stitch",
+            Requirement::FaceSplit => "a face split",
+            Requirement::Defeature => "a defeature",
+            Requirement::Seed => "a seed",
+            Requirement::SizeControl => "a local size",
+            Requirement::MeshPlan => "a mesh plan",
+            Requirement::Relaxation => "a relaxation field",
+            Requirement::Nodes => "mesh nodes",
+            Requirement::Mesh | Requirement::Analysable => "a mesh",
+            Requirement::ElementMaterial | Requirement::Material => "a material",
+            Requirement::ElementSection | Requirement::Section => "a section",
+            Requirement::Set => "a set",
+            Requirement::Target => "a set or a reference point",
+            Requirement::ReferencePoint => "a reference point",
+            Requirement::Coupling => "a coupling",
+            Requirement::Contact => "a contact",
+            Requirement::Tie => "a tie",
+            Requirement::Mass => "a point mass",
+            Requirement::Spring => "a spring or dashpot",
+            Requirement::BoundaryCondition => "a boundary condition",
+            Requirement::Load => "a load",
+            Requirement::Amplitude => "an amplitude",
+            Requirement::FluidDomain => "a fluid domain",
+            Requirement::InitialField => "an initial field",
+            Requirement::Step => "a step",
+            Requirement::ActiveStep => "every static step with its boundary conditions and loads active",
+            Requirement::Result => "a solved step",
+            Requirement::ExternalResults => "imported VTU results",
+            Requirement::AnimationSource => "a solved step or an imported time series",
+            Requirement::ResultsShown => "results on the display",
+            Requirement::FluidResult => "a solved fluid step",
+            Requirement::ModalResult => "a solved frequency, buckling or cavity step",
+            Requirement::DisplacementResult => "a solved static, frequency or explicit step",
+            Requirement::StressResult => "a solved static or explicit step",
+            Requirement::SavedView => "a saved view",
+            Requirement::Render => "a render",
+        }
+    }
+
+    /// The command that provides it.
+    pub fn provider(self) -> &'static str {
+        match self {
+            Requirement::Design | Requirement::Geometry => "geometry.open",
+            Requirement::Datum | Requirement::DatumPlane => "geometry.datum",
+            Requirement::DatumAxis => "geometry.datum.axis",
+            Requirement::DatumPoint => "geometry.datum.point",
+            Requirement::Partition => "geometry.partition",
+            Requirement::FaceMerge => "geometry.faces.merge",
+            Requirement::Stitch => "geometry.stitch",
+            Requirement::FaceSplit => "geometry.face.split",
+            Requirement::Defeature => "geometry.defeature",
+            Requirement::Seed => "mesh.seed.edge",
+            Requirement::SizeControl => "mesh.size.set",
+            Requirement::MeshPlan => "mesh.plan",
+            Requirement::Relaxation => "mesh.node.relax",
+            Requirement::Nodes => "mesh.node.add",
+            Requirement::Mesh | Requirement::Analysable => "mesh.tet.generate",
+            Requirement::ElementMaterial | Requirement::Material => "model.material.create",
+            Requirement::ElementSection | Requirement::Section => "model.section.create",
+            Requirement::Set | Requirement::Target => "model.set.create",
+            Requirement::ReferencePoint => "model.reference_point.create",
+            Requirement::Coupling => "model.coupling.create",
+            Requirement::Contact => "interaction.contact.pair",
+            Requirement::Tie => "interaction.tie",
+            Requirement::Mass => "model.mass.create",
+            Requirement::Spring => "model.spring.create",
+            Requirement::BoundaryCondition => "model.boundary_condition.create",
+            Requirement::Load => "model.load.create",
+            Requirement::Amplitude => "model.amplitude.create",
+            Requirement::FluidDomain => "model.fluid_domain.create",
+            Requirement::InitialField => "model.initial_field.map",
+            Requirement::Step => "model.step.create",
+            Requirement::ActiveStep => "model.step.activate",
+            Requirement::Result => "solve.run",
+            Requirement::ExternalResults => "results.import.vtu",
+            Requirement::AnimationSource => "results.import.vtu",
+            Requirement::ResultsShown => "results.contour",
+            Requirement::FluidResult | Requirement::ModalResult | Requirement::DisplacementResult | Requirement::StressResult => "solve.run",
+            Requirement::SavedView => "view.save",
+            Requirement::Render => "results.render.save",
+        }
+    }
+
+    /// Where the provider is on the toolbar: "Properties › Material".
+    pub fn place(self) -> String {
+        let id = self.provider();
+        match catalogue::entry_of(id) {
+            Some(c) => format!("{} › {}", c.tab.label(), c.label),
+            None => id.to_string(),
+        }
+    }
+}
+
+impl crate::schema::Collection {
+    /// What an item of the collection is as a requirement: its [`Requirement::provider`] is the
+    /// command that makes one, which a form offers when a reference field has nothing to pick.
+    pub fn requirement(self) -> Requirement {
+        use crate::schema::Collection as C;
+        match self {
+            C::Set => Requirement::Set,
+            C::Material => Requirement::Material,
+            C::Section => Requirement::Section,
+            C::ReferencePoint => Requirement::ReferencePoint,
+            C::Coupling => Requirement::Coupling,
+            C::Contact => Requirement::Contact,
+            C::Tie => Requirement::Tie,
+            C::Mass => Requirement::Mass,
+            C::Spring => Requirement::Spring,
+            C::BoundaryCondition => Requirement::BoundaryCondition,
+            C::Load => Requirement::Load,
+            C::Amplitude => Requirement::Amplitude,
+            C::FluidDomain => Requirement::FluidDomain,
+            C::Step => Requirement::Step,
+            C::SolvedStep => Requirement::Result,
+            C::Body => Requirement::Design,
+            C::Datum => Requirement::Datum,
+            C::DatumPlane => Requirement::DatumPlane,
+            C::DatumAxis => Requirement::DatumAxis,
+            C::DatumPoint => Requirement::DatumPoint,
+            C::Partition => Requirement::Partition,
+            C::FaceMerge => Requirement::FaceMerge,
+            C::Stitch => Requirement::Stitch,
+            C::FaceSplit => Requirement::FaceSplit,
+            C::SizeControl => Requirement::SizeControl,
+            C::Defeature => Requirement::Defeature,
+            C::InitialField => Requirement::InitialField,
+            C::MeshPlan => Requirement::MeshPlan,
+            C::Relaxation => Requirement::Relaxation,
+            C::SavedView => Requirement::SavedView,
+            C::Render => Requirement::Render,
+        }
+    }
+}
+
+/// A requirement the session does not meet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Missing(pub Requirement);
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Needs {} — {}", self.0.what(), self.0.place())
+    }
+}
+
+/// Why a command cannot run now: every requirement it misses, in its spec's order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unavailable {
+    pub command: &'static str,
+    pub missing: Vec<Missing>,
+    /// In place of [`Requirement::Design`]'s line, when the session has imported surfaces and no
+    /// design: why they do not stand in for one (triangles without a B-rep, #1049), naming the
+    /// first surface's file and the way out.
+    pub no_brep: Option<String>,
+}
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} cannot run yet. {}", self.command, self.joined("; "))
+    }
+}
+
+impl Unavailable {
+    fn joined(&self, separator: &str) -> String {
+        self.missing
+            .iter()
+            .map(|m| match (&self.no_brep, m) {
+                (Some(why), Missing(Requirement::Design)) => why.clone(),
+                _ => m.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(separator)
+    }
+
+    /// The missing pieces, one per line.
+    pub fn lines(&self) -> String {
+        self.joined("\n")
+    }
+
+    /// A hover text: `head`, then the missing pieces when there are any.
+    pub fn tip(head: &str, missing: Option<&Unavailable>) -> String {
+        match missing {
+            Some(u) => format!("{head}\n\n{}", u.lines()),
+            None => head.to_string(),
+        }
+    }
+
+    /// As JSON for the control channel and listings: `{"reason", "missing": [{"requirement",
+    /// "what", "provider", "place"}]}`.
+    pub fn to_json(&self) -> serde_json::Value {
+        let missing: Vec<serde_json::Value> = self
+            .missing
+            .iter()
+            .map(|Missing(r)| serde_json::json!({"requirement": r, "what": r.what(), "provider": r.provider(), "place": r.place()}))
+            .collect();
+        serde_json::json!({"reason": self.lines(), "missing": missing})
+    }
+}
+
+impl Session {
+    /// Whether `spec` can run now: `Err` names every requirement it misses.
+    pub fn availability(&self, spec: &CommandSpec) -> std::result::Result<(), Unavailable> {
+        let missing: Vec<Missing> = spec.requires.iter().filter(|r| !r.met(self)).map(|&r| Missing(r)).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let no_brep = (self.design.is_none() && missing.contains(&Missing(Requirement::Design)))
+            .then(|| self.surfaces.first())
+            .flatten()
+            .map(|t| fieldcraft_geometry::formats::no_brep(if t.file.is_empty() { &t.name } else { &t.file }));
+        Err(Unavailable { command: spec.id, missing, no_brep })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EngineError, commands};
+    use serde_json::json;
+
+    fn missing(s: &Session, id: &str) -> Vec<Requirement> {
+        let spec = crate::find_command(id).unwrap();
+        s.availability(spec).err().map(|u| u.missing.into_iter().map(|Missing(r)| r).collect()).unwrap_or_default()
+    }
+
+    /// Every command in an empty session is either available or names what it misses, with the
+    /// toolbar entry that provides it; and running one that misses something fails at once with
+    /// that same message, leaving the session as it was.
+    #[test]
+    fn every_command_in_an_empty_session_runs_or_names_what_it_misses() {
+        for spec in commands() {
+            let mut s = Session::default();
+            match s.availability(spec) {
+                Ok(()) => {}
+                Err(u) => {
+                    assert!(!u.missing.is_empty(), "{}", spec.id);
+                    for Missing(r) in &u.missing {
+                        assert!(crate::find_command(r.provider()).is_some(), "{}: {r:?}", spec.id);
+                        assert!(catalogue::entry_of(r.provider()).is_some(), "{}: {r:?} has no toolbar entry", spec.id);
+                        assert!(!r.met(&s));
+                    }
+                    let journal = s.journal.len();
+                    let e = s.execute(spec.id, &json!({})).unwrap_err();
+                    assert_eq!(e, EngineError::Unavailable(u.clone()), "{}", spec.id);
+                    assert!(e.to_string().contains("Needs "), "{e}");
+                    assert_eq!(s.journal.len(), journal);
+                }
+            }
+        }
+    }
+
+    /// Each provider meets what it provides on its own: a requirement is never one its provider
+    /// itself cannot meet from an empty model (no circular greying).
+    #[test]
+    fn providers_are_not_greyed_by_what_they_provide() {
+        for spec in commands() {
+            for r in spec.requires {
+                let provider = crate::find_command(r.provider()).unwrap();
+                assert!(!provider.requires.contains(r), "{} provides {r:?} but requires it", provider.id);
+            }
+        }
+    }
+
+    /// A collection's requirement is met exactly when it has a name to pick, and its provider is
+    /// a command on the toolbar.
+    #[test]
+    fn collections_require_what_they_list() {
+        use crate::schema::Collection as C;
+        let all = [
+            C::Set,
+            C::Material,
+            C::Section,
+            C::ReferencePoint,
+            C::Coupling,
+            C::Contact,
+            C::Tie,
+            C::Mass,
+            C::Spring,
+            C::BoundaryCondition,
+            C::Load,
+            C::Amplitude,
+            C::FluidDomain,
+            C::Step,
+            C::SolvedStep,
+            C::Body,
+            C::Datum,
+            C::DatumPlane,
+            C::DatumAxis,
+            C::DatumPoint,
+            C::Partition,
+            C::FaceMerge,
+            C::Stitch,
+            C::FaceSplit,
+            C::Defeature,
+        ];
+        let empty = Session::default();
+        for c in all {
+            let r = c.requirement();
+            assert!(empty.names(c).is_empty() && !r.met(&empty), "{c:?}");
+            assert!(catalogue::entry_of(r.provider()).is_some(), "{c:?}");
+        }
+        let mut s = Session::default();
+        s.execute("model.material.create", &json!({"name": "Steel", "elastic": {"type": "isotropic", "young": 210000, "poisson": 0.3}})).unwrap();
+        assert!(C::Material.requirement().met(&s) && s.names(C::Material) == ["Steel"]);
+    }
+
+    #[test]
+    fn targeted_requirements() {
+        let empty = Session::default();
+        assert_eq!(missing(&empty, "model.material.plasticity"), [Requirement::Material]);
+        assert_eq!(missing(&empty, "results.contour"), [Requirement::Result]);
+        assert_eq!(missing(&empty, "solve.static"), [Requirement::Analysable, Requirement::Step]);
+        assert_eq!(missing(&empty, "mesh.tet.generate"), [Requirement::Design]);
+        assert!(missing(&empty, "model.material.create").is_empty());
+        assert!(missing(&empty, "model.step.create").is_empty());
+
+        // Meshed, nothing defined: solving needs a material, a section and a step.
+        let mut meshed = Session::default();
+        let cube = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]];
+        meshed.execute("mesh.block", &json!({"body": "B", "kind": "hex8", "corners": cube, "divisions": [1, 1, 1]})).unwrap();
+        assert_eq!(missing(&meshed, "solve.static"), [Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step]);
+        let e = meshed.execute("solve.run", &json!({})).unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "solve.run cannot run yet. Needs a material — Properties › Material; Needs a section — Properties › Section; Needs a step — Steps › Step"
+        );
+
+        // A static step that activates none of the model's boundary conditions and loads is not
+        // ready to solve: the button says so, the check names the step and what it leaves out,
+        // and so does the solve (A4-3).
+        let mut idle = Session::default();
+        crate::cmd::solve::tests::cantilever(&mut idle);
+        idle.execute("model.step.create", &json!({"name": "Idle", "procedure": {"type": "static"}})).unwrap();
+        assert_eq!(missing(&idle, "solve.run"), [Requirement::ActiveStep]);
+        let check = idle.execute("model.check", &json!({})).unwrap().to_string();
+        assert!(check.contains("step `Idle`") && check.contains("clamp") && check.contains("push"), "{check}");
+        let e = idle.execute("solve.static", &json!({"step": "Idle"})).unwrap_err().to_string();
+        assert!(e.contains("step `Idle`") && e.contains("clamp") && e.contains("push"), "{e}");
+        // A frequency step may be free-free.
+        idle.execute("model.step.delete", &json!({"name": "Idle"})).unwrap();
+        idle.execute("model.step.create", &json!({"name": "Free", "procedure": {"type": "frequency", "modes": 4}})).unwrap();
+        assert!(missing(&idle, "solve.run").is_empty());
+
+        // A defined, solved cantilever: everything a result needs is there.
+        let mut solved = Session::default();
+        crate::cmd::solve::tests::cantilever(&mut solved);
+        assert!(missing(&solved, "solve.run").is_empty());
+        solved.execute("solve.run", &json!({})).unwrap();
+        for id in ["results.contour", "results.deformed", "solve.probe", "results.clear", "model.material.plasticity"] {
+            assert!(missing(&solved, id).is_empty(), "{id}");
+        }
+    }
+}

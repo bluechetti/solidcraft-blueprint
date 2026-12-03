@@ -1,0 +1,349 @@
+//! Where the model is in the analysis workflow: the setup checklist ([`Session::progress`]).
+//!
+//! The stages run geometry, preparation, mesh, material, sets, section, boundary conditions,
+//! loads, step, solve, results: each comes after every stage whose command provides what its own
+//! command requires (a section needs a material and a set). Each has whether it is done, the
+//! next one to do, still to do, blocked (its command cannot run yet) or optional, and the command
+//! that provides it. It is a guide, never a gate: a script can define things in any order, and
+//! [`crate::requirement`] still decides what each command needs.
+//!
+//! Each stage is a [`Requirement`] check (a count), and Solve also reads the model check's first
+//! error, so the whole list costs one [`fieldcraft_model::Model::check`]: the desktop reads it
+//! once per model change, and `model.check` returns it as `progress`.
+
+use fieldcraft_model::{Procedure, Severity};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::Session;
+use crate::requirement::Requirement;
+
+/// A step of the analysis workflow, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Geometry,
+    /// Seeds and partitions that steer the mesh (optional).
+    Prepare,
+    Mesh,
+    Material,
+    Sets,
+    Section,
+    BoundaryConditions,
+    Loads,
+    Step,
+    Solve,
+    Results,
+}
+
+impl Stage {
+    pub const ALL: [Stage; 11] = [
+        Stage::Geometry,
+        Stage::Prepare,
+        Stage::Mesh,
+        Stage::Material,
+        Stage::Sets,
+        Stage::Section,
+        Stage::BoundaryConditions,
+        Stage::Loads,
+        Stage::Step,
+        Stage::Solve,
+        Stage::Results,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::Geometry => "Geometry",
+            Stage::Prepare => "Seeds & partitions",
+            Stage::Mesh => "Mesh",
+            Stage::Material => "Material",
+            Stage::Section => "Section",
+            Stage::Sets => "Sets",
+            Stage::BoundaryConditions => "Boundary conditions",
+            Stage::Loads => "Loads",
+            Stage::Step => "Step",
+            Stage::Solve => "Solve",
+            Stage::Results => "Results",
+        }
+    }
+
+    /// What it checks; its provider is the command the stage starts.
+    fn requirement(self) -> Requirement {
+        match self {
+            Stage::Geometry => Requirement::Geometry,
+            Stage::Prepare => Requirement::Seed,
+            Stage::Mesh => Requirement::Analysable,
+            Stage::Material => Requirement::Material,
+            Stage::Section => Requirement::Section,
+            Stage::Sets => Requirement::Set,
+            Stage::BoundaryConditions => Requirement::BoundaryCondition,
+            Stage::Loads => Requirement::Load,
+            Stage::Step => Requirement::Step,
+            Stage::Solve => Requirement::Result,
+            Stage::Results => Requirement::ResultsShown,
+        }
+    }
+}
+
+/// Where a stage is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Done,
+    /// The first stage still to do.
+    Next,
+    /// Still to do after the next one; its command can already run.
+    Todo,
+    /// Its command cannot run yet (`detail` says why).
+    Blocked,
+    /// Not done, and not needed for this model.
+    Optional,
+    /// Done, but what it was made from changed since (`detail` says what): a mesh made before
+    /// its seeds or partitions changed.
+    Outdated,
+}
+
+/// One row of the checklist.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StageState {
+    pub stage: Stage,
+    pub label: &'static str,
+    pub status: Status,
+    /// The command that does it.
+    pub command: &'static str,
+    /// Where that command is on the toolbar ("Properties › Material").
+    pub place: String,
+    /// Why it is blocked: what its command misses, or the model check's first error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl Session {
+    /// The setup checklist for the current model (one model check).
+    pub fn progress(&self) -> Vec<StageState> {
+        let first_error = self.model.check().into_iter().find(|d| d.severity == Severity::Error);
+        self.progress_given(first_error.map(|d| d.to_string()))
+    }
+
+    /// The checklist, given the model check's first error (`model.check` has run it already).
+    pub(crate) fn progress_given(&self, first_error: Option<String>) -> Vec<StageState> {
+        let m = &self.model;
+        let analysable = Requirement::Analysable.met(self);
+        // Models without elements (point masses, fluid domains) need no material or section.
+        let elementless = analysable && m.elements().is_empty();
+        let modal_only = !m.steps().is_empty() && m.steps().iter().all(|st| matches!(st.procedure, Procedure::Frequency { .. }));
+        // Transient dynamics may leave a body free and unloaded (a drop, a flight onto a wall: initial
+        // velocities drive it): no support or load needed.
+        let dynamic_only = !m.steps().is_empty() && m.steps().iter().all(|st| st.procedure.is_dynamic());
+        // A model driven by a prescribed displacement or temperature needs no load either.
+        let driven = m.boundary_conditions().values().any(|bc| bc.drives());
+        let mut next_given = false;
+        Stage::ALL
+            .into_iter()
+            .map(|stage| {
+                let r = stage.requirement();
+                let done = r.met(self) || (stage == Stage::Geometry && analysable);
+                let optional = match stage {
+                    Stage::Prepare => true,
+                    Stage::Material | Stage::Section => elementless,
+                    Stage::BoundaryConditions => dynamic_only,
+                    Stage::Loads => modal_only || driven || dynamic_only,
+                    _ => false,
+                };
+                let command = r.provider();
+                let blocked = match crate::find_command(command).map(|spec| self.availability(spec)) {
+                    Some(Err(u)) => Some(u.lines()),
+                    _ if stage == Stage::Solve => first_error.clone(),
+                    _ => None,
+                };
+                let outdated = if done && stage == Stage::Mesh { self.mesh_outdated() } else { None };
+                let (status, detail) = if let Some(why) = outdated {
+                    (Status::Outdated, Some(why))
+                } else if done {
+                    (Status::Done, None)
+                } else if optional {
+                    (Status::Optional, None)
+                } else if blocked.is_some() {
+                    next_given = true;
+                    (Status::Blocked, blocked)
+                } else if next_given {
+                    (Status::Todo, None)
+                } else {
+                    next_given = true;
+                    (Status::Next, None)
+                };
+                StageState { stage, label: stage.label(), status, command, place: r.place(), detail }
+            })
+            .collect()
+    }
+}
+
+impl Session {
+    /// Why the mesh no longer matches what steers it: seeds, partitions or the datums they cut
+    /// by changed after the last mesher ran (the journal says what ran when). `None` when it
+    /// matches, or no mesher made it.
+    pub fn mesh_outdated(&self) -> Option<String> {
+        let mesher = self.journal.iter().rposition(|(c, _)| crate::MESHERS.iter().any(|(m, _)| m == c))?;
+        let (command, _) = self.journal.get(mesher)?;
+        let mut changed = Vec::new();
+        for (c, _) in self.journal.get(mesher + 1..).unwrap_or_default() {
+            let what = match c.as_str() {
+                "mesh.seed.edge" | "mesh.seed.face" | "mesh.seed.clear" => "Seeds",
+                "geometry.partition" | "geometry.partition.delete" | "geometry.partition.suppress" => "Partitions",
+                "geometry.datum.edit" | "geometry.datum.suppress" => "Datum planes",
+                _ => continue,
+            };
+            if !changed.contains(&what) {
+                changed.push(what);
+            }
+        }
+        let place = crate::catalogue::entry_of(command).map_or_else(|| command.clone(), |e| format!("{} › {}", e.tab.label(), e.label));
+        let what = match changed.as_slice() {
+            [] => return None,
+            [one] => one.to_string(),
+            [first @ .., last] => format!("{} and {}", first.join(", "), last.to_lowercase()),
+        };
+        Some(format!("{what} changed since this mesh was made — {place} to remesh"))
+    }
+}
+
+/// The checklist as JSON, with the next stage's command first for agents:
+/// `{"next": {"stage", "command"} | null, "stages": [...]}`.
+pub fn to_json(stages: &[StageState]) -> Value {
+    let next = stages.iter().find(|s| matches!(s.status, Status::Next | Status::Blocked));
+    json!({
+        "next": next.map(|s| json!({"stage": s.stage, "command": s.command, "status": s.status, "detail": s.detail})),
+        "stages": stages,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Status::*;
+
+    fn statuses(s: &Session) -> Vec<(Stage, Status)> {
+        s.progress().into_iter().map(|st| (st.stage, st.status)).collect()
+    }
+
+    fn status(s: &Session, stage: Stage) -> Status {
+        statuses(s).into_iter().find(|(st, _)| *st == stage).map(|(_, st)| st).unwrap()
+    }
+
+    /// The stage that provides `r`: the one whose command is `r`'s provider (a set or a reference
+    /// point is provided by Sets' command, a material for the elements by Material's).
+    fn provided_by(r: Requirement) -> Option<Stage> {
+        Stage::ALL.into_iter().find(|st| st.requirement().provider() == r.provider())
+    }
+
+    /// The checklist's order is the commands' own: every stage comes after each stage its command
+    /// requires (`model.section.create` needs a material and a set, so Sets precedes Section).
+    #[test]
+    fn every_stage_comes_after_what_its_command_requires() {
+        for (at, stage) in Stage::ALL.into_iter().enumerate() {
+            let command = stage.requirement().provider();
+            let spec = crate::find_command(command).unwrap();
+            for &r in spec.requires {
+                let Some(needed) = provided_by(r) else { continue };
+                let before = Stage::ALL.iter().position(|st| *st == needed).unwrap();
+                assert!(before < at, "{stage:?} ({command}) needs {r:?} from {needed:?}, which comes after it in Stage::ALL");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_model_starts_with_geometry() {
+        let s = Session::default();
+        let p = s.progress();
+        assert_eq!(p.len(), Stage::ALL.len());
+        assert_eq!((p[0].stage, p[0].status, p[0].command), (Stage::Geometry, Next, "geometry.open"));
+        assert_eq!(status(&s, Stage::Prepare), Optional);
+        // Meshing needs a design; solving needs a mesh.
+        assert_eq!(status(&s, Stage::Mesh), Blocked);
+        assert!(p[2].detail.as_deref().is_some_and(|d| d.contains("an open design")));
+        assert_eq!(status(&s, Stage::Material), Todo);
+        assert_eq!(status(&s, Stage::Solve), Blocked);
+        assert_eq!(statuses(&s).iter().filter(|(_, st)| *st == Next).count(), 1);
+    }
+
+    #[test]
+    fn a_meshed_model_asks_for_its_material_next() {
+        let mut s = Session::default();
+        let cube = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]];
+        s.execute("mesh.block", &json!({"body": "B", "kind": "hex8", "corners": cube, "divisions": [1, 1, 1]})).unwrap();
+        assert_eq!(status(&s, Stage::Geometry), Done);
+        assert_eq!(status(&s, Stage::Mesh), Done);
+        assert_eq!(status(&s, Stage::Material), Next);
+        assert_eq!(status(&s, Stage::Section), Blocked);
+        assert_eq!(status(&s, Stage::Step), Todo);
+    }
+
+    #[test]
+    fn a_defined_model_is_ready_to_solve_then_to_show_results() {
+        let mut s = Session::default();
+        crate::cmd::solve::tests::cantilever(&mut s);
+        let before = statuses(&s);
+        for (stage, st) in &before[..9] {
+            assert!(matches!(st, Done | Optional), "{stage:?} {st:?}");
+        }
+        assert_eq!(status(&s, Stage::Solve), Next);
+        assert_eq!(to_json(&s.progress())["next"]["command"], "solve.run");
+        s.execute("solve.run", &json!({})).unwrap();
+        // A solve shows its results.
+        assert!(statuses(&s).iter().all(|(_, st)| matches!(st, Done | Optional)));
+        assert!(to_json(&s.progress())["next"].is_null());
+        s.execute("results.clear", &json!({})).unwrap();
+        assert_eq!(status(&s, Stage::Solve), Done);
+        assert_eq!((status(&s, Stage::Results), to_json(&s.progress())["next"]["command"].clone()), (Next, json!("results.contour")));
+    }
+
+    /// A model driven by a prescribed displacement (rubber-seal) needs no load: the checklist
+    /// agrees with the model check and offers the solve next.
+    #[test]
+    fn a_displacement_driven_model_needs_no_load() {
+        let mut s = Session::default();
+        s.run_script(&crate::sample::rubber_seal()).unwrap();
+        assert!(s.model.loads().is_empty());
+        assert_eq!(status(&s, Stage::Loads), Optional);
+        assert_eq!(status(&s, Stage::Solve), Next, "{:?}", s.progress());
+    }
+
+    /// A free body in transient dynamics (drop-test: no support, only gravity and the floor)
+    /// needs no boundary condition, nor a load (impact): the checklist offers the solve next.
+    #[test]
+    fn a_free_body_in_explicit_dynamics_needs_no_boundary_condition() {
+        let mut s = Session::default();
+        s.execute("file.sample", &json!({"name": "drop-test"})).unwrap();
+        assert!(s.model.boundary_conditions().is_empty());
+        assert_eq!(status(&s, Stage::BoundaryConditions), Optional);
+        assert_eq!(status(&s, Stage::Solve), Next, "{:?}", s.progress());
+        // impact: no support and no load, only an initial velocity onto a rigid wall.
+        s.execute("file.sample", &json!({"name": "impact"})).unwrap();
+        assert!(s.model.loads().is_empty() && s.model.boundary_conditions().is_empty());
+        assert_eq!((status(&s, Stage::BoundaryConditions), status(&s, Stage::Loads)), (Optional, Optional));
+        assert_eq!(status(&s, Stage::Solve), Next, "{:?}", s.progress());
+    }
+
+    /// A seed added after meshing marks the mesh out of date, until a remesh (#342).
+    #[test]
+    fn a_seed_after_the_mesh_marks_it_outdated() {
+        let mut s = Session::default();
+        s.execute("file.sample", &json!({"name": "bracket-hex"})).unwrap();
+        assert_eq!(status(&s, Stage::Mesh), Done);
+        let edge = json!({"body": "Bracket.17", "edge": "F17:section|F2:side:l1"});
+        s.execute("mesh.seed.edge", &json!({"edges": [edge], "count": 6})).unwrap();
+        assert_eq!(status(&s, Stage::Mesh), Outdated);
+        let why = s.mesh_outdated().unwrap();
+        assert!(why.starts_with("Seeds changed since this mesh was made — Mesh › "), "{why}");
+        let v = s.execute("model.check", &json!({})).unwrap();
+        assert!(v.to_string().contains("Seeds changed since this mesh was made"), "{v}");
+    }
+
+    #[test]
+    fn model_check_returns_the_checklist() {
+        let mut s = Session::default();
+        let v = s.execute("model.check", &json!({})).unwrap();
+        assert_eq!(v["progress"]["next"]["command"], "geometry.open");
+        assert_eq!(v["progress"]["stages"].as_array().map(Vec::len), Some(Stage::ALL.len()));
+    }
+}
