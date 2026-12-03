@@ -1,0 +1,161 @@
+[workspace]
+resolver = "3"
+members = ["crates/app", "crates/cl", "crates/gcode", "crates/motion", "crates/post", "crates/sim",
+  "crates/simview", "crates/tools", "crates/ui", "crates/ui-kit", "crates/geometry", "crates/kernel", "crates/gpu",
+  "crates/pathkernel", "xtask"]
+
+[workspace.package]
+version = "0.29.0"
+edition = "2024"
+rust-version = "1.95"
+
+[workspace.dependencies]
+camcraft-app = { path = "crates/app" }
+camcraft-geometry = { path = "crates/geometry" }
+camcraft-cl = { path = "crates/cl" }
+camcraft-gcode = { path = "crates/gcode" }
+camcraft-tools = { path = "crates/tools" }
+camcraft-post = { path = "crates/post" }
+camcraft-sim = { path = "crates/sim" }
+camcraft-motion = { path = "crates/motion" }
+camcraft-pathkernel = { path = "crates/pathkernel" }
+camcraft-gpu = { path = "crates/gpu" }
+camcraft-ui-kit = { path = "crates/ui-kit" }
+
+# ECS - alpha bindings, hard-pinned; expect churn on bumps.
+# flecs_alerts is NOT optional: flecs_ecs_sys 0.2.1's bindings.rs references
+# ecs_alert_desc_t ungated, so the sys crate only compiles with that feature on.
+flecs_ecs = { version = "=0.2.2", default-features = false, features = ["flecs_base", "std", "flecs_alerts"] }
+
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+# Data-parallel batch generation (M5.3 B): rayon's ordered collect keeps a
+# parallel RegenerateAll byte-identical to the serial one. MIT OR
+# Apache-2.0; pure Rust (its deps included), no build scripts of concern.
+rayon = "1"
+
+# Diagnostics to the launching terminal (#163): `tracing` events at the
+# app's seams, printed by `tracing-subscriber`'s fmt layer on stderr and
+# filtered by CAMCRAFT_LOG / RUST_LOG. Both MIT, pure Rust.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi", "std", "tracing-log"] }
+
+# The JS engine - one in the tree (M5.3 F): the post's sandbox (post/js.rs)
+# and the job-script host (app/script) run the same hard-pinned boa.
+boa_engine = "0.21.1"
+
+# Cancellable AI HTTP requests (#1945): rustls with ring, no system TLS.
+# MIT OR Apache-2.0. Proxy discovery and redirects are disabled in the client.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+tokio = { version = "1", features = ["rt", "time", "net", "macros"] }
+# API keys live only in the OS keychain (macOS Keychain, Windows
+# Credential Manager, freedesktop Secret Service over zbus - pure Rust,
+# no libdbus) or in environment variables (#1945). MIT OR Apache-2.0.
+keyring = "4.2"
+# #1945: endpoint URLs are parsed by the same WHATWG parser reqwest uses, so
+# the host the offline and https laws check is the host the socket opens.
+# Already in the lock (through other crates). MIT OR Apache-2.0.
+url = "2.5"
+
+# Platform + dialog deps shared with the UI stack; imgui retired at M1.4.2
+# M-g (the dear-imgui-* trio left with it).
+# camcraft-ui uses egui_wgpu::wgpu so types match the renderer exactly.
+# camcraft-gpu (#2620, the headless compute seam) is the one direct wgpu
+# user: keep one wgpu for Camcraft's GPU code and the patched egui renderer.
+# Default features: a subset of what egui-wgpu's defaults already turn on.
+wgpu = "=30.0.1"
+winit = "=0.30.13"
+rfd = "0.15"
+pollster = "0.4"
+# wasm32 only (#31): the browser's monotonic clock behind std's Instant API
+# (app/src/clock.rs). Already in the lock through winit/egui - no new crate.
+# MIT OR Apache-2.0, pure Rust.
+web-time = "1.1"
+# macOS only (#144): the Objective-C runtime binding winit itself uses
+# (same 0.5 line, already in the lock - no new crate), to give winit's
+# app delegate an applicationShouldTerminate: so Cmd+Q asks first. MIT.
+objc2 = "0.5"
+
+# The shell (M1.4.2 graduation; was the M1.4.1 spike, decision in
+# docs/spike-egui-go-no-go.md): egui stack, MIT OR Apache-2.0 (egui_dock: MIT) - notices in
+# assets/ui/LICENSES.md.
+# Keep the shell, dock and dev-only harness on the same patched egui family
+# ([patch.crates-io] below).
+# 0.37 separates the old default symbol fonts from its bundled text fonts.
+egui = { version = "=0.37.0", features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui-winit = "=0.37.0"
+egui-wgpu = "=0.37.0"
+# "serde": the saved panel arrangement (#2339) is the dock's own tree, so an
+# arrangement keeps its splits, tab order, collapsed leaves and float rects.
+egui_dock = { version = "=0.22.0", features = ["serde"] }
+egui_kittest = { version = "=0.37.0", features = ["wgpu", "snapshot"] }
+# wasm32 only (#31): the browser shell. eframe's web runner owns the canvas,
+# the DOM events and the awaited GPU start-up; wasm-bindgen exports the
+# start function and wasm-bindgen-futures runs the awaits on the browser's
+# event loop. All three were already in the lock (eframe through
+# egui_kittest, the other two through wgpu) - no new crate. MIT OR
+# Apache-2.0. eframe rides the egui set's hard pin; wasm-bindgen's version
+# is what web/build-app-wasm.sh installs the matching CLI for.
+eframe = { version = "=0.37.0", default-features = false, features = ["wgpu", "default_fonts"] }
+wasm-bindgen = "0.2.129"
+wasm-bindgen-futures = "0.4"
+# PNG decode for the UI icon set (assets/ui/*.png -> egui_app/icons.rs).
+# Png only: everything else (formats, headers of other codecs) stays off.
+image = { version = "0.25", default-features = false, features = ["png"] }
+# PNG encode for the headless stock render (#182, app/src/raster.rs): the
+# same png crate `image` already builds on, so no new crate in the tree.
+png = "0.18"
+
+# Polygon booleans/offset - pure-Rust port (BSL-1.0) of the published Clipper2,
+# backing crates/app/src/geo2d.rs. Hard-pinned (young project); the `clipper2`
+# crate alternative is rejected because it builds C++ (our posture is pure Rust,
+# same reasoning as meshalgo's off defaults below). Notice text in
+# assets/ui/LICENSES.md.
+clipper2-rust = "=1.2.0"
+
+# The truck reference kernel of crates/kernel (feature `truck`, booleans and
+# tessellation; its removal is #2922). truck geometry stack (ricosjp), pure
+# Rust, Apache-2.0, hard-pinned because the crates are alpha. meshalgo's
+# default features pull vtkio -> lzma-sys (C code): keep them off and take
+# only `tessellation` (which enables `filters` + spade, both pure Rust).
+# STEP no longer reads through truck-stepio or ruststep (#917, #2790).
+truck-meshalgo = { version = "=0.4.0", default-features = false, features = ["tessellation"] }
+
+# egui 0.37 family (#658, docs/decisions/658-egui-037.md): the egui crates
+# and winit come from SolidCraft's patched vendor/ tree, at one pinned commit
+# of upstream SolidCraft main (tangency-labs/solidcraft; no fork commits),
+# the same commit as the SolidCraft UI kit crates (#655,
+# docs/decisions/655-solidcraft-ui-kit.md; crates/ui/Cargo.toml). Cargo finds
+# each package by name in that repository. Change the rev in all places at
+# once. egui_kittest is the unchanged crates.io 0.37.0: SolidCraft's
+# egui-wgpu is stock in its test-adapter API again, so kittest builds against
+# it without a patch. egui_dock is the unchanged crates.io 0.22.0: its resize
+# handles have no accessible name, and the test harness skips only those
+# (crates/ui/src/egui_app/test_harness.rs).
+[patch.crates-io]
+ecolor = { git = "https://github.com/tangency-labs/solidcraft", rev = "93b055fe32389f43c3dcffe5593ed1097a174eed" }
+eframe = { git = "https://github.com/tangency-labs/solidcraft", rev = "93b055fe32389f43c3dcffe5593ed1097a174eed" }
+egui = { git = "https://github.com/tangency-labs/solidcraft", rev = "93b055fe32389f43c3dcffe5593ed1097a174eed" }
+egui-wgpu = { git = "https://github.com/tangency-labs/solidcraft", rev = "93b055fe32389f43c3dcffe5593ed1097a174eed" }
+egui-winit = { git = "https://github.com/tangency-labs/solidcraft", rev = "93b055fe32389f43c3dcffe5593ed1097a174eed" }
+egui_glow = { git = "https://github.com/tangency-labs/solidcraft", rev = "93b055fe32389f43c3dcffe5593ed1097a174eed" }
+emath = { git = "https://github.com/tangency-labs/solidcraft", rev = "93b055fe32389f43c3dcffe5593ed1097a174eed" }
+epaint = { git = "https://github.com/tangency-labs/solidcraft", rev = "93b055fe32389f43c3dcffe5593ed1097a174eed" }
+epaint_default_fonts = { git = "https://github.com/tangency-labs/solidcraft", rev = "93b055fe32389f43c3dcffe5593ed1097a174eed" }
+winit = { git = "https://github.com/tangency-labs/solidcraft", rev = "93b055fe32389f43c3dcffe5593ed1097a174eed" }
+
+# Third-party code is optimized even in dev builds: an unoptimized
+# tessellation or wgpu pass is 5-20x slower and makes imports feel like
+# freezes. opt-level 1 is as fast as 2 on the compute-heavy suites (motion finish3d: 48.7 s vs 46.7 s;
+# opt-level 0 is 3x slower) and cuts the cold dependency build (#900).
+# Debug info is line tables only (file:line in panics and backtraces) and none for dependencies: the
+# target/ is ~43% smaller. `--config profile.dev.debug=true` restores full info for a debugger session.
+# Release is untouched.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false

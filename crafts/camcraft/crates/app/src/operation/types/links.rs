@@ -1,0 +1,131 @@
+//! Which operation kinds carry the level transitions and links (M11.2
+//! C/D), and the default each kind starts from - one table the stamp,
+//! the project file and the operation page all read. Provenance: our own
+//! parameter model over standard CAM link strategies (`camcraft_motion`'s
+//! `links.rs` names the sources); no vendor material.
+
+use crate::links::{FeedStart, Links};
+
+use super::params::OpParams;
+
+impl OpParams {
+    /// The level transitions and links of a level-ladder kind; `None`
+    /// for every kind without a level ladder to link.
+    #[must_use]
+    pub fn links(&self) -> Option<&Links> {
+        match self {
+            OpParams::Contour { links, .. }
+            | OpParams::Pocket { links, .. }
+            | OpParams::Adaptive2D { links, .. }
+            | OpParams::Offset2D { links, .. }
+            | OpParams::Circular { links, .. }
+            | OpParams::Slot { links, .. }
+            | OpParams::Bore { links, .. }
+            | OpParams::Pocket3D { links, .. }
+            | OpParams::RotaryOffset { links, .. }
+            | OpParams::MultiAxisRough { links, .. } => Some(links),
+            _ => None,
+        }
+    }
+
+    /// [`Self::links`], for the editor.
+    pub fn links_mut(&mut self) -> Option<&mut Links> {
+        match self {
+            OpParams::Contour { links, .. }
+            | OpParams::Pocket { links, .. }
+            | OpParams::Adaptive2D { links, .. }
+            | OpParams::Offset2D { links, .. }
+            | OpParams::Circular { links, .. }
+            | OpParams::Slot { links, .. }
+            | OpParams::Bore { links, .. }
+            | OpParams::Pocket3D { links, .. }
+            | OpParams::RotaryOffset { links, .. }
+            | OpParams::MultiAxisRough { links, .. } => Some(links),
+            _ => None,
+        }
+    }
+
+    /// Whether this operation kind reads a stated [`FeedStart`] height.
+    #[must_use]
+    pub(super) fn reads_feed_start(&self) -> bool {
+        matches!(self, Self::Contour { .. } | Self::Pocket { .. })
+    }
+
+    /// The by-name refusal of a stated [`FeedStart`] on a kind that does
+    /// not read it (#5098), or of an invalid feed-start value.
+    #[must_use]
+    pub(super) fn feed_start_refusal(&self) -> Option<String> {
+        let feed_start = self.links()?.approach.feed_start;
+        if feed_start != FeedStart::Auto && !self.reads_feed_start() {
+            return Some(format!(
+                "{}: only 2D Contour and 2D Pocket read the feed-start height - set it to Auto for this operation",
+                self.kind().info().label
+            ));
+        }
+        feed_start.validate().err().map(str::to_owned)
+    }
+
+    /// The by-name refusal of an invalid approach distance (#3745) or of a
+    /// stated [`FeedStart`] on a kind that does not read it (#4720, #5098).
+    #[must_use]
+    pub(super) fn approach_or_feed_start_refusal(&self) -> Option<String> {
+        let a = &self.links()?.approach;
+        a.approach_distance_refusal()
+            .map(str::to_owned)
+            .or_else(|| self.feed_start_refusal())
+    }
+
+    /// The load door (#5098): a file saved before the door refused it can
+    /// hold a stated [`FeedStart`] on a kind that does not read it. Read
+    /// it as `Auto` (generation already did); `true` when it changed.
+    pub(crate) fn read_unread_feed_start_as_auto(&mut self) -> bool {
+        let reads = self.reads_feed_start();
+        match self.links_mut() {
+            Some(l) if !reads && l.approach.feed_start != FeedStart::Auto => {
+                l.approach.feed_start = FeedStart::Auto;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the operation's `links` values and feed-start target are sane.
+    #[must_use]
+    pub(super) fn links_sane(&self) -> bool {
+        self.links().is_none_or(|l| l.validate().is_ok()) && self.feed_start_refusal().is_none()
+    }
+
+    /// Only 2D Contour and Pocket apply a stated feed start. Offset
+    /// and Adaptive also use the pocket planner, so scope the runtime
+    /// copy here for any file loaded past the command door.
+    pub(in crate::operation) fn generation_links(&self) -> Links {
+        let mut links = self.links().copied().unwrap_or_else(|| self.default_links());
+        if !self.reads_feed_start() {
+            links.approach.feed_start = FeedStart::Auto;
+        }
+        links
+    }
+
+    /// The stepdown this op's depth ladder walks between `top` and
+    /// `bottom` (#2012): the generator's own reading of the ladder mode,
+    /// so a region built at the ladder's planes meets the planes cut. A
+    /// kind without links keeps `stepdown`.
+    #[must_use]
+    pub fn ladder_stepdown(&self, top: f64, bottom: f64, stepdown: f64) -> f64 {
+        self.links().map_or(stepdown, |l| crate::machining2d::ladder_stepdown(&l.approach, top, bottom, stepdown))
+    }
+
+    /// The links a kind posted before M11.2 - what a file without the
+    /// key means and what the stamp and the file leave unwritten: the
+    /// 3-D ladder's pass links have always stayed down where proved, the
+    /// planar ladders' have always hopped.
+    #[must_use]
+    pub fn default_links(&self) -> Links {
+        match self {
+            OpParams::Pocket3D { .. } | OpParams::RotaryOffset { .. } | OpParams::MultiAxisRough { .. } => {
+                Links::ROUGH3D
+            }
+            _ => Links::PLANAR,
+        }
+    }
+}

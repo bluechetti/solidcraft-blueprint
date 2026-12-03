@@ -1,0 +1,1069 @@
+//! M-a: the graduated egui shell — the dock, the View3D-texture law and
+//! the frame every shell draws, moved from the M1.4.1 spike binary into the
+//! lib (docs/spike-egui-go-no-go.md, migration step M-a). The law is the
+//! spike's, unchanged; what changed is where it lives and that the panes
+//! are stubs that name their migration step.
+//!
+//! Since #31 this file holds only what any shell shares - `shell_layout`,
+//! the dock tabs, the viewport panel, the simulation readouts and the
+//! headless proof - and compiles for every target, wasm32 included. The
+//! native window (winit's loop, the surface, GPU bring-up, the per-frame
+//! draw) lives in `shell_window`, built only off wasm32.
+//! Provenance: our own code, graduated from our own spike, specced from the
+//! egui/egui-wgpu/egui_dock docs and vendored sources; no HSMWorks material
+//! involved.
+
+// The unified-wgpu guarantee from the S0 resolution test: every wgpu type in
+// this file names egui_wgpu's re-export, so Renderer and View3D cannot drift
+// apart onto different wgpu majors.
+use egui_wgpu::wgpu;
+
+use crate::interact;
+use crate::state::{DragMode, State};
+
+use super::icons;
+use super::workspace::{PaneBody, Workspace};
+use super::machine_editor;
+use super::machines_pane;
+use super::unsaved_prompt;
+use super::pages;
+use super::panes;
+use super::post_refusal;
+use super::theme;
+use super::viewcube;
+
+pub(crate) const VIEW3D_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Ribbon strip height: the rows and gaps of the theme plus its cell box
+/// (`theme::ribbon_h`) - 88 at the dark defaults. The panel sizes it live
+/// from `theme::current()`; this const is the test fixture's number.
+#[cfg(test)]
+pub(crate) const RIBBON_H: f32 = theme::ribbon_h(&theme::Tokens::DARK);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Tab {
+    Viewport,
+    Browser,
+    Properties,
+    Machines,
+    AiChat,
+    /// #3892: retired - the tool library is its own window now. Kept
+    /// because a saved panel setup can name it; `setups::decode` drops it.
+    Tools,
+    DebugInfo,
+}
+
+impl Tab {
+    pub(crate) fn title(&self) -> &'static str {
+        match self {
+            Tab::Viewport => "Viewport",
+            Tab::Browser => "Browser",
+            Tab::Properties => "Properties",
+            Tab::Machines => "Machines",
+            Tab::AiChat => "AI Chat",
+            Tab::Tools => "Tool library",
+            Tab::DebugInfo => "Debug info",
+        }
+    }
+}
+
+/// The whole shell for one egui pass: keyboard shortcuts, the ribbon and
+/// status strips, and the three-leaf dock. Shared by the live frame (draw)
+/// and the frame tests (tests.rs) so the two can never disagree about
+/// layout; the borrow order is deliberate - each pane reborrows `state` in
+/// sequence, the dock tabs only after the strips end.
+pub(crate) fn shell_layout(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    dock: &mut Workspace,
+    tex: egui::TextureId,
+    icons: Option<&icons::IconSet>,
+    viewport_points: &mut [f32; 2],
+    left_press: &mut Option<[f32; 2]>,
+) {
+    // The document's theme lands here, on the frame edge (M6.1 C): the
+    // world singleton is the truth (command law - undo, the picker, and
+    // a project load all move it between frames), and resolution lives
+    // on this side of the seam (layering). The per-frame cost is a
+    // clone and an equality test; the parse and the style swap happen
+    // only on the change edge, before `current()` is read below.
+    state.sync_theme(ui.ctx());
+    // #5268: the kit's widget registry holds one frame (no growth).
+    super::layout::kit_frame_start();
+    // Ephemeral hover clears every frame before anything recomputes it (the
+    // imgui App::draw law); the viewport's update_hover and the property-page
+    // chip hovers then own it until the pointer moves on.
+    state.geo_hover_drawn = state.geo_hover.take();
+    state.geo_row_marked.clear();
+    super::ui_scale::frame(ui.ctx(), state);
+    panes::shortcuts(ui, state);
+    // #1450: a model file dropped on the window goes through Model's import;
+    // #2950: a drop with a machine or post file goes to those lists instead.
+    if !super::setup_file_drop::take(ui, state) {
+        super::file_drop::take_drop(ui, state);
+    }
+    // The live theme, read once per pass: the strips and every pane below
+    // share one token table, so the widget path and the painted ink cannot
+    // disagree on a retheme (M6.1 A). `ribbon_h` tracks the cell box.
+    let pal = theme::current();
+    // The View door's checkmarks read the dock as it stands; a toggle the
+    // door files lands right after the ribbon, before the dock lays out.
+    dock.settle(state);
+    // #4484: the menu bar over the ribbon, read from the same command table.
+    egui::Panel::top("menu_bar")
+        .frame(egui::Frame::NONE)
+        .exact_size(panes::menu_bar_h(&pal))
+        .show(ui, |ui| panes::menu_bar(ui, &mut *state, &pal));
+    egui::Panel::top("ribbon")
+        .frame(egui::Frame::NONE)
+        .exact_size(theme::ribbon_h(&pal))
+        .show(ui, |ui| {
+            let _s = crate::frame_cost::span("ui/ribbon");
+            panes::ribbon(ui, &mut *state, &pal, icons);
+        });
+    dock.settle(state);
+    egui::Panel::bottom("status")
+        .frame(egui::Frame::NONE)
+        .exact_size(theme::status_h(&pal))
+        .show(ui, |ui| {
+            let _s = crate::frame_cost::span("ui/status");
+            panes::status(ui, &mut *state, &pal, icons);
+        });
+    // #667: the Setups page pick sweep runs here, once a frame, whatever
+    // the dock shows. Viewport clicks route inside the dock (egui_dock
+    // draws leaves breadth-first, so in the default layout the viewport
+    // draws before the properties leaf), so the sweep brackets it:
+    // a properties pane that will not draw this frame - closed, or behind
+    // another tab in its leaf - disarms every pick BEFORE the dock, and a
+    // drawn pane's rows mark their setups during it, the rest disarmed
+    // AFTER it. A pick left armed at a frame's end therefore had its rows
+    // on screen that frame, and the next frame's click sees the result:
+    // no frame where a hidden draft takes a click.
+    state.properties_shown = dock.is_shown(&Tab::Properties);
+    if !state.properties_shown {
+        crate::axis_pick::disarm_all(state);
+        // #673: the locate draft's form is on that pane too - dropped
+        // here, before the dock routes a viewport release to it.
+        crate::locate_pick::disarm(state);
+    }
+    state.locate_form_drawn = false;
+    egui::CentralPanel::default().show(ui, |ui| {
+        // #2384: the start page stands in for the dock while it is up.
+        if super::home::is_open(state) {
+            super::home::page(ui, state, &pal);
+            return;
+        }
+        // #4483: the fold law holds folded side panes at chip width.
+        if dock.hold_folds(&mut state.pane_folds) {
+            ui.ctx().request_repaint();
+        }
+        // #5228: the panes draw as cards over the view, through the seam.
+        dock.show(ui, &pal, &mut ShellTabs {
+            state: &mut *state,
+            tex,
+            icons,
+            viewport_points,
+            left_press,
+        });
+        dock.chips(ui, state, &pal);
+    });
+    // A locate draft whose form the dock did not draw is dropped (#566).
+    crate::locate_pick::sweep(state);
+    crate::axis_pick::disarm_hidden(state); // #664/#667: undrawn rows' picks stop
+    // Last, so it floats over the dock: the #2397 tool shape editor - the
+    // body, the profile and the holder in their own window, with the
+    // settings in Properties. An in-app egui::Window - this is the shell's
+    // only kind of extra surface; the single-OS-window law stands. Closed
+    // by default (`state.tool_shape_editor` is None on a fresh State), so
+    // no panel below it ever moves in the snapshot until something opens it.
+    let windows = crate::frame_cost::span("ui/windows");
+    pages::tool_shape_editor_window(ui.ctx(), state);
+    // #3892: the tool library - same window law, closed on a fresh State.
+    super::tool_library_dialog::tool_library_window(ui.ctx(), state);
+    // #4493: the per-user Settings window - same window law, closed on a fresh State.
+    super::settings_window::window(ui.ctx(), state);
+    // M1.7d: the G-code viewer - same window law as the tool editor (an
+    // in-app egui::Window over the dock; the single-OS-window law
+    // stands). None on a fresh State, closed by ✖, reopened by the next
+    // successful post, so the snapshot never moves until a post happens.
+    super::gcode_view::gcode_window(ui.ctx(), state);
+    // #265: a refused post's reason, kept on screen past the status
+    // line's next write. None on a fresh State, so no snapshot moves.
+    post_refusal::window(ui.ctx(), state);
+    // M3.3 stage C: the machine editor - same window law as both above
+    // (in-app egui::Window over the dock, None on a fresh State, so
+    // snapshots never move until the Setup pane opens it).
+    machine_editor::window(ui.ctx(), state);
+    // #1696: the Report an issue window - same window law (closed on a
+    // fresh State, opened from the status strip's Report door).
+    super::report::window(ui.ctx(), state);
+    super::tips::window(ui.ctx(), state);
+    super::post_dialog::window(ui.ctx(), state);
+    // #339 slice 6: the fixture library dialogs (None on a fresh State).
+    super::fixture_library_dialog::window(ui.ctx(), state);
+    // #2339: the Panel setups window - same window law, closed by default.
+    super::panel_setups::window(ui.ctx(), state);
+    super::guided_setup::window(ui.ctx(), state);
+    // #1874: the length unit of a STEP file that states none.
+    super::step_units_prompt::window(ui.ctx(), state);
+    // #1863: the DXF units prompt (None on a fresh State).
+    super::dxf_units_dialog::window(ui.ctx(), state);
+    // #3608: the changed-on-disk prompt of a held Save (None on a fresh State).
+    super::overwrite_prompt::window(ui.ctx(), state);
+    // #107: the unsaved-changes prompt, last so it sits over everything.
+    unsaved_prompt::window(ui.ctx(), state);
+    drop(windows);
+    // #1507: the panes set the row hover after the viewport drew; a change
+    // needs one more frame for the highlight to follow (or clear).
+    if state.geo_hover != state.geo_hover_drawn {
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Feed this pass's CPU-texture deltas (the font atlas first of all) to the
+/// renderer. 0.36's TexturesDelta asserts on drop unless drained - consume,
+/// don't peek (the S1 panic this replaced was exactly that).
+/// egui-wgpu 0.36 binds one buffer slice per mesh, including meshes with
+/// no vertices or indices. wgpu 30 rejects those zero-length slices.
+pub(crate) fn renderable_paint_job(job: &egui::ClippedPrimitive) -> bool {
+    match &job.primitive {
+        egui::epaint::Primitive::Mesh(mesh) =>
+            !mesh.vertices.is_empty() && !mesh.indices.is_empty(),
+        egui::epaint::Primitive::Callback(_) => true,
+    }
+}
+
+
+struct ShellTabs<'a> {
+    state: &'a mut State,
+    tex: egui::TextureId,
+    icons: Option<&'a icons::IconSet>,
+    viewport_points: &'a mut [f32; 2],
+    left_press: &'a mut Option<[f32; 2]>,
+}
+
+/// The pane bodies, as the workspace seam draws them (#5228). The seam
+/// owns the permanence law (the viewport never closes or floats).
+impl PaneBody for ShellTabs<'_> {
+    fn draw(&mut self, ui: &mut egui::Ui, tab: &Tab) {
+        match tab {
+            Tab::Viewport => {
+                let _s = crate::frame_cost::span("ui/viewport");
+                viewport_panel(
+                    ui,
+                    self.state,
+                    self.tex,
+                    self.viewport_points,
+                    self.left_press,
+                );
+            }
+            Tab::Browser => {
+                // Same seam, same table: every reader of the live theme
+                // calls `current()` (M6.1 C makes it document state).
+                let _s = crate::frame_cost::span("ui/browser");
+                let pal = theme::current();
+                panes::browser(ui, self.state, &pal, self.icons);
+            }
+            Tab::Properties => {
+                let _s = crate::frame_cost::span("ui/properties");
+                let pal = theme::current();
+                pages::properties(ui, self.state, &pal);
+            }
+            // #3892: the tool library is a window now; a dock that still
+            // holds the old tab (a saved setup) drops it on load.
+            Tab::Tools => {}
+            Tab::Machines => {
+                let pal = theme::current();
+                machines_pane::draw(ui, self.state, &pal);
+            }
+            Tab::AiChat => super::ai_chat::draw(ui, self.state),
+            Tab::DebugInfo => super::debug_info::draw(ui, self.state),
+        }
+    }
+}
+
+/// The viewport tab: the 3D image, the pointer law, and the screen-space
+/// overlays. M-e moved the law to `crate::interact`, where the retired
+/// imgui shell had it first: a short LMB press picks (Ctrl adds, the
+/// gesture table), an LMB drag past the click-travel threshold orbits (a
+/// Ctrl/Shift drag in Edge/Face mode with an op open draws a pick box
+/// instead, #979 - `crate::box_pick`), MMB
+/// orbits, RMB pans, wheel dollies toward the cursor. egui's press/drag
+/// bookkeeping differs from winit's raw stream, so the gestures are read
+/// off `ui.input` directly, the same CLICK_TRAVEL_PX law applied by hand;
+/// the spike's simplified mapping is retired.
+fn viewport_panel(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    tex: egui::TextureId,
+    viewport_points: &mut [f32; 2],
+    left_press: &mut Option<[f32; 2]>,
+) {
+    // The camera orbits in the mounted machine's frame (#1993): a lathe
+    // shows its spindle axis across the screen.
+    crate::view_frame::sync(state);
+    // M1.7c move simulation: the timeline is rebuilt from the world on
+    // every document change (`cached_script` below, keyed on
+    // `doc_version`), which is why a document switch needs no reset -
+    // the playhead simply indexes the new program. The transport
+    // bar takes its strip BEFORE the image so `avail` measures what the 3D
+    // view actually gets. Like the view cube and the hover hint, all of it
+    // draws only while the ribbon cell is armed: a snapshot with no
+    // simulation running sees zero churn. The playhead is immediate-mode
+    // view state (AGENTS.md's explicit exemption), never a command.
+    let mut sim_marker: Option<([f64; 3], [f64; 3])> = None;
+    if state.sim.is_some() {
+        let sc = crate::frame_cost::time("ui/viewport.sim_script", || cached_script(state));
+        let total = sc.total.max(0.0);
+        let unit = camcraft_app::units::of(&state.world);
+        // Clamp a stalled frame's dt: a hiccup never teleports the tool
+        // through material. Held while the stock removal is calculated.
+        crate::play_precalc::advance_playhead(state, f64::from(ui.input(|i| i.stable_dt).clamp(0.0, 0.1)), total);
+        let held = crate::play_precalc::holds_playhead(state);
+        let starts = super::sim_steps::cached_op_starts(state);
+        let mut stop = false;
+        ui.horizontal(|ui| {
+            let Some(sim) = state.sim.as_mut() else {
+                return;
+            };
+            let at_end = total > 0.0 && !sim.playing && sim.t >= total;
+            let label = if sim.playing { "Pause" } else { "Play" };
+            if ui
+                .button(label)
+                .on_hover_text("Start or stop the tool at the playhead")
+                .clicked()
+            {
+                if at_end {
+                    // Pressing Play on a finished run rewinds; the
+                    // transport has no separate back-to-start button.
+                    sim.t = 0.0;
+                    sim.playing = true;
+                } else {
+                    sim.playing = !sim.playing;
+                }
+            }
+            if ui.button("Stop").on_hover_text("Leave simulation").clicked() {
+                stop = true;
+            }
+            if total > 0.0 {
+                // #2608: step to an operation's start (sim_steps).
+                super::sim_steps::op_step_buttons(ui, sim, &sc, &starts, held);
+                // #1119: the scrub and the speed have no label beside them.
+                let scrub = ui.add_enabled(!held, egui::Slider::new(&mut sim.t, 0.0..=total).show_value(false));
+                let _ = super::fields::named(scrub, "Simulation time");
+                let speed = egui::ComboBox::from_id_salt("sim_speed")
+                    .selected_text(format!("{:.0}x", sim.speed))
+                    .show_ui(ui, |ui| {
+                        for sp in [1.0, 2.0, 4.0, 8.0] {
+                            ui.selectable_value(&mut sim.speed, sp, format!("{sp:.0}x"));
+                        }
+                    });
+                let _ = super::fields::named(speed.response, "Playback speed");
+                // Readout AFTER the widgets: the scrub sets t this frame.
+                let t = sim.t;
+                ui.label(sim_readout(&sc, t, unit));
+            } else {
+                ui.label(if sc.truncated {
+                    "timeline truncated - too many moves to time"
+                } else {
+                    "nothing to run"
+                });
+            }
+        });
+        crate::play_precalc::transport_row(ui, state);
+        if stop {
+            state.sim = None;
+        } else if !sc.is_empty()
+            && let Some(sim) = &state.sim
+        {
+            // #4266: ONE display frame - the marker sits on the carried
+            // tip, the same pose the tool body draws from
+            // (`world::sim_tool_tris`), not the original program point.
+            sim_marker = sim_marker_pose(&sc, sim.t);
+        }
+        ui.separator();
+    }
+    // M2.3 stage B: the Deviate verdict bar, parallel to the transport -
+    // it takes its strip before the image, and draws only while the
+    // sheet is armed (a snapshot with no verdict sees zero churn). The
+    // sentence is re-derived from the frozen verdict every frame through
+    // the one pure string (actions::deviate_readout - the status line
+    // says the same thing at arming time, from the same function). The
+    // buttons fly the camera to the worst rest and gouge cells: a
+    // located verdict you cannot look at is only half located. Ephemeral
+    // like every other camera move - no command.
+    if let Some(ps) = &state.program_sim {
+        let mut fly: Option<[f64; 3]> = None;
+        let mut export = false;
+        ui.horizontal(|ui| {
+            ui.label(crate::actions::deviate_readout(&ps.dev, state.units()));
+            if ps.dev.rest_cells > 0
+                && let Some(q) = ps.dev.max_rest_at
+                && ui.button("Frame rest").on_hover_text("Look at the worst uncut cell").clicked()
+            {
+                fly = Some([q.x, q.y, q.z]);
+            }
+            if ps.dev.gouge_cells > 0
+                && let Some(q) = ps.dev.max_gouge_at
+                && ui.button("Frame gouge").on_hover_text("Look at the deepest overcut cell").clicked()
+            {
+                fly = Some([q.x, q.y, q.z]);
+            }
+            // M7.2 D: what the program leaves, out as a mesh.
+            if crate::browser_files::button(
+                ui,
+                state.browser_refusal_of(&crate::state::CommandKind::ExportStockDialog),
+                "Export STL",
+                "Write the machined stock as an STL mesh (extracted from the traced field)",
+            ) {
+                export = true;
+            }
+        });
+        if let Some(p) = fly {
+            crate::actions::frame_at(state, p);
+        }
+        if export {
+            state.pending.push_back(crate::state::CommandKind::ExportStockDialog);
+        }
+        ui.separator();
+    }
+    let avail = ui.available_size();
+    if avail.x > 1.0 && avail.y > 1.0 {
+        // The 3D extent deferral (last frame's layout sizes next frame's
+        // target); `interact` hit-tests pointers against viewport_rect,
+        // set below - no separate size channel since M-g.
+        *viewport_points = [avail.x.max(1.0), avail.y.max(1.0)];
+    }
+    let resp = ui.add(
+        egui::Image::from_texture(egui::load::SizedTexture::new(tex, avail))
+            .max_size(avail)
+            .sense(egui::Sense::click_and_drag()),
+    );
+    // The pane's rect is the projection screen, so hit-tests take the same
+    // global pointer coords imgui's viewport_rect fed the raw-event path.
+    let ([rx0, ry0], [rx1, ry1]) = (parr(resp.rect.min), parr(resp.rect.max));
+    state.viewport_rect = ([rx0, ry0], [rx1, ry1]);
+    let pal = theme::current();
+    super::file_drop::paint_hint(ui, resp.rect, &pal);
+    // #2257: the progress overlay while a toolpath generates.
+    // A press on it (Cancel) is the overlay's, never a viewport pick.
+    let overlay = super::gen_overlay::paint(ui, resp.rect, state, &pal);
+    let over_overlay = overlay.is_some_and(|r| ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p)));
+    let hot = resp.hovered() && !over_overlay;
+    state.viewport_hot = hot;
+    let (rw, rh) = (rx1 - rx0, ry1 - ry0);
+    // The M1.5 corner furniture, laid out from the pane rect alone: the
+    // pointer law consults it before it arms any gesture, the overlay
+    // pass draws it last, and both calls see the same rects.
+    let mut hud = viewcube::Hud::with_controls(resp.rect, state.move_handles || state.rotate_handles);
+
+    // One wheel notch must dolly by one line in both shells: egui bakes
+    // `line_scroll_speed` pixels into smooth_scroll_delta, so undo it here
+    // (the imgui shell sees raw mouse_wheel = notches).
+    let line_px = ui.ctx().options(|o| o.input_options.line_scroll_speed).max(1.0);
+    let (pos, mods, mid_press, right_press, left_pressed, left_released, other_released, motion, wheel) =
+        ui.input(|a| {
+            let p = &a.pointer;
+            (
+                p.interact_pos().or_else(|| p.hover_pos()),
+                interact::Mods::from(a.modifiers),
+                p.button_pressed(egui::PointerButton::Middle),
+                p.button_pressed(egui::PointerButton::Secondary),
+                p.button_pressed(egui::PointerButton::Primary),
+                p.button_released(egui::PointerButton::Primary),
+                p.button_released(egui::PointerButton::Middle)
+                    || p.button_released(egui::PointerButton::Secondary),
+                // Frame-to-frame pointer delta. egui's `motion()` only
+                // fills from raw OS motion events (never from PointerMoved
+                // in a kittest harness), while `delta()` tracks every
+                // position change in both the window and the harness - the
+                // per-frame motion both shells want.
+                p.delta(),
+                if a.smooth_scroll_delta.y != 0.0 {
+                    Some(a.smooth_scroll_delta.y / line_px)
+                } else {
+                    None
+                },
+            )
+        });
+
+    // Presses - only over the pane, like the imgui hot-window gate. A press
+    // is remembered, not acted on: the release decides pick vs orbit. The
+    // corner furniture answers first (M1.5): a press inside it acts at
+    // press time and is never remembered, so the release-pick below sees
+    // no press to release and the motion pass sees nothing to promote -
+    // the whole gesture is absorbed, exactly like a ribbon button's.
+    if hot && let Some(p) = pos {
+        let over_hud = hud.as_ref().is_some_and(|h| h.contains(p));
+        if let Some(h) = &hud
+            && over_hud
+            && left_pressed
+            && viewcube::click(state, h, p)
+        {
+            hud = viewcube::Hud::with_controls(resp.rect, state.move_handles || state.rotate_handles);
+        }
+        if !over_hud && interact::inside_viewport(state, parr(p)) {
+            if state.look_at_plane_armed && left_pressed {
+                // #2834: the armed "Look at a work plane" takes this press.
+                crate::look_at_plane::click(state, parr(p));
+            } else if state.look_at_armed && left_pressed {
+                // #2818: the armed "Look at" takes this one press. It is
+                // never remembered, so the release picks nothing.
+                crate::look_at::click(state, parr(p));
+            } else if let Some(tool) = state.nav_tool {
+                // A nav tool owns the drag whatever the button is;
+                // a press remembers nothing, so the release's pick
+                // law sees no press to resolve.
+                if left_pressed || mid_press || right_press {
+                    state.drag = Some(tool);
+                }
+            } else {
+                if mid_press {
+                    state.drag = Some(DragMode::Orbit);
+                }
+                if right_press {
+                    state.drag = Some(DragMode::Pan);
+                }
+                // #1198 b: a press on a move ball starts the body drag and is
+                // never remembered as a pick/orbit press - the ball wins.
+                // #2047: a press on a turn ring likewise starts the turn.
+                if left_pressed && !crate::move_drag::press(state, parr(p)) && !crate::turn_drag::press(state, parr(p)) {
+                    *left_press = Some(parr(p));
+                }
+            }
+        }
+        if let (Some(steps), Some(p)) = (wheel, pos)
+            && rw > 1.0
+            && rh > 1.0
+        {
+            let [x, y] = parr(p);
+            let ndc = [(x - rx0) / rw * 2.0 - 1.0, 1.0 - (y - ry0) / rh * 2.0];
+            state.cam.dolly_cursor(ndc, (rw / rh) as f64, steps);
+        }
+    }
+
+    // #1198 b: Escape drops a body drag in flight - nothing reaches history.
+    let handle_drag = state.body_drag.is_some() || state.body_turn.is_some();
+    if handle_drag
+        && ui.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Escape)
+        })
+    {
+        crate::move_drag::cancel(state);
+        crate::turn_drag::cancel(state);
+    }
+    // #4565: Escape drops the Model page's alignment draft and its preview.
+    if crate::model_align_pick::live(state).is_some() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        crate::model_align_pick::cancel(state);
+    }
+    // The window lost focus (Alt+Tab) or the pointer left it mid-drag: the
+    // release may never arrive, or arrive later from elsewhere - drop the
+    // drag so that no later release sends a move or a turn.
+    if (state.body_drag.is_some() || state.body_turn.is_some())
+        && ui.input(|i| {
+            !i.focused || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false) | egui::Event::PointerGone))
+        })
+    {
+        crate::move_drag::cancel(state);
+        crate::turn_drag::cancel(state);
+    }
+    // Releases. A short press released inside the pane is a pick; a same-
+    // frame press+release (fast click) is handled here, not at the press.
+    // A body drag's release is its one command, never a pick.
+    if left_released && (state.body_drag.is_some() || state.body_turn.is_some()) {
+        left_press.take();
+        crate::move_drag::resnap(state, mods.shift);
+        crate::turn_drag::resnap(state, mods.shift);
+        crate::move_drag::release(state);
+        crate::turn_drag::release(state);
+    } else if left_released {
+        let press = left_press.take();
+        if state.drag.is_some() {
+            state.drag = None;
+        }
+        // #979: a pick box's release adds what it holds, as one command.
+        if let Some(mut b) = state.pick_box.take() {
+            if let Some(p) = pos {
+                b[1] = parr(p);
+            }
+            crate::box_pick::finish(state, b);
+        }
+        if let (Some(q), Some(p)) = (press, pos)
+            && (p - egui::pos2(q[0], q[1])).length() <= interact::CLICK_TRAVEL_PX
+            && interact::inside_viewport(state, parr(p))
+        {
+            interact::pick_at(state, parr(p), mods);
+        }
+    }
+    if other_released && state.drag.is_some() {
+        state.drag = None;
+    }
+
+    // Motion: drags move the camera; a held-but-not-yet-dragging left
+    // button promotes to orbit past the travel threshold. Hover recomputes
+    // every frame (imgui checks inside draw, so a parked cursor keeps its
+    // feature outline); interact gates it on drag/hot/inside itself.
+    if state.body_drag.is_some() || state.body_turn.is_some() {
+        if motion != egui::Vec2::ZERO
+            && let Some(p) = pos
+        {
+            crate::move_drag::motion_snapped(state, parr(p), mods.shift);
+            crate::turn_drag::motion_snapped(state, parr(p), mods.shift);
+        } else {
+            crate::move_drag::resnap(state, mods.shift);
+            crate::turn_drag::resnap(state, mods.shift);
+        }
+    } else if motion != egui::Vec2::ZERO {
+        match state.drag {
+            Some(DragMode::Orbit) => state.cam.orbit(motion.x, motion.y),
+            Some(DragMode::Pan) => state.cam.pan(motion.x, motion.y),
+            Some(DragMode::Zoom) => state.cam.zoom(-motion.y * 0.05),
+            None => {
+                if let Some(b) = state.pick_box.as_mut()
+                    && let Some(p) = pos
+                {
+                    b[1] = parr(p); // #979: the rubber band follows
+                } else if let (Some(q), Some(p)) = (*left_press, pos)
+                    && p.distance(egui::pos2(q[0], q[1])) > interact::CLICK_TRAVEL_PX
+                {
+                    // #979: Ctrl/Shift + drag in Edge/Face mode boxes picks.
+                    if crate::box_pick::armed(state, mods) {
+                        state.pick_box = Some([q, parr(p)]);
+                    } else {
+                        state.drag = Some(DragMode::Orbit);
+                        state.cam.orbit(motion.x, motion.y);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(p) = pos {
+        crate::frame_cost::time("ui/viewport.hover", || interact::update_hover(state, parr(p), left_press.is_some() || state.body_drag.is_some() || state.body_turn.is_some()));
+    }
+
+    // Screen-space overlays on the image: axis/anchor/gizmo labels and the
+    // hovered feature's outline, projected through the same camera math.
+    if rw > 1.0 && rh > 1.0 {
+        let aspect = (rw / rh) as f64;
+        // 0.36 has no Style::text_style lookup - text_styles is the map.
+        let font = ui
+            .style()
+            .text_styles
+            .get(&egui::TextStyle::Small)
+            .cloned()
+            .unwrap_or_else(|| egui::FontId::proportional(11.0));
+        let to_px = |uv: [f32; 2]| egui::pos2(rx0 + uv[0] * rw, ry0 + uv[1] * rh);
+        let rgb8 = |rgb: [f32; 3]| {
+            egui::Color32::from_rgb(
+                (rgb[0] * 255.0).clamp(0.0, 255.0) as u8,
+                (rgb[1] * 255.0).clamp(0.0, 255.0) as u8,
+                (rgb[2] * 255.0).clamp(0.0, 255.0) as u8,
+            )
+        };
+        // #195: the origin triads, chunky - a dark outline, then the axis
+        // colour - over the 1 px GPU lines (a wgpu line has no width).
+        let pal = super::theme::current();
+        let shade = pal.handle_shade;
+        let segs = crate::frame_cost::time("ui/viewport.gizmos", || interact::gizmo_segments(state, aspect));
+        for (a, b, _) in &segs {
+            ui.painter().line_segment([to_px(*a), to_px(*b)], egui::Stroke::new(interact::GIZMO_OUTLINE_PX, shade));
+        }
+        for (a, b, rgb) in &segs {
+            ui.painter().line_segment([to_px(*a), to_px(*b)], egui::Stroke::new(interact::GIZMO_STROKE_PX, rgb8(*rgb)));
+        }
+        super::move_handles::draw(ui, state, pos.map(parr), resp.rect, &font);
+        super::turn_handles::draw(ui, state, pos.map(parr), resp.rect, &font);
+        let axis_font = egui::FontId::proportional((font.size * 1.4).max(14.0));
+        for (uv, rgb, text) in crate::frame_cost::time("ui/viewport.labels", || interact::overlay_labels(state, aspect)) {
+            let at = to_px(uv);
+            if interact::is_axis_label(&text) {
+                // Bigger, with a shadow, so a letter reads on any ground.
+                ui.painter().text(at + egui::vec2(1.0, 1.0), egui::Align2::LEFT_TOP, &text, axis_font.clone(), shade);
+                ui.painter().text(at, egui::Align2::LEFT_TOP, text, axis_font.clone(), rgb8(rgb));
+            } else {
+                ui.painter().text(at, egui::Align2::LEFT_TOP, text, font.clone(), rgb8(rgb));
+            }
+        }
+        // #738: the alignment draft's picks - filled faces, bold edges, discs.
+        crate::frame_cost::time("ui/viewport.align_pick", || crate::align_pick_viz::paint(ui.painter(), egui::Rect::from_min_size(to_px([0.0, 0.0]), egui::vec2(rw, rh)), state, aspect));
+        // #2055: "Do not touch" protected faces and edges while this operation is selected.
+        crate::frame_cost::time("ui/viewport.avoid_marks", || {
+            crate::avoid_viz::paint(
+                ui.painter(),
+                egui::Rect::from_min_size(to_px([0.0, 0.0]), egui::vec2(rw, rh)),
+                state,
+                aspect,
+            );
+        });
+        // #709: picked points, violet and never occluded; the hover over them.
+        for (a, b) in crate::vertex_pick::picked_point_marks(state, aspect) {
+            ui.painter().line_segment([to_px(a), to_px(b)], egui::Stroke::new(2.0, rgb8(super::ground_ink::overlay(super::ground_ink::Overlay::Pick))));
+        }
+        // #1171: the wire sync pairs' rulings, violet like the other pick marks.
+        for (a, b) in crate::wire_sync_pick::segments(state, aspect) {
+            ui.painter().line_segment([to_px(a), to_px(b)], egui::Stroke::new(1.5, rgb8(super::ground_ink::overlay(super::ground_ink::Overlay::Pick))));
+        }
+        // #1505/#1507: selected picks and the viewport hover
+        // as thick, haloed strokes over the model.
+        crate::frame_cost::time("ui/viewport.pick_ink", || crate::pick_ink::paint(ui.painter(), state, aspect, to_px, rgb8));
+        // #1507: the Geometry-list row hover, strong: a dark halo, then the
+        // row-hover ink.
+        {
+            let ink = rgb8(super::ground_ink::overlay(super::ground_ink::Overlay::RowHover));
+            let halo = pal.pick_halo;
+            crate::frame_cost::time("ui/viewport.row_hover", || {
+                crate::pick_highlight_mesh::paint_row_hover(
+                    ui.painter(),
+                    state,
+                    aspect,
+                    &to_px,
+                    interact::ROW_HOVER_PX,
+                    interact::ROW_HOVER_HALO_PX,
+                    ink,
+                    halo,
+                );
+            });
+        }
+        // #979: the pick box's rubber band - solid for a window, dashed
+        // for a crossing box.
+        if let Some(b) = state.pick_box {
+            crate::box_pick::paint(ui.painter(), b, rgb8(super::ground_ink::overlay(super::ground_ink::Overlay::Hover)));
+        }
+        // The machined mesh's hovered facet (#25): the hover ink's yellow,
+        // a veil over the class colour and its outline.
+        if let Some(tri) = crate::machined::hover_facet_uv(state, aspect) {
+            let ink = super::theme::current().viewport_hover;
+            ui.painter().add(egui::Shape::convex_polygon(
+                tri.iter().map(|uv| to_px(*uv)).collect(),
+                super::ground_ink::facet_veil(ink),
+                egui::Stroke::new(1.5, ink),
+            ));
+        }
+        // #819: fixture plate grids - hole crosses, dowel diamonds, and
+        // the names along row A and column 1.
+        let plates = crate::frame_cost::time("ui/viewport.plates", || crate::plate_viz::plate_marks(state, aspect));
+        for (a, b, dowel) in &plates.segs {
+            let ink = if *dowel { pal.plate_dowel } else { pal.plate_hole };
+            ui.painter().line_segment([to_px(*a), to_px(*b)], egui::Stroke::new(1.5, ink));
+        }
+        for (uv, text) in plates.labels {
+            ui.painter().text(to_px(uv), egui::Align2::LEFT_BOTTOM, text, font.clone(), pal.plate_hole);
+        }
+        // The Boundary group's marks (M11.5 UX): role-coloured picked
+        // edges, the edge a click would take, chain ends, machined side.
+        for m in crate::frame_cost::time("ui/viewport.boundary_marks", || crate::boundary_viz::boundary_marks(state, aspect)) {
+            ui.painter().line_segment(
+                [
+                    egui::pos2(rx0 + m.a[0] * rw, ry0 + m.a[1] * rh),
+                    egui::pos2(rx0 + m.b[0] * rw, ry0 + m.b[1] * rh),
+                ],
+                egui::Stroke::new(m.width, super::colorvision::ink(m.rgb)),
+            );
+        }
+        // #1732: a Slot's hand-typed A and B, following the page draft.
+        for m in crate::frame_cost::time("ui/viewport.slot_marks", || crate::slot_manual_viz::slot_marks(state, aspect)) {
+            ui.painter().line_segment(
+                [to_px(m.a), to_px(m.b)],
+                egui::Stroke::new(m.width, super::colorvision::ink(m.rgb)),
+            );
+        }
+        // The tool marker, last of the scene-space furniture but under the
+        // chrome: a white ring at the tool point with three stubs along the
+        // axes it actually moves on, projected through the same camera math
+        // as the labels. Stubs keep screen-space length (a zoomed-out view
+        // must not lose the marker) and drop when they project away, so a
+        // behind-the-camera point never draws garbage.
+        if let Some((p, axis)) = sim_marker {
+            let mvp = state.cam.mvp(aspect);
+            if let Some(u) = interact::project_uv(&mvp, p) {
+                let c = egui::pos2(rx0 + u[0] * rw, ry0 + u[1] * rh);
+                for (d, rgb) in [
+                    ([4.0, 0.0, 0.0], (235u8, 90, 90)),
+                    ([0.0, 4.0, 0.0], (90, 210, 110)),
+                    ([0.0, 0.0, 4.0], (100, 140, 255)),
+                ] {
+                    let q = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+                    if let Some(v) = interact::project_uv(&mvp, q) {
+                        let dir = egui::pos2(rx0 + v[0] * rw, ry0 + v[1] * rh) - c;
+                        let len = dir.length();
+                        if len > 0.5 {
+                            let k = len.min(12.0) / len;
+                            ui.painter().line_segment(
+                                [c, c + dir * k],
+                                egui::Stroke::new(
+                                    1.5,
+                                    egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2),
+                                ),
+                            );
+                        }
+                    }
+                }
+                // The tool axis (M5.1 stage G): a white stub up the
+                // spindle, so a leaning head LEANS in the viewport and
+                // the mid-turn law has a visible referent. It points
+                // tip-to-spindle, standing in where the tool's real
+                // body would be; on a prismatic path it is the Z stub
+                // a hair longer and reads as before.
+                let tip = [
+                    p[0] + axis[0] * 10.0,
+                    p[1] + axis[1] * 10.0,
+                    p[2] + axis[2] * 10.0,
+                ];
+                if let Some(v) = interact::project_uv(&mvp, tip) {
+                    let dir = egui::pos2(rx0 + v[0] * rw, ry0 + v[1] * rh) - c;
+                    let len = dir.length();
+                    if len > 0.5 {
+                        let k = len.min(26.0) / len;
+                        ui.painter().line_segment(
+                            [c, c + dir * k],
+                            egui::Stroke::new(2.0, super::ground_ink::cube().marker[0]),
+                        );
+                    }
+                }
+                ui.painter().circle_stroke(
+                    c,
+                    5.0,
+                    egui::Stroke::new(1.5, super::ground_ink::cube().marker[1]),
+                );
+                ui.painter()
+                    .circle_filled(c, 2.0, super::ground_ink::cube().marker[2]);
+            }
+        }
+        // The G-code viewer's sync cursor: the move that line posts,
+        // drawn amber over the paths - the segment arriving at the
+        // scroll line's position, plus a ring at its end. Same display
+        // law as the tool marker: reads view state, never the world,
+        // and drops points that project behind the camera.
+        if let Some((a, b)) = gcode_segment(state) {
+            let mvp = state.cam.mvp(aspect);
+            let pa = interact::project_uv(&mvp, a)
+                .map(|u| egui::pos2(rx0 + u[0] * rw, ry0 + u[1] * rh));
+            let pb = interact::project_uv(&mvp, b)
+                .map(|u| egui::pos2(rx0 + u[0] * rw, ry0 + u[1] * rh));
+            let amber = pal.gcode_line;
+            if let (Some(pa), Some(pb)) = (pa, pb) {
+                ui.painter()
+                    .line_segment([pa, pb], egui::Stroke::new(2.5, amber));
+            }
+            if let Some(pb) = pb {
+                ui.painter().circle_stroke(pb, 4.0, egui::Stroke::new(1.5, amber));
+            }
+        }
+        // The Deviate verdict, located: a ring at the worst rest cell
+        // (the sheet's amber) and the worst gouge (its red) - the two
+        // numbers that carry the sentence in the verdict bar, drawn
+        // where they happened. Same display law as every other overlay:
+        // reads the frozen verdict, never the world, and drops points
+        // that project behind the camera.
+        if let Some(ps) = &state.program_sim {
+            let mvp = state.cam.mvp(aspect);
+            // M13.4: the rings wear the colour-vision palette (Off's
+            // rest/gouge round to the 250,184,51 / 230,46,36 they were).
+            let pal = super::colorvision::palette_of(&state.world);
+            for (q, col) in [
+                (ps.dev.max_rest_at, super::colorvision::ink(pal.rest)),
+                (ps.dev.max_gouge_at, super::colorvision::ink(pal.gouge)),
+            ] {
+                let Some(q) = q else { continue };
+                if let Some(u) = interact::project_uv(&mvp, [q.x, q.y, q.z]) {
+                    let c = egui::pos2(rx0 + u[0] * rw, ry0 + u[1] * rh);
+                    ui.painter().circle_stroke(c, 6.0, egui::Stroke::new(2.0, col));
+                    ui.painter().circle_filled(c, 1.5, col);
+                }
+            }
+        }
+        // Empty document: the viewport is the largest surface on screen,
+        // and on a fresh document it is a bare ground with an origin
+        // triad. One dim line names the door that fills it, so the shell
+        // never shows an unexplained void (the browser's empty groups say
+        // the same kind of thing one pane over).
+        let empty = {
+            use camcraft_app::model;
+            model::model_entities(&state.world).is_empty()
+                && !model::named_entities(&state.world)
+                    .iter()
+                    .any(|(_, e)| model::is_operation(&state.world, e))
+        };
+        // The bottom furniture (#1198 fix round): one placement, measured
+        // with the frame's fonts, decides where the ribbon's neighbours sit -
+        // the empty-document line and the control legend - so none of them
+        // lands on another or on the view cube.
+        let furn = super::viewport_layout::furniture_with_bar(
+            ui.ctx(),
+            resp.rect,
+            !empty,
+            hud.as_ref().map(|h| h.cube),
+            &font,
+            hud.as_ref().map_or_else(|| super::viewport_bar::bar_rect(resp.rect), |h| h.bar),
+        );
+        if let (Some(r), Some(g)) = (furn.placed.empty, &furn.empty_text) {
+            ui.painter().galley_with_override_text_color(
+                r.min,
+                g.clone(),
+                super::theme::current().empty_hint,
+            );
+        }
+        // Corner hint: the control legend, or the live mode while dragging.
+        let hint = match state.drag {
+            Some(DragMode::Orbit) => "orbit",
+            Some(DragMode::Pan) => "pan",
+            Some(DragMode::Zoom) => "zoom",
+            None => super::viewport_layout::LEGEND,
+        };
+        if (hot || state.drag.is_some())
+            && let Some(r) = furn.placed.legend
+        {
+            let g = if state.drag.is_none() {
+                furn.legend_text.clone()
+            } else {
+                super::viewport_layout::galley(ui.ctx(), hint, font.clone(), f32::INFINITY)
+            };
+            let at = egui::pos2(r.max.x - g.size().x, r.max.y - g.size().y);
+            ui.painter()
+                .galley_with_override_text_color(at, g, super::ground_ink::cube().hint);
+        }
+        // The corner furniture paints last of all: opaque over the scene,
+        // and it lights the feature a click would command.
+        if let Some(h) = &hud {
+            let hp = if state.drag.is_none() {
+                pos.filter(|p| hot && h.contains(*p))
+            } else {
+                None
+            };
+            viewcube::draw(ui, h, &state.cam, state, hp, font);
+            if let Some(controls) = h.controls {
+                super::viewport_bar::controls::draw(ui, state, controls);
+            }
+            super::display_menu::draw(ui, state, h.nav_rect(viewcube::Nav::Display), resp.rect);
+        }
+    }
+    // The furniture asks for the pointer's hand, not the crosshair.
+    if hot && hud.as_ref().is_some_and(|h| pos.is_some_and(|p| h.nav_or_cube_contains(p))) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
+mod simulation;
+pub(crate) use simulation::{cached_script, gcode_segment, sim_marker_pose, sim_readout};
+#[cfg(test)]
+pub(crate) use simulation::sim_script;
+
+/// egui Pos2 -> the `[f32; 2]` convention interact.rs speaks (0.36 has no
+/// `to_array` on Pos2).
+fn parr(p: egui::Pos2) -> [f32; 2] {
+    [p.x, p.y]
+}
+
+/// Headless proof (the M-a gate, graduated from the spike's S2 gate): no
+/// window, no surface - `headless_gpu::device()` (software adapter first,
+/// else hardware; the same choice as tests/gpu_render.rs), View3D on the shell's Rgba8Unorm offscreen
+/// format, the SEEDED document rendered (block + stock + region + cached
+/// path through set_overlay), and the readback showing a solid footprint of
+/// changed pixels. The second half of the proof is the world itself:
+/// Contour1 carries a non-empty cached toolpath, i.e. seed -> commands ->
+/// generate worked. Native only: it blocks on the adapter and on the
+/// readback, which a browser cannot (#31).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod headless {
+    use camcraft_app::model;
+
+    use crate::state::{CommandKind, State};
+    use crate::viewport::{Camera, View3D};
+
+    use super::VIEW3D_FORMAT;
+    use super::wgpu;
+    use super::super::world;
+
+    /// `open`: the file named on the command line (#2648), drawn in place
+    /// of the seeded document; `None` runs the seeded proof. Ok carries
+    /// what was drawn, for the run's last line.
+    pub(crate) fn run(open: Option<CommandKind>) -> Result<String, String> {
+        let (state, cam, must_draw, said) = match open {
+            Some(cmd) => {
+                let opened = crate::headless_open::open(cmd)?;
+                let cam = opened.state.cam;
+                (opened.state, cam, opened.has_geometry, opened.said)
+            }
+            None => {
+                let (state, op_ok) = seeded()?;
+                // Same vantage the gpu_render smoke tests use on equivalent parts.
+                let cam = Camera {
+                    target: [0.0, 0.0, 20.0],
+                    yaw: 0.9,
+                    pitch: 0.5,
+                    dist: 160.0,
+                    ..Camera::default()
+                };
+                (state, cam, true, format!("seeded document, command world; Contour1 cached {op_ok} moves"))
+            }
+        };
+
+        // Software adapter first, else the hardware one (#615: macOS's
+        // Metal has no software fallback).
+        let gpu = crate::headless_gpu::device()?;
+        diag_info!("headless: {} adapter {}", gpu.kind.label(), gpu.name);
+        let (device, queue) = (gpu.device, gpu.queue);
+
+        let mut view = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            View3D::new(&device, VIEW3D_FORMAT, 320, 240)
+        }))
+        .map_err(|_| "View3D pipeline panicked on validation".to_string())?;
+        let scene = world::collect(&state);
+        view.set_document(&device, &queue, &scene.parts);
+        view.set_overlay(&device, &queue, &scene.overlay.flat());
+
+        let (w, h) = view.extent();
+        let mvp = cam.mvp(f64::from(w.max(1)) / f64::from(h.max(1)));
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("egui-shell-headless"),
+        });
+        view.render(&queue, &mut encoder, &mvp, cam.eye_f32(), state.display);
+        queue.submit([encoder.finish()]);
+
+        let (rgba, w, h) = view
+            .snapshot_rgba(&device, &queue)
+            .ok_or_else(|| "no readback path".to_string())?;
+        // The corner pixel is untouched clear color; anything differing from
+        // it by the gpu_render epsilon is rasterized geometry (the format-
+        // agnostic assertion - no assumptions about shading brightness).
+        let bg: [u8; 4] = rgba
+            .first_chunk::<4>()
+            .copied()
+            .ok_or_else(|| "empty readback".to_string())?;
+        let changed = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| {
+                p.iter().zip(bg).any(|(a, b)| {
+                    i32::from(*a) - i32::from(b) > 6 || i32::from(b) - i32::from(*a) > 6
+                })
+            })
+            .count();
+        let total = (w as usize * h as usize).max(1);
+        if must_draw && changed * 20 < total {
+            // less than 5% of the frame: the document did not rasterize
+            return Err(format!("readback looks empty ({changed}/{total} changed px)"));
+        }
+        diag_info!("headless snapshot: {w}x{h}, {}% pixels changed", changed * 100 / total);
+        Ok(said)
+    }
+
+    /// The seeded proof document, with Contour1's cached move count.
+    fn seeded() -> Result<(State, usize), String> {
+        let mut state = State::new();
+        world::seed(&mut state);
+        state.pending.push_back(CommandKind::FrameAll);
+        state.drain_actions();
+        let op_ok = model::find_by_name(&state.world, "Contour1")
+            .and_then(|e| model::toolpath_of(&state.world, &e))
+            .map_or(0, |tp| tp.path.moves.len());
+        if op_ok == 0 {
+            return Err(format!(
+                "seed produced no cached toolpath for Contour1 (status: {})",
+                state.status
+            ));
+        }
+        Ok((state, op_ok))
+    }
+}

@@ -1,0 +1,28 @@
+(synthetic program, posted for syntax conformance)
+%
+(VMC 3-AXIS)
+G21
+(OPERATION: Plane arcs - G54)
+G17 G90 G94 G54 G40 G49 G80
+(T1 6MM BALL - D6)
+T1 M6
+G43 H1
+S10000 M3
+M8
+G0 Z15.
+G0 X20. Y0.
+G0 X20. Y0. Z5.
+G18 G3 X15. Y0. Z0. I-5. K0. F600.
+G1 X0. Y0. Z0. F800.
+G17 G2 X-5. Y5. Z0. I0. J5. F800.
+G19 G2 X-5. Y10. Z5. J5. K0. F600.
+G1 X0. Y10. Z5. F800.
+G17 G3 X5. Y15. Z5. I0. J5. F800.
+G0 X5. Y15. Z15.
+M9
+M5
+G91 G28 Z0
+G28 X0 Y0
+G90
+M30
+%

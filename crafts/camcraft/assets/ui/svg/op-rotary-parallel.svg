@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <title>Rotary Parallel</title>
+  <!-- Original glyph: horizontal X-axis part with longitudinal passes (#2806). -->
+  <ellipse cx="19" cy="16" rx="2" ry="5"/>
+  <path d="M19 11H5C2 11 2 21 5 21H19"/>
+  <path stroke-width="1.5" d="M5 14H16M5 18H16"/>
+  <path d="M3 5H21M18 2L21 5L18 8"/>
+</svg>
