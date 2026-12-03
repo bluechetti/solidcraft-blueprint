@@ -1,0 +1,550 @@
+//! Bounded native library I/O and lifecycle operations. Call from a worker, never the editor loop.
+use pcbcraft_engine::library::sources::{Documents, MAX_FILE_BYTES, MAX_FILES, MAX_SOURCE_BYTES, NativeSource, is_document_path};
+use std::{
+    fs,
+    io::Read,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
+pub mod deletion;
+pub mod publishing;
+
+/// Folder of hash-named model geometry files inside `models/`; skipped by the document reader.
+const MODEL_ASSETS: &str = "models/assets";
+
+/// Shown when a chosen folder has no `library.json`, instead of the operating system's
+/// file-not-found text, so the reader learns what a library folder needs and how to make one.
+pub const NOT_A_LIBRARY: &str = "This folder is not a PCBcraft library: it has no library.json. Choose the folder that contains library.json, or create a library with New → Library.";
+
+/// Read only library.json and flat native item directories. Symlinks and special
+/// files are refused. A regular `models/assets/` directory is skipped. Bad item files become individual
+/// diagnostics; a bad manifest or source exceeding aggregate bounds fails without returning a
+/// partial snapshot. No locks or writes occur.
+pub fn load(root: &Path) -> Result<NativeSource, String> {
+    let (documents, problems) = read_documents(root)?;
+    let mut source = NativeSource::load(&documents)?;
+    source.add_adapter_problems(problems);
+    source.load_reference_images(|relative, limit| read_reference_image(root, relative, limit));
+    Ok(source)
+}
+
+/// Traverse only the declared relative path from a bound library directory.
+fn read_reference_image(root: &Path, relative: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let (parents, name) = relative.rsplit_once('/').map_or(("", relative), |(parents, name)| (parents, name));
+    let mut folder = crate::bound::Directory::open(root).map_err(|e| e.to_string())?;
+    for part in parents.split('/').filter(|part| !part.is_empty()) {
+        folder = folder.child(part, false).map_err(|e| e.to_string())?.ok_or("missing reference image folder")?;
+    }
+    let file = folder.open_file(name).map_err(|e| e.to_string())?.ok_or("missing reference image file")?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > limit as u64 {
+        return Err("reference image exceeds the read size limit".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > limit {
+        return Err("reference image exceeds the read size limit".into());
+    }
+    Ok(bytes)
+}
+
+/// Read a folder for the shared checker without installing it. A filesystem diagnostic
+/// refuses the report rather than letting omitted files appear clean. Call from a worker.
+pub fn documents_for_check(root: &Path, cancel: &AtomicBool) -> Result<Documents, String> {
+    let (documents, problems) = read_documents_with(root, &|| {
+        if cancel.load(Ordering::Relaxed) { Err("Library check canceled".into()) } else { Ok(()) }
+    })?;
+    if let Some(problem) = problems.first() {
+        return Err(format!("Cannot check this library: {problem}"));
+    }
+    Ok(documents)
+}
+
+/// Retain bounded original text without re-encoding prior revisions.
+/// A folder without `library.json` fails with [`NOT_A_LIBRARY`]; other read errors keep their detail.
+fn read_documents(root: &Path) -> Result<(Documents, Vec<String>), String> {
+    read_documents_with(root, &|| Ok(()))
+}
+
+/// Check for cancellation before directory and file operations. An individual OS read is not interruptible here.
+fn read_documents_with(root: &Path, checkpoint: &impl Fn() -> Result<(), String>) -> Result<(Documents, Vec<String>), String> {
+    checkpoint()?;
+    let metadata = fs::symlink_metadata(root).map_err(|e| e.to_string())?;
+    if !metadata.is_dir() {
+        return Err("Library source must be a directory, not a symlink or special file".into());
+    }
+    let mut documents = Documents::new();
+    let manifest = root.join("library.json");
+    if matches!(fs::symlink_metadata(&manifest), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        return Err(NOT_A_LIBRARY.into());
+    }
+    documents.insert("library.json".into(), read_file(&manifest)?);
+    let mut problems = recovery_problems(root, checkpoint)?;
+    let mut total = documents["library.json"].len();
+    let mut count = 1;
+    for directory in ["symbols", "footprints", "categories", "parts", "manufacturer-parts", "models", "lifecycle-assertions"] {
+        checkpoint()?;
+        let path = root.join(directory);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{directory}: {error}")),
+        };
+        if !metadata.is_dir() {
+            problems.push(format!("{directory}: must be a regular directory, not a symlink"));
+            continue;
+        }
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+            checkpoint()?;
+            count += 1;
+            if count > MAX_FILES {
+                return Err(format!("Library source exceeds {MAX_FILES} files"));
+            }
+            paths.push(entry.map_err(|e| e.to_string())?.path());
+        }
+        paths.sort();
+        for path in paths {
+            checkpoint()?;
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                problems.push(format!("{directory}: non-UTF-8 filename is unsupported"));
+                continue;
+            };
+            let relative = format!("{directory}/{name}");
+            // Model geometry bytes live beside the records; they are read by hash, not as documents.
+            if relative == MODEL_ASSETS && fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+                continue;
+            }
+            if !is_document_path(&relative) {
+                problems.push(format!("{relative}: unsupported native item path"));
+                continue;
+            }
+            match read_file(&path) {
+                Ok(text) => {
+                    total += text.len();
+                    if total > MAX_SOURCE_BYTES {
+                        return Err("Library source exceeds 32 MiB".into());
+                    }
+                    documents.insert(relative, text);
+                }
+                Err(error) => problems.push(format!("{relative}: {error}")),
+            }
+        }
+    }
+    Ok((documents, problems))
+}
+
+/// Surface interrupted/retained deletion archives instead of presenting an incomplete source
+/// as clean. Inspect only bounded root-entry metadata; never adopt or follow recovery links.
+fn recovery_problems(root: &Path, checkpoint: &impl Fn() -> Result<(), String>) -> Result<Vec<String>, String> {
+    let mut problems = Vec::new();
+    for (index, entry) in fs::read_dir(root).map_err(|e| e.to_string())?.enumerate() {
+        checkpoint()?;
+        if index >= MAX_FILES {
+            problems.push("Library root entry limit reached; part-deletion recovery inspection is incomplete.".into());
+            break;
+        }
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_name().to_str().is_some_and(|name| name.starts_with(deletion::RECOVERY_PREFIX)) {
+            problems.push(format!(
+                "Pending part-deletion recovery: {}. Inspect and restore or move this recovery folder before publishing or deleting more parts.",
+                entry.path().display()
+            ));
+        }
+    }
+    problems.sort();
+    Ok(problems)
+}
+
+/// Bound regular-file reads even if a file grows after metadata was checked; invalid UTF-8 fails.
+fn read_file(path: &Path) -> Result<String, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("Not a regular file (symlinks and special files are unsupported)".into());
+    }
+    if metadata.len() > MAX_FILE_BYTES as u64 {
+        return Err("File exceeds 1 MiB".into());
+    }
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("Not a regular file".into());
+    }
+    let mut text = String::new();
+    file.take(MAX_FILE_BYTES as u64 + 1).read_to_string(&mut text).map_err(|e| e.to_string())?;
+    if text.len() > MAX_FILE_BYTES {
+        return Err("File exceeds 1 MiB".into());
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_reference_image_is_verified_and_reopens_from_the_pinned_project() {
+        use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_RESISTOR, Session, persistence};
+        use serde_json::{Value, json};
+        use sha2::{Digest, Sha256};
+        use std::sync::Arc;
+
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        fs::create_dir(root.join("footprints")).unwrap();
+        fs::create_dir(root.join("images")).unwrap();
+        fs::write(root.join("library.json"), include_str!("../../../examples/native-parts/library.json")).unwrap();
+
+        let png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 4, 8, 2, 0, 0, 0, 43, 141, 121, 110, 0, 0, 0, 9, 112,
+            72, 89, 115, 0, 0, 15, 97, 0, 0, 15, 97, 1, 168, 63, 167, 105, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 80, 105, 168, 87, 48, 232, 100,
+            192, 70, 1, 0, 109, 232, 7, 241, 230, 141, 131, 244, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let digest = format!("{:x}", Sha256::digest(png));
+        let mut definition: Value = serde_json::from_str(include_str!("../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+        definition["format"] = json!("pcbcraft-footprint/14");
+        definition["assets"] =
+            json!([{"id":"photo","sha256":digest,"media_type":"image/png","storage":"library_relative","path":"images/photo.png"}]);
+        definition["reference_images"] = json!([{"asset":"photo","center":{"x_nm":0,"y_nm":0},"width_nm":2_000_000,"height_nm":4_000_000}]);
+        fs::write(root.join("footprints/resistor-0603.json"), serde_json::to_vec(&definition).unwrap()).unwrap();
+        let image = root.join("images/photo.png");
+        fs::write(&image, png).unwrap();
+        let source = load(root).unwrap();
+        assert!(source.problems().is_empty(), "{:?}", source.problems());
+        let original = source.items()[0].footprint().unwrap();
+
+        let mut session = Session::default();
+        session.install_library_source("photo-fixture", Arc::new(source)).unwrap();
+        assert_eq!(session.libraries().reference_image_payload(&digest), Some(png));
+        session.apply("project.new", &json!({})).unwrap();
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.inspect()["project"]["components"][0]["id"].clone();
+        session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":"parts-demo","definition":"resistor-0603",
+            "definition_revision":1,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let encoded = persistence::encode_packed(session.snapshot().unwrap()).unwrap();
+
+        let mut changed = png.to_vec();
+        changed[20] ^= 1;
+        fs::write(&image, changed).unwrap();
+        let source = load(root).unwrap();
+        assert!(source.problems().iter().any(|note| note.contains("SHA-256")));
+        session.install_library_source("photo-fixture", Arc::new(source)).unwrap();
+        assert!(session.libraries().reference_image_payload(&digest).is_none());
+
+        let reopened = persistence::decode_packed(&encoded).unwrap().project;
+        let pinned = reopened.footprint_catalog().into_iter().find(|d| d.library == "parts-demo").unwrap();
+        assert_eq!(pinned, original);
+        assert_eq!(reopened.reference_image_payload(&pinned.assets[0]), Some(png));
+        assert_eq!(persistence::encode_packed(reopened).unwrap(), encoded);
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&image).unwrap();
+            fs::write(root.join("photo.png"), png).unwrap();
+            std::os::unix::fs::symlink(root.join("photo.png"), &image).unwrap();
+            let linked = load(root).unwrap();
+            assert!(linked.problems().iter().any(|note| note.starts_with("images/photo.png:")));
+        }
+    }
+
+    /// Categorized parts and a multi-unit part resolve through the real bounded folder adapter.
+    #[test]
+    fn native_part_examples_resolve_exact_dependencies_from_a_folder() {
+        use pcbcraft_engine::library::{parts::Reference, sources::Catalog};
+        use std::sync::Arc;
+        let source = load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts"))).unwrap();
+        assert_eq!(source.items().len(), 14);
+        assert!(source.problems().is_empty(), "{:?}", source.problems());
+        let mut catalog = Catalog::default();
+        catalog.install("demo", Arc::new(source)).unwrap();
+        for id in ["resistor", "connector", "ic"] {
+            let reference = Reference { library: "parts-demo".into(), id: id.into(), revision: 1 };
+            let result = catalog.resolve_part(&reference).unwrap();
+            assert!(result.category.is_some());
+            assert_eq!(result.footprints.is_empty(), id != "resistor");
+        }
+        let reference = Reference { library: "parts-demo".into(), id: "dual-amplifier".into(), revision: 1 };
+        let result = catalog.resolve_part(&reference).unwrap();
+        assert_eq!(result.symbol.as_ref().unwrap().units().len(), 2);
+        assert_eq!(result.footprints.len(), 1);
+    }
+
+    /// The documented original fixture is an actual loadable symbol-and-footprint source.
+    #[test]
+    fn documented_fixture_loads_both_native_item_kinds() {
+        let source = load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-library"))).unwrap();
+        assert!(source.problems().is_empty());
+        assert_eq!(source.items().len(), 2);
+    }
+
+    /// A folder without library.json is named as not being a library, with the way to make one,
+    /// instead of the operating system's file-not-found text (#615). A library.json that exists
+    /// but cannot be read as a file keeps its specific diagnostic.
+    #[test]
+    fn folder_without_manifest_says_it_is_not_a_library() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(load(root.path()).unwrap_err(), NOT_A_LIBRARY);
+        fs::create_dir(root.path().join("library.json")).unwrap();
+        assert_eq!(load(root.path()).unwrap_err(), "Not a regular file (symlinks and special files are unsupported)");
+    }
+
+    /// An original source reuses our licensed starter geometry under a different library identity.
+    fn fixture(root: &Path) {
+        fs::create_dir(root.join("symbols")).unwrap();
+        fs::write(
+            root.join("library.json"),
+            r#"{"format":"pcbcraft-library/1","id":"local-demo","name":"Local demo","license":"MIT OR Apache-2.0"}"#,
+        )
+        .unwrap();
+        fs::write(root.join("symbols/resistor.json"), include_str!("../../../libraries/basic-components/symbols/resistor.json")).unwrap();
+    }
+
+    /// Folder moves retain identities; bad files don't hide good ones, and no source file is written.
+    #[test]
+    fn folder_loading_is_read_only_and_independent_of_location() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original");
+        fs::create_dir(&original).unwrap();
+        fixture(&original);
+        fs::write(original.join("symbols/bad.json"), "bad").unwrap();
+        fs::write(original.join("symbols/large.json"), vec![b' '; MAX_FILE_BYTES + 1]).unwrap();
+        let loaded = load(&original).unwrap();
+        assert_eq!(loaded.items().len(), 1);
+        assert_eq!(loaded.problems().len(), 2);
+        let bytes = fs::read(original.join("symbols/resistor.json")).unwrap();
+        let moved = root.path().join("moved");
+        fs::rename(&original, &moved).unwrap();
+        let again = load(&moved).unwrap();
+        assert_eq!(again.items()[0].key, loaded.items()[0].key);
+        assert_eq!(bytes, fs::read(moved.join("symbols/resistor.json")).unwrap());
+        assert!(load(&original).is_err());
+    }
+
+    /// A checker must never call a partially readable folder clean, and cancellation
+    /// before filesystem access returns the cancellation rather than an I/O error.
+    #[test]
+    fn checker_folder_transport_refuses_partial_reads_and_cancellation() {
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path());
+        let cancel = AtomicBool::new(false);
+        assert_eq!(documents_for_check(root.path(), &cancel).unwrap().len(), 2);
+        let invalid = root.path().join("symbols/not-native.txt");
+        fs::write(&invalid, b"ignored by the source loader").unwrap();
+        let error = documents_for_check(root.path(), &cancel).unwrap_err();
+        assert!(error.contains("symbols/not-native.txt"));
+        assert_eq!(load(root.path()).unwrap().items().len(), 1);
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(documents_for_check(&invalid, &cancel).unwrap_err(), "Library check canceled");
+    }
+
+    /// The folder adapter reads publisher assertions; invalid ones are diagnosed without hiding items or valid assertions.
+    #[test]
+    fn folder_loading_reads_lifecycle_assertions() {
+        use pcbcraft_engine::library::{parts::Reference, sources::Catalog};
+        use std::sync::Arc;
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path());
+        fs::create_dir(root.path().join("lifecycle-assertions")).unwrap();
+        fs::write(
+            root.path().join("lifecycle-assertions/resistor-review.json"),
+            r#"{"format":"pcbcraft-lifecycle-assertion/1","address":{"library":"local-demo","id":"resistor-review","revision":1},
+"target":{"library":"local-demo","kind":"symbol","id":"resistor","revision":3},"scheme":{"library":"pcbcraft","id":"lifecycle","revision":1},
+"state":"released","reason":"Drawing review completed","provenance":{"publisher":"Local demo"}}"#,
+        )
+        .unwrap();
+        fs::write(root.path().join("lifecycle-assertions/bad.json"), "bad").unwrap();
+        let documents = documents_for_check(root.path(), &AtomicBool::new(false)).unwrap();
+        assert!(documents.contains_key("lifecycle-assertions/resistor-review.json"));
+        let loaded = load(root.path()).unwrap();
+        assert_eq!(loaded.items().len(), 1);
+        assert_eq!(loaded.problems().len(), 1, "{:?}", loaded.problems());
+        assert!(loaded.problems()[0].starts_with("lifecycle-assertions/bad.json"));
+        let mut catalog = Catalog::default();
+        catalog.install("local", Arc::new(loaded)).unwrap();
+        let address = Reference { library: "local-demo".into(), id: "resistor-review".into(), revision: 1 };
+        assert_eq!(catalog.lifecycle_assertion(&address).unwrap().state, "released");
+    }
+
+    /// Model records load from `models/`; the hash-named geometry folder beside them is not a
+    /// diagnostic for loading or checking, while any other stray entry in `models/` still is.
+    #[test]
+    fn model_records_load_and_the_geometry_folder_is_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path());
+        let hash = "a".repeat(64);
+        fs::create_dir_all(root.path().join("models/assets")).unwrap();
+        fs::write(root.path().join(format!("models/assets/{hash}.step")), b"ISO-10303-21;").unwrap();
+        let record = serde_json::json!({"format":"pcbcraft-model/1","library":"local-demo","id":"sot-23","revision":1,"name":"SOT-23 body",
+            "license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},"redistribution":"allowed",
+            "geometry":{"kind":"step","sha256":hash,"size_bytes":13}});
+        fs::write(root.path().join("models/sot-23.r1.json"), record.to_string()).unwrap();
+        let loaded = load(root.path()).unwrap();
+        assert!(loaded.problems().is_empty(), "{:?}", loaded.problems());
+        assert_eq!(loaded.items().len(), 2);
+        assert!(loaded.items().iter().any(|item| item.model().is_some_and(|model| model.geometry.size_bytes == 13)));
+        let cancel = AtomicBool::new(false);
+        let docs = documents_for_check(root.path(), &cancel).unwrap();
+        assert_eq!(docs.len(), 3);
+        assert!(docs.contains_key("models/sot-23.r1.json"));
+        fs::create_dir(root.path().join("models/extra")).unwrap();
+        fs::write(root.path().join("models/readme.txt"), "notes").unwrap();
+        let loaded = load(root.path()).unwrap();
+        assert_eq!(loaded.items().len(), 2);
+        assert_eq!(loaded.problems().len(), 2, "{:?}", loaded.problems());
+        assert!(documents_for_check(root.path(), &cancel).unwrap_err().contains("models/extra"));
+    }
+
+    /// A symlink cannot make a source quietly ingest another folder's files.
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_diagnosed_without_hiding_regular_items() {
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path());
+        std::os::unix::fs::symlink(root.path().join("symbols/resistor.json"), root.path().join("symbols/linked.json")).unwrap();
+        let loaded = load(root.path()).unwrap();
+        assert_eq!(loaded.items().len(), 1);
+        assert!(loaded.problems().iter().any(|problem| problem.contains("linked.json") && problem.contains("symlink")));
+    }
+}
+
+/// Validate a bundle before reserving an unused destination, then write only bounded native
+/// documents. Existing paths are never replaced; partial writes remove only our new folder.
+/// Registration belongs to the host and happens only after this function succeeds.
+pub fn install_bundle(bytes: &[u8], destination: &Path) -> Result<NativeSource, String> {
+    use std::io::Write;
+    let documents = NativeSource::bundle_documents(bytes)?;
+    let source = NativeSource::load(&documents)?;
+    let parent = destination.parent().ok_or("Installation requires a destination folder")?;
+    let parent = fs::canonicalize(parent).map_err(|e| e.to_string())?;
+    let name = destination.file_name().filter(|name| *name != "." && *name != "..").ok_or("Choose a new folder name")?;
+    let destination = parent.join(name);
+    fs::create_dir(&destination).map_err(|e| format!("Choose an unused destination; no existing folder is overwritten: {e}"))?;
+    let write = || -> Result<(), String> {
+        for (relative, text) in &documents {
+            let path = destination.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| e.to_string())?;
+            file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| e.to_string())?;
+        }
+        let directories: std::collections::BTreeSet<_> = documents.keys().filter_map(|path| std::path::Path::new(path).parent()).collect();
+        for directory in directories {
+            super::folder::sync_dir(&destination.join(directory))?;
+        }
+        super::folder::sync_dir(&destination)?;
+        super::folder::sync_dir(&parent)
+    };
+    if let Err(error) = write() {
+        return match fs::remove_dir_all(&destination) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(format!("{error}; incomplete installation remains at {}: {cleanup}", destination.display())),
+        };
+    }
+    Ok(source)
+}
+
+/// Check the regular root and its permission bits on the I/O worker. The destructive
+/// operation rechecks permissions and lets the platform enforce ACLs when moving to trash.
+pub fn writable(root: &Path) -> bool {
+    fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir() && !metadata.permissions().readonly())
+}
+
+/// Read the actual folder on a worker before offering destructive source management.
+/// Symlinks, missing manifests and read-only roots are refused; count includes all revisions.
+pub fn deletion_snapshot(root: &Path) -> Result<NativeSource, String> {
+    let metadata = fs::symlink_metadata(root).map_err(|e| e.to_string())?;
+    if !metadata.is_dir() || metadata.permissions().readonly() {
+        return Err("Delete is available only for writable library folders".into());
+    }
+    load(root)
+}
+
+/// Move a confirmed library folder to the platform's trash. A failed or unavailable trash
+/// service preserves the registration and reports an error; there is no permanent-delete fallback.
+pub fn trash_library(root: &Path) -> Result<(), String> {
+    deletion_snapshot(root)?;
+    crate::trash::directory(root)
+}
+
+#[cfg(test)]
+mod installation_tests {
+    use super::*;
+    use pcbcraft_engine::library::sources::{Catalog, Documents};
+    use std::sync::Arc;
+    /// Original native fixtures exercise validation and no-clobber publication through real I/O.
+    fn bundle() -> Vec<u8> {
+        let documents = Documents::from([
+            (
+                "library.json".into(),
+                r#"{"format":"pcbcraft-library/1","id":"install-demo","name":"Install demo","license":"MIT OR Apache-2.0"}"#.into(),
+            ),
+            ("symbols/resistor.json".into(), include_str!("../../../libraries/basic-components/symbols/resistor.json").into()),
+        ]);
+        serde_json::to_vec(&serde_json::json!({"format":"pcbcraft-library-bundle/1","documents":documents})).unwrap()
+    }
+    /// A completed installation round-trips through the folder loader and detects redundant content.
+    #[test]
+    fn install_validates_before_writing_and_never_overwrites() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("library");
+        let bytes = bundle();
+        let source = install_bundle(&bytes, &destination).unwrap();
+        assert_eq!(source.items().len(), 1);
+        let original = fs::read(destination.join("symbols/resistor.json")).unwrap();
+        let mut catalog = Catalog::default();
+        catalog.install("installed", Arc::new(source)).unwrap();
+        assert!(catalog.contains_source(&NativeSource::from_bundle(&bytes).unwrap()));
+        assert!(install_bundle(&bytes, &destination).is_err());
+        assert_eq!(fs::read(destination.join("symbols/resistor.json")).unwrap(), original);
+        assert_eq!(load(&destination).unwrap().items()[0].inspect(), catalog.source_items("installed")[0].inspect());
+        let bad = root.path().join("bad");
+        assert!(install_bundle(b"bad", &bad).is_err());
+        assert!(!bad.exists());
+        let mut traversal: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        traversal["documents"]["../escape.json"] = serde_json::json!("{}");
+        assert!(install_bundle(&serde_json::to_vec(&traversal).unwrap(), &bad).is_err());
+        assert!(!bad.exists());
+    }
+    /// A destination symlink is an existing path and cannot be followed or replaced.
+    #[cfg(unix)]
+    #[test]
+    fn installation_refuses_symlink_and_readonly_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("link");
+        std::os::unix::fs::symlink(root.path(), &destination).unwrap();
+        assert!(install_bundle(&bundle(), &destination).is_err());
+        assert!(!root.path().join("library.json").exists());
+        assert!(deletion_snapshot(&destination).is_err());
+        let actual = root.path().join("library");
+        install_bundle(&bundle(), &actual).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&actual, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(deletion_snapshot(&actual).is_err());
+        fs::set_permissions(&actual, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Delete library on Windows (#630): through a UNC path with no Recycle Bin the folder is
+    /// kept with a clear error; through the local path it goes to the real Recycle Bin. Run on
+    /// demand: `cargo test -p pcbcraft-storage -- --ignored trash_library_recycle`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = r"uses the real Recycle Bin and the administrative share \\localhost\C$"]
+    fn trash_library_recycle_bin_or_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library-recycle-test");
+        let manifest = pcbcraft_engine::authoring::publishing::new_library("recycle-test", "Recycle test", "MIT OR Apache-2.0").unwrap();
+        publishing::create(&root, &manifest).unwrap();
+        let before = read_documents(&root).unwrap().0;
+        let local = root.to_str().unwrap();
+        let unc = std::path::PathBuf::from(format!(r"\\localhost\{}${}", &local[..1], &local[2..]));
+        let reason = trash_library(&unc).unwrap_err();
+        assert!(reason.contains("Recycle Bin"), "{reason}");
+        assert_eq!(read_documents(&root).unwrap().0, before);
+        trash_library(&root).unwrap();
+        assert!(!root.exists());
+    }
+}

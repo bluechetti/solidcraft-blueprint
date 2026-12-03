@@ -1,0 +1,386 @@
+//! Native command controls rendered by the pinned shared Craft toolkit.
+use egui::{Response, Ui, Widget, WidgetText};
+use solidcraft_ui_kit::{self as kit, Button};
+
+/// Render a secondary command action with native focus and accessibility.
+pub fn button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
+    let label = label.into();
+    let name = format!("button:{}", label.text());
+    let response = kit::button(ui, label, Button::Normal);
+    crate::automation::publish(ui, &response, name);
+    response
+}
+
+/// Publish a stable identity alongside the shared button's display label and enabled state.
+pub fn named_button(ui: &mut Ui, enabled: bool, label: impl Into<WidgetText>, handle: impl Into<String>) -> Response {
+    let response = enabled_button(ui, enabled, label);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
+/// Compact command action using shared button styling and native small-button sizing.
+pub fn small_button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
+    let label = label.into();
+    let name = format!("button:{}", label.text());
+    let response = kit::button(ui, label, Button::Small);
+    crate::automation::publish(ui, &response, name);
+    response
+}
+
+/// Shared plain text field; the caller retains focus, validation and Enter submission.
+pub fn text(ui: &mut Ui, value: &mut String) -> Response {
+    kit::text_field_reserving(ui, value, "", 0.0).1
+}
+
+/// Shared section disclosure with native persisted collapse state and an indented body.
+/// `open` forces the state for a reveal; ordinary clicks toggle it without editing documents.
+/// Sibling sections must supply distinct `id` salts; each arrow inherits that identity.
+pub fn collapsing<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    open: Option<bool>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    collapsing_control(ui, id, title, default_open, open, None, add)
+}
+
+/// Give a shared disclosure a stable caller-owned name.
+pub fn named_collapsing<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    open: Option<bool>,
+    handle: String,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    collapsing_control(ui, id, title, default_open, open, Some(handle), add)
+}
+
+fn collapsing_control<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    open: Option<bool>,
+    handle: Option<String>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let id = ui.make_persistent_id(id);
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, default_open);
+    if let Some(open) = open {
+        state.set_open(open);
+    }
+    let rtl = crate::i18n::is_rtl();
+    let height = crate::Tokens::get().control_height;
+    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), height));
+    let arrow_w = height.min(rect.width()).max(0.0);
+    let (arrow, label) = if rtl {
+        let arrow = egui::Rect::from_min_max(egui::pos2((rect.max.x - arrow_w).max(rect.min.x), rect.min.y), rect.max);
+        let label = egui::Rect::from_min_max(rect.min, egui::pos2(arrow.left(), rect.max.y));
+        (arrow, label)
+    } else {
+        let arrow = egui::Rect::from_min_size(rect.min, egui::vec2(arrow_w, height));
+        let label = egui::Rect::from_min_max(arrow.right_top(), rect.max);
+        (arrow, label)
+    };
+    let response = kit::panel_host_control(
+        ui,
+        id.with("title"),
+        label,
+        kit::HostChrome {
+            label: title,
+            icon: None,
+            icon_only: false,
+            attention: false,
+            selected: false,
+            enabled: ui.is_enabled(),
+            drag: false,
+            title: false,
+            grip_only: false,
+            rtl,
+        },
+    );
+    let expanded = state.is_open();
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), expanded, title));
+    let verb_key = if expanded { "ui.collapse" } else { "ui.expand" };
+    let verb = solidcraft_ui_text::tr(verb_key);
+    let logical_verb = crate::i18n::logical_tr(verb_key);
+    let action = format!("{verb} {title}");
+    let accessible_action = format!("{logical_verb} {title}");
+    let mut arrow_ui = ui.new_child(egui::UiBuilder::new().id_salt(id.with("disclosure")).max_rect(arrow));
+    let disclosure = panel_disclosure_button(&mut arrow_ui, arrow, expanded, &accessible_action, &action);
+    if let Some(handle) = handle {
+        crate::automation::publish(&arrow_ui, &disclosure, handle);
+    }
+    if response.clicked() || disclosure.clicked() {
+        state.toggle(ui);
+    }
+    state.show_body_indented(&response, ui, add).map(|body| body.inner)
+}
+
+/// Render a panel disclosure button using shared toolkit chrome, keeping `accessible_label` in
+/// logical reading order for screen readers while showing `tooltip_label` in display order.
+fn panel_disclosure_button(ui: &mut Ui, rect: egui::Rect, open: bool, accessible_label: &str, tooltip_label: &str) -> Response {
+    use kit::BackingTooltipExt as _;
+    let t = solidcraft_theme::Tokens::get();
+    let response = ui.interact(rect, ui.make_persistent_id("disclosure_button"), egui::Sense::click());
+    if response.clicked() {
+        response.request_focus();
+    }
+    if response.hovered() {
+        kit::panel_header_hover(ui.painter(), rect);
+    }
+    let ink = if response.hovered() || response.has_focus() { t.form_ink } else { t.form_dim };
+    kit::disclosure(ui.painter(), rect.center(), open, ink);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, accessible_label));
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(open));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(tooltip_label)
+}
+
+/// Shared bounded multiline text input with an accessible label; the caller owns validation.
+pub fn text_area(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, rows: usize, limit: usize) -> Response {
+    kit::text_area(ui, label, id, value, rows, limit)
+}
+
+/// Render an enabled or disabled command action without changing its command ownership.
+pub fn enabled_button(ui: &mut Ui, enabled: bool, label: impl Into<WidgetText>) -> Response {
+    ui.add_enabled_ui(enabled, |ui| button(ui, label)).inner
+}
+
+/// A command button sized to its label and drawn with the toolkit's form styling, so it reads as
+/// a button in a modal body as it does in forms and panels. Disabled buttons stay visible.
+/// `handle` is its stable live MCP target, like [`named_button`]'s.
+pub fn form_button(ui: &mut Ui, enabled: bool, label: &str, handle: impl Into<String>) -> Response {
+    let t = crate::Tokens::get();
+    let text = ui.painter().layout_no_wrap(label.to_owned(), egui::TextStyle::Button.resolve(ui.style()), t.text).size().x;
+    let response = bounded_button(ui, label, label, text.ceil() + 2.0 * t.space_12, enabled);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
+/// Width-bounded command field with full accessible text; long labels truncate visually.
+pub fn bounded_button(ui: &mut Ui, id: impl egui::AsIdSalt, label: &str, width: f32, enabled: bool) -> Response {
+    ui.push_id(id, |ui| {
+        let (_, rect) = ui.allocate_space(egui::vec2(width.max(0.0).min(ui.available_width().max(0.0)), crate::Tokens::get().control_height));
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.scope(|ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                let response = kit::button_at(ui, "command", rect, label, Button::Normal);
+                crate::automation::publish(ui, &response, format!("button:{label}"));
+                response
+            })
+            .inner
+        })
+        .inner
+    })
+    .inner
+}
+
+/// Supply a shared action for sized/enabled layouts, retaining their minimum control height.
+pub fn action(label: &str, primary: bool) -> impl Widget + '_ {
+    move |ui: &mut Ui| {
+        let height = ui.spacing().interact_size.y;
+        ui.spacing_mut().interact_size.y = height.max(crate::Tokens::get().control_height);
+        let response = kit::button(ui, label, if primary { Button::Primary } else { Button::Normal });
+        crate::automation::publish(ui, &response, format!("button:{label}"));
+        ui.spacing_mut().interact_size.y = height;
+        response
+    }
+}
+
+/// Render a shared checkbox while retaining native change, focus and accessibility responses.
+pub fn checkbox(ui: &mut Ui, value: &mut bool, label: impl AsRef<str>) -> Response {
+    let label = label.as_ref();
+    named_checkbox(ui, value, label, format!("checkbox:{label}"))
+}
+
+/// Give an otherwise repeated checkbox its caller-owned automation identity.
+pub fn named_checkbox(ui: &mut Ui, value: &mut bool, label: &str, handle: impl Into<String>) -> Response {
+    let response = kit::checkbox(ui, label, value);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
+/// Search field with a stable host-owned identity and accessible name.
+pub fn search(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, name: &str) -> Response {
+    let response = kit::search_field(ui, id, value, hint).accessible_name(name);
+    crate::automation::publish(ui, &response, format!("field:{name}"));
+    response
+}
+
+/// Shared quiet hit target for caller-painted command glyphs. The host owns its bounds,
+/// identity and action; toolkit hover/focus/selected chrome preserves disabled behavior.
+pub fn glyph_target(ui: &mut Ui, id: egui::Id, bounds: egui::Rect, label: &str, enabled: bool, selected: bool) -> Response {
+    glyph_target_with_hover(ui, id, bounds, label, label, enabled, selected)
+}
+
+/// Draw a host-identified icon target whose single tooltip is `hover_text`. The toolkit renders the
+/// tooltip from the chrome label, so callers that would otherwise stack a second `on_hover_text`
+/// pass their full text here. The accessible and automation names always stay the plain `label`.
+pub fn glyph_target_with_hover(
+    ui: &mut Ui,
+    id: egui::Id,
+    bounds: egui::Rect,
+    label: &str,
+    hover_text: &str,
+    enabled: bool,
+    selected: bool,
+) -> Response {
+    let response = kit::panel_host_control(
+        ui,
+        id,
+        bounds,
+        kit::HostChrome {
+            label: hover_text,
+            icon: None,
+            icon_only: true,
+            attention: false,
+            selected,
+            enabled,
+            drag: false,
+            title: false,
+            grip_only: false,
+            rtl: crate::i18n::is_rtl(),
+        },
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, label));
+    crate::automation::publish_enabled(ui, &response, format!("button:{label}"), enabled);
+    response
+}
+
+/// A host-identified choice menu rendered by the shared dropdown. The app supplies typed rows
+/// and owns their changes; the adapter preserves native response and popup-result handling.
+pub struct Choice {
+    id: egui::IdSalt,
+    selected: String,
+    width: Option<f32>,
+    label: Option<String>,
+}
+
+impl Choice {
+    /// Identify the menu within its UI scope, independently of the selected display text.
+    pub fn from_id_salt(id: impl egui::AsIdSalt) -> Self {
+        Self { id: egui::IdSalt::new(id), selected: String::new(), width: None, label: None }
+    }
+
+    /// Identify and label a menu using its field name.
+    pub fn from_label(label: &str) -> Self {
+        Self { label: Some(label.to_owned()), ..Self::from_id_salt(label) }
+    }
+
+    /// Display the current value while preserving full text for accessibility.
+    pub fn selected_text(mut self, text: impl Into<WidgetText>) -> Self {
+        self.selected = text.into().text().to_owned();
+        self
+    }
+
+    /// Bound the trigger and popup to the requested nonnegative width and available UI space.
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width.max(0.0));
+        self
+    }
+
+    /// Draw shared dropdown chrome and run the host's rows only while its popup is open.
+    /// Escape closes the popup before it can dismiss an enclosing modal.
+    pub fn show_ui<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
+        let width = self.width.unwrap_or(ui.spacing().combo_width).min(ui.available_width().max(0.0));
+        let mut inner = None;
+        let draw = |ui: &mut Ui| {
+            let response = kit::bounded_dropdown_menu(ui, self.id, &self.selected, width, |ui| inner = Some(add(ui)));
+            crate::shell::keep_dropdown_above(ui, &response);
+            response
+        };
+        let response = if let Some(label) = &self.label {
+            ui.horizontal(|ui| {
+                let label = ui.label(label);
+                draw(ui).labelled_by(label.id)
+            })
+            .inner
+        } else {
+            draw(ui)
+        };
+        if let Some(label) = &self.label {
+            crate::automation::publish(ui, &response, format!("field:{label}"));
+        }
+        egui::InnerResponse { inner, response }
+    }
+}
+
+/// One-line form warning with the toolkit's shared warning glyph and colour, so the icon and
+/// the words carry the message together. `key` names the line for scenario tests.
+pub fn warning(ui: &mut Ui, key: &str, label: &str) -> Response {
+    kit::check_status_line(ui, key, label, kit::CheckStatus::Warning)
+}
+
+/// Determinate operation progress using the pinned toolkit's accessible meter and tokens.
+pub fn progress(ui: &mut Ui, key: &str, fraction: f32) -> Response {
+    kit::progress(ui, key, fraction)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapsing_disclosure_uses_logical_hebrew_accessible_name() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::install(&ctx);
+        let _guard = solidcraft_ui_text::scope(crate::i18n::HEBREW);
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0))), ..Default::default() },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    collapsing(ui, "test_section", "Details", false, None, |ui| {
+                        ui.label("Body");
+                    });
+                });
+            },
+        );
+        output.textures_delta.clear();
+        let labels: Vec<&str> = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .map(|update| update.nodes.iter().filter_map(|(_, node)| node.label()).collect())
+            .unwrap_or_default();
+        assert!(labels.contains(&"הרחבה Details"), "expected logical Hebrew accessible label in {labels:?}");
+    }
+
+    /// A tooltip that adds a shortcut must not replace the automation/accessibility name. The
+    /// toolkit renders the tooltip from the chrome label, so the helper restores the plain label.
+    #[test]
+    fn glyph_tooltip_keeps_the_plain_accessible_name() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::install(&ctx);
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0))), ..Default::default() },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    glyph_target_with_hover(
+                        ui,
+                        ui.scope_id().with("save"),
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(24.0, 24.0)),
+                        "Save Project",
+                        "Save Project (Ctrl+S)",
+                        true,
+                        false,
+                    );
+                });
+            },
+        );
+        output.textures_delta.clear();
+        let labels: Vec<&str> = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .map(|update| update.nodes.iter().filter_map(|(_, node)| node.label()).collect())
+            .unwrap_or_default();
+        assert!(labels.contains(&"Save Project"), "plain automation name lost in {labels:?}");
+        assert!(!labels.contains(&"Save Project (Ctrl+S)"), "tooltip text leaked into the accessible name in {labels:?}");
+    }
+}

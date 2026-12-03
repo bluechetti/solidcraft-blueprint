@@ -1,0 +1,513 @@
+//! PCBcraft Next's grouped ribbon adapted to the upstream command and view owners.
+//! Presentation tables are qualified in ATTRIBUTION.md; no prototype engine is imported.
+
+use crate::{Dialog, PcbApp, Selection, SymbolAction, Tool, Workspace, editor_windows};
+use pcbcraft_chrome::menu::CheckKind;
+use pcbcraft_chrome::workspace::{self, RibbonTool, ToolIcon as Icon};
+use serde_json::json;
+
+/// Stable saved slots retain View=1 and the former Manage slot for Sheets.
+pub(super) const TAB_ORDER: [usize; 5] = [0, 4, 2, 3, 1];
+/// Legacy saved Route tabs now restore Layout, where the routing tools live.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const LEGACY_ROUTE_TAB: usize = 5;
+/// Drawing has its own slot without reusing the former Route slot.
+pub(super) const DRAW_TAB: usize = 7;
+/// Fabrication retains its existing saved slot.
+pub(super) const MANUFACTURE_TAB: usize = 6;
+/// PCB shares Analyze, Libraries and View with schematic hosts.
+pub(super) const BOARD_TAB_ORDER: [usize; 6] = [0, DRAW_TAB, 2, MANUFACTURE_TAB, 3, 1];
+
+/// Names shared by live control inspection and its explicit tab-selection command.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn tab_name(slot: usize) -> &'static str {
+    match slot {
+        1 => "view",
+        2 => "analyze",
+        3 => "libraries",
+        4 => "sheets",
+        LEGACY_ROUTE_TAB => "layout",
+        DRAW_TAB => "draw",
+        MANUFACTURE_TAB => "manufacture",
+        _ => "capture",
+    }
+}
+
+/// Unknown names are rejected by command validation; Layout and Capture share slot zero,
+/// and the legacy Manage name remains an alias for Sheets.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn tab_slot(name: &str) -> usize {
+    match name {
+        "view" => 1,
+        "analyze" => 2,
+        "libraries" => 3,
+        "sheets" | "manage" => 4,
+        "route" => 0,
+        "draw" => DRAW_TAB,
+        "manufacture" => MANUFACTURE_TAB,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Copy,
+    Cut,
+    Paste,
+    PasteOptions,
+    Duplicate,
+    Symbol,
+    Ground,
+    HierarchicalLabel,
+    Text,
+    NewSheet,
+    MoveToNewSheet,
+    Subsheet,
+    Wire,
+    NoConnect,
+    NoConnectCheck,
+    Bus,
+    Label,
+    Move,
+    Rotate,
+    MirrorHorizontal,
+    MirrorVertical,
+    Rules,
+    Erc,
+    Annotate,
+    Bom,
+    Components,
+    Sync,
+    Delete,
+    Slice,
+    Heal,
+    CleanUp,
+    AutoHeal,
+    OpenLibraryItem,
+    ResumeLibraryEditors,
+    EditDefinitionCopy,
+    Sources,
+    Updates,
+    Variants,
+}
+
+/// A single metadata table drives both promoted controls and caption-menu actions.
+#[derive(Clone, Copy)]
+struct ToolSpec {
+    action: Action,
+    label: &'static str,
+    icon: Icon,
+    hint: &'static str,
+    key: &'static str,
+}
+struct Group {
+    title: &'static str,
+    tools: &'static [ToolSpec],
+    extras: &'static [ToolSpec],
+}
+
+const fn tool(action: Action, label: &'static str, icon: Icon, hint: &'static str, key: &'static str) -> ToolSpec {
+    ToolSpec { action, label, icon, hint, key }
+}
+const SHEETS: &[ToolSpec] = &[
+    tool(Action::NewSheet, "New sheet", Icon::Sheet, "Create an independent sheet", ""),
+    tool(Action::Subsheet, "Subsheet", Icon::Subsheet, "Place hierarchical sheet (S)", "S"),
+    tool(Action::HierarchicalLabel, "Hierarchical label", Icon::HierarchicalLabel, "Place hierarchical label (H)", "H"),
+];
+const CAPTURE: &[Group] = &[
+    Group {
+        title: "Place",
+        tools: &[
+            tool(Action::Symbol, "Symbol", Icon::Symbol, "Add symbol (A)", "A"),
+            tool(Action::Ground, "Ground", Icon::Ground, "Place ground", ""),
+            tool(Action::Text, "Text", Icon::Text, "Place text (T)", "T"),
+        ],
+        extras: &[],
+    },
+    Group {
+        title: "Connect",
+        tools: &[
+            tool(Action::Wire, "Wire", Icon::Wire, "Draw wire (W)", "W"),
+            tool(Action::NoConnect, "No connect", Icon::NoConnect, "Mark unused pins or wire ends (Q)", "Q"),
+            tool(Action::Bus, "Bus", Icon::Bus, "Bus wires are not available yet; for a bus label, set a net label's Scope to Bus.", ""),
+            tool(Action::Label, "Net label", Icon::NetLabel, "Place local label (L); set Scope to Global or Bus, or press Ctrl+L for Global", "L"),
+        ],
+        extras: &[],
+    },
+    Group {
+        title: "Clipboard",
+        tools: &[
+            tool(Action::Copy, "Copy", Icon::Sheet, "Copy selected items", "Ctrl+C"),
+            tool(Action::Paste, "Paste", Icon::Sheet, "Paste from system clipboard", "Ctrl+V"),
+        ],
+        extras: &[
+            tool(Action::Cut, "Cut", Icon::Sheet, "Cut selected items", "Ctrl+X"),
+            tool(Action::PasteOptions, "Paste Options…", Icon::Sheet, "Choose paste options", "Ctrl+Shift+V"),
+            tool(Action::Duplicate, "Duplicate", Icon::Sheet, "Duplicate selected items", "Ctrl+D"),
+        ],
+    },
+    Group {
+        title: "Modify",
+        tools: &[
+            tool(Action::Move, "Move", Icon::Move, "Move selected object (M)", "M"),
+            tool(Action::Rotate, "Rotate", Icon::Rotate, "Rotate selected object", "R"),
+            tool(Action::MirrorHorizontal, "Mirror X", Icon::Mirror, "Mirror selected symbol left to right (X)", "X"),
+            tool(Action::MirrorVertical, "Mirror Y", Icon::Mirror, "Mirror selected symbol top to bottom (Y)", "Y"),
+        ],
+        extras: &[
+            tool(Action::Delete, "Delete", Icon::Delete, "Delete selected items", "Del"),
+            tool(Action::Slice, "Slice", Icon::Slice, "Slice selected wire", ""),
+            tool(Action::Heal, "Heal", Icon::Heal, "Heal selected wires", ""),
+            tool(Action::CleanUp, "Clean Up Wires…", Icon::Heal, "Review and redraw selected wires around symbols and labels", ""),
+            tool(Action::AutoHeal, "Auto-heal wires", Icon::Heal, "Auto-heal wires", ""),
+        ],
+    },
+    Group { title: "PCB", tools: &[tool(Action::Sync, "Update PCB", Icon::Sync, "Update PCB from schematic", "")], extras: &[] },
+];
+const ANALYZE: &[Group] = &[
+    Group {
+        title: "Electrical",
+        tools: &[
+            tool(Action::Erc, "ERC", Icon::Erc, "Electrical rule checking is not available yet.", ""),
+            tool(Action::Rules, "Rules", Icon::Rules, "Edit net classes, assignments and board defaults.", ""),
+            tool(Action::Annotate, "Annotate", Icon::Annotate, "Annotate schematic references", ""),
+        ],
+        extras: &[tool(Action::NoConnectCheck, "No-connect check", Icon::Erc, "Inspect unused pins, wire ends and marker conflicts", "")],
+    },
+    Group {
+        title: "Reports",
+        tools: &[
+            tool(Action::Components, "Fields", Icon::Bom, "Review and edit component fields in a table", ""),
+            tool(Action::Bom, "BOM", Icon::Bom, "Bill of materials generation is not available yet.", ""),
+        ],
+        extras: &[tool(Action::Variants, "Variants", Icon::Bom, "Assembly variants are not available yet.", "")],
+    },
+];
+const LIBRARIES: &[Group] = &[
+    Group {
+        title: "Editors",
+        tools: &[
+            tool(Action::OpenLibraryItem, "Open", Icon::Browser, "Open a saved library item", ""),
+            tool(Action::ResumeLibraryEditors, "Resume", Icon::EditorWindow, "Return to open library editors", ""),
+        ],
+        extras: &[],
+    },
+    Group {
+        title: "Selected definition",
+        tools: &[tool(Action::EditDefinitionCopy, "Edit copy", Icon::Symbol, "Edit the selected definition as an independent copy", "")],
+        extras: &[],
+    },
+    Group {
+        title: "Library sources",
+        tools: &[
+            tool(Action::Sources, "Sources", Icon::Browser, "Manage native library sources", ""),
+            tool(Action::Updates, "Updates", Icon::Sync, "Review newer library revisions of placed parts", ""),
+        ],
+        extras: &[],
+    },
+];
+const SHEET_EXTRAS: &[ToolSpec] =
+    &[tool(Action::MoveToNewSheet, "Move to New Sheet…", Icon::Sheet, "Move the selected symbols and net labels to a new child sheet", "")];
+const SHEET_GROUPS: &[Group] = &[Group { title: "Sheets", tools: SHEETS, extras: SHEET_EXTRAS }];
+
+impl Action {
+    /// Keep future controls visible on wide ribbons but out of compact promoted rows.
+    fn implemented(self) -> bool {
+        matches!(
+            self,
+            Self::NoConnect
+                | Self::NoConnectCheck
+                | Self::Components
+                | Self::Rules
+                | Self::Ground
+                | Self::Label
+                | Self::Text
+                | Self::Symbol
+                | Self::Sources
+                | Self::Updates
+                | Self::OpenLibraryItem
+                | Self::ResumeLibraryEditors
+                | Self::EditDefinitionCopy
+                | Self::HierarchicalLabel
+                | Self::NewSheet
+                | Self::MoveToNewSheet
+                | Self::Subsheet
+                | Self::Wire
+                | Self::Move
+                | Self::Rotate
+                | Self::MirrorHorizontal
+                | Self::MirrorVertical
+                | Self::Delete
+                | Self::Slice
+                | Self::Heal
+                | Self::CleanUp
+                | Self::AutoHeal
+                | Self::Sync
+                | Self::Annotate
+                | Self::Copy
+                | Self::Cut
+                | Self::Paste
+                | Self::PasteOptions
+                | Self::Duplicate
+        )
+    }
+
+    /// Availability uses the same current view/session state as the existing command handlers.
+    fn enabled(self, app: &PcbApp) -> bool {
+        if !self.implemented() {
+            return false;
+        }
+        let project = app.session.project().is_some();
+        let schematic = app.views.active.workspace == Workspace::Schematic && !app.views.active.unavailable();
+        match self {
+            Self::Copy | Self::Cut | Self::Duplicate => {
+                project && schematic && (!app.views.active.schematic.selection.is_empty() || app.views.active.schematic.selected_hierarchy.is_some())
+            }
+            Self::Paste | Self::PasteOptions => project && schematic,
+            Self::Sources => true,
+            Self::Updates => project,
+            Self::Rules => project && app.views.active.input(&app.session).is_some(),
+            Self::Sync => project && app.views.active.input(&app.session).is_some(),
+            Self::OpenLibraryItem => !app.library_editors.busy(),
+            Self::ResumeLibraryEditors => app.library_editors.has_documents(),
+            Self::EditDefinitionCopy => {
+                project
+                    && !app.views.active.unavailable()
+                    && match app.views.active.workspace {
+                        Workspace::Schematic => app.views.active.schematic.selection.single_symbol().is_some(),
+                        Workspace::Board => {
+                            app.views.active.snapshot(&app.session).is_some_and(|project| app.selected_footprint_definition(&project).is_ok())
+                        }
+                    }
+            }
+            Self::NewSheet => app.session.available(pcbcraft_engine::sheets::CREATE_SHEET),
+            Self::MoveToNewSheet => {
+                schematic
+                    && app.views.active.schematic.tool.is_none()
+                    && (!app.views.active.schematic.selection.symbols.is_empty() || !app.views.active.schematic.selection.net_labels.is_empty())
+            }
+            Self::Move | Self::Rotate => {
+                schematic
+                    && app.views.active.schematic.tool.is_none()
+                    && (app.views.active.schematic.selection.single_symbol().is_some()
+                        || app.views.active.schematic.selection.single_net_label().is_some()
+                        || app.views.active.schematic.selection.single_text().is_some()
+                        || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some()))
+            }
+            Self::MirrorHorizontal | Self::MirrorVertical => {
+                schematic
+                    && app.views.active.schematic.tool.is_none()
+                    && (app.views.active.schematic.selection.single_symbol().is_some()
+                        || app.views.active.schematic.selection.single_text().is_some()
+                        || app.views.active.schematic.selection.len() > 1)
+            }
+            Self::Delete => {
+                schematic
+                    && (!app.views.active.schematic.selection.is_empty()
+                        || app.views.active.schematic.selected_hierarchy.is_some()
+                        || app.views.active.schematic.selection.single_net_label().is_some())
+            }
+            Self::Slice => schematic && app.views.active.schematic.selected_leg.as_ref().is_some_and(|leg| leg.split.is_some()),
+            Self::CleanUp => {
+                schematic
+                    && app.views.active.schematic.tool.is_none()
+                    && crate::wire_cleanup::selects_only_wires(&app.views.active.schematic.selection)
+            }
+            Self::Heal => {
+                schematic
+                    && !app.views.active.schematic.selection.wires.is_empty()
+                    && app.views.active.schematic.selection.symbols.is_empty()
+                    && app.views.active.schematic.selection.net_labels.is_empty()
+            }
+            _ => project && schematic,
+        }
+    }
+
+    /// Tool/toggle ink is local presentation state and never changes authored data.
+    fn active(self, app: &PcbApp) -> bool {
+        match self {
+            Self::Symbol => matches!(app.views.active.schematic.tool, Some(Tool::PlaceSymbol { .. })),
+            Self::Ground => matches!(&app.views.active.schematic.tool, Some(Tool::PlaceSymbol { definition, .. })
+                if definition.library == "power" && definition.id == "gnd"),
+            Self::HierarchicalLabel => matches!(app.views.active.schematic.tool, Some(Tool::Hierarchy { kind: crate::hierarchy::Kind::Label, .. })),
+            Self::Subsheet => matches!(app.views.active.schematic.tool, Some(Tool::Hierarchy { kind: crate::hierarchy::Kind::Sheet, .. })),
+            Self::Wire => matches!(app.views.active.schematic.tool, Some(Tool::Wire { .. })),
+            Self::NoConnect => matches!(app.views.active.schematic.tool, Some(Tool::NoConnect { .. })),
+            Self::Text => matches!(app.views.active.schematic.tool, Some(Tool::Text { .. })),
+            Self::AutoHeal => app.preferences.auto_heal_wires,
+            _ => false,
+        }
+    }
+}
+
+impl PcbApp {
+    /// Render the ported group definitions with the upstream chrome and command authority.
+    /// Compact ribbons retain working controls; planned tools remain in caption menus.
+    pub(super) fn ported_ribbon_tab(&mut self, ui: &mut egui::Ui, slot: usize) {
+        let groups = match slot {
+            2 => ANALYZE,
+            3 => LIBRARIES,
+            4 => SHEET_GROUPS,
+            _ => CAPTURE,
+        };
+        let compact = workspace::ribbon_is_compact(ui);
+        for (index, group) in groups.iter().enumerate() {
+            if index > 0 {
+                workspace::ribbon_separator(ui);
+            }
+            let promoted: Vec<_> = group.tools.iter().copied().filter(|t| !compact || t.action.implemented()).collect();
+            let extra: Vec<_> =
+                group.tools.iter().copied().filter(|t| compact && !t.action.implemented()).chain(group.extras.iter().copied()).collect();
+            let render = |t: &ToolSpec| RibbonTool {
+                icon: t.icon,
+                label: t.label,
+                description: t.hint,
+                shortcut: t.key,
+                enabled: t.action.enabled(self),
+                active: t.action.active(self),
+                menu_check: (t.action == Action::AutoHeal).then_some(CheckKind::Toggle),
+            };
+            let tools: Vec<_> = promoted.iter().map(render).collect();
+            let menu: Vec<_> = extra.iter().map(render).collect();
+            if let Some(picked) = workspace::ribbon_group_with_menu(ui, group.title, &tools, &menu)
+                && let Some(tool) = promoted.iter().chain(&extra).nth(picked)
+            {
+                self.ribbon_action(ui.ctx(), tool.action);
+            }
+        }
+    }
+
+    /// Ported toolbar actions dispatch through the existing revision-checked engine/view paths.
+    fn ribbon_action(&mut self, ctx: &egui::Context, action: Action) {
+        if !action.enabled(self) {
+            return;
+        }
+        match action {
+            Action::Copy | Action::Cut => self.copy_schematic_clipboard(ctx, action == Action::Cut),
+            Action::Paste | Action::PasteOptions => self.request_clipboard(ctx, action == Action::PasteOptions),
+            Action::Duplicate => self.duplicate_schematic_clipboard(),
+            Action::Sources => self.open_library_workspace(ctx),
+            Action::Updates => self.open_library_updates(ctx),
+            Action::Rules => self.begin_rules(),
+            Action::Sync => self.message = self.begin_board_update(self.views.active.id()).err(),
+            Action::Annotate => self.message = self.begin_annotation(self.views.active.id()).err(),
+            Action::OpenLibraryItem => self.message = self.open_library_picker(ctx).err(),
+            Action::ResumeLibraryEditors => self.resume_library_workspace(ctx),
+            Action::EditDefinitionCopy => {
+                let kind = match self.views.active.workspace {
+                    Workspace::Schematic => pcbcraft_engine::authoring::Kind::Symbol,
+                    Workspace::Board => pcbcraft_engine::authoring::Kind::Footprint,
+                };
+                self.message = self.fork_library_selection(kind).err();
+            }
+            Action::Symbol => self.parts.focus_search(),
+            Action::Ground => self.begin_ground(ctx),
+            Action::Label => self.begin_net_label(pcbcraft_engine::net_labels::Style::Local),
+            Action::Text => self.begin_text(),
+            Action::HierarchicalLabel => self.begin_hierarchy(crate::hierarchy::Kind::Label),
+            Action::Subsheet => self.begin_hierarchy(crate::hierarchy::Kind::Sheet),
+            Action::MoveToNewSheet => self.begin_split_sheet(),
+            Action::NewSheet => {
+                self.begin_sheet_edit(self.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
+                if matches!(self.dialog, Dialog::Sheet(_)) {
+                    ctx.send_viewport_cmd_to(editor_windows::viewport(self.views.main), egui::ViewportCommand::Focus);
+                }
+            }
+            Action::Wire => self.begin_wire(),
+            Action::NoConnect => self.begin_no_connect(),
+            Action::NoConnectCheck => self.inspect_no_connects(),
+            Action::Components => self.open_component_table(),
+            Action::Move | Action::Rotate => {
+                if action == Action::Move
+                    && let Some((kind, id)) = self.views.active.schematic.selected_hierarchy
+                {
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Move);
+                    }
+                } else if let Some(label) = self
+                    .views
+                    .active
+                    .snapshot(&self.session)
+                    .and_then(|p| p.net_labels().iter().find(|l| Some(l.id) == self.views.active.schematic.selection.single_net_label()).cloned())
+                {
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        self.net_label_action(
+                            source,
+                            label,
+                            if action == Action::Move { crate::net_labels::Action::Move } else { crate::net_labels::Action::Rotate },
+                        );
+                    }
+                } else if let Some(text) = self
+                    .views
+                    .active
+                    .snapshot(&self.session)
+                    .and_then(|p| p.texts().iter().find(|t| Some(t.id) == self.views.active.schematic.selection.single_text()).cloned())
+                {
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        self.text_action(
+                            source,
+                            text,
+                            if action == Action::Move { crate::sheet_text::Action::Move } else { crate::sheet_text::Action::Rotate },
+                        );
+                    }
+                } else {
+                    self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate });
+                }
+            }
+            Action::MirrorHorizontal => self.mirror_selected(pcbcraft_engine::schematic::MirrorAxis::Horizontal),
+            Action::MirrorVertical => self.mirror_selected(pcbcraft_engine::schematic::MirrorAxis::Vertical),
+            Action::Delete => {
+                if let Some(label) = self
+                    .views
+                    .active
+                    .snapshot(&self.session)
+                    .and_then(|p| p.net_labels().iter().find(|l| Some(l.id) == self.views.active.schematic.selection.single_net_label()).cloned())
+                {
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        self.net_label_action(source, label, crate::net_labels::Action::Delete);
+                    }
+                } else if let Some((kind, id)) = self.views.active.schematic.selected_hierarchy {
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Delete);
+                    }
+                } else {
+                    self.delete_selection();
+                }
+            }
+            Action::Slice => {
+                if let Some(leg) = self.views.active.schematic.selected_leg.clone() {
+                    self.edit_wire(crate::schematic_canvas::WireAction::Slice, &leg);
+                }
+            }
+            Action::Heal => {
+                self.run(
+                    pcbcraft_engine::HEAL_WIRES,
+                    &json!({"items":self.views.active.schematic.selection,"expected_revision":self.session.revision()}),
+                );
+                if self.message.is_none() {
+                    self.select(Selection::default());
+                }
+            }
+            Action::CleanUp => self.begin_wire_cleanup(),
+            Action::AutoHeal => self.preferences.auto_heal_wires = !self.preferences.auto_heal_wires,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Editing and project actions have one tab owner, even when planned controls are disabled.
+    #[test]
+    fn actions_are_not_repeated_across_tabs() {
+        let mut owners = Vec::new();
+        for (tab, groups) in [("Capture", CAPTURE), ("Analyze", ANALYZE), ("Libraries", LIBRARIES), ("Sheets", SHEET_GROUPS)] {
+            for tool in groups.iter().flat_map(|group| group.tools.iter().chain(group.extras)) {
+                assert!(!owners.iter().any(|(action, _)| *action == tool.action), "{:?} repeated on {tab}: {owners:?}", tool.action);
+                owners.push((tool.action, tab));
+            }
+        }
+    }
+}

@@ -1,0 +1,1463 @@
+//! Validated native source snapshots and a disposable catalog, independent of project history.
+mod deletion;
+mod export;
+pub mod inventory;
+pub mod lifecycle;
+mod read_symbol;
+mod reference_images;
+mod updates;
+pub mod where_used;
+use super::parts::{Category, ManufacturerPart, ModelRecord, PartDefinition, Reference};
+use super::{parse_manifest, parse_symbol, saved_copy};
+use crate::{Command, CommandError, Param, ParamKind, Session, board::definition::FootprintDefinition, schematic::SymbolDefinition};
+pub use deletion::ItemRemoval;
+pub use export::Export;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, OnceLock},
+};
+pub(crate) use updates::adoption::COMMAND as FOOTPRINT_REVISION_COMMAND;
+pub use updates::adoption::{APPLY_FOOTPRINT_REVISION, FootprintRevisionJob, PreparedFootprintRevision};
+
+/// Maximum loaded source registrations in one session, including bundled native libraries.
+pub const MAX_SOURCES: usize = 32;
+/// Maximum files in a source, including its manifest.
+pub const MAX_FILES: usize = 8192;
+/// Maximum UTF-8 bytes in one native file.
+pub const MAX_FILE_BYTES: usize = 1 << 20;
+/// Maximum UTF-8 bytes in one source snapshot.
+pub const MAX_SOURCE_BYTES: usize = 32 << 20;
+/// Native relative paths and UTF-8 file contents; filesystem adapters never enter the engine.
+pub type Documents = BTreeMap<String, String>;
+/// Install a bounded native snapshot without editing any pinned project definitions.
+pub const LOAD: &str = "library.load_source";
+/// Remove an external source from browsing; bundled sources and pinned definitions remain intact.
+pub const REMOVE: &str = "library.remove_source";
+/// Inspect loaded sources, provenance and per-file validation/conflict diagnostics.
+pub const LIST: &str = "library.list_sources";
+/// Search the latest unambiguous revision of each native record kind across sources.
+pub const SEARCH: &str = "library.search";
+/// Inspect later loaded revisions without changing project pins or history.
+pub const AVAILABLE_REVISIONS: &str = "library.available_revisions";
+/// Review selected instances' non-geometric updates without editing the project.
+pub const PREVIEW_ADOPTION: &str = "library.preview_adoption";
+/// Advance selected instances' immutable pins in one revision-checked edit.
+pub const APPLY_ADOPTION: &str = "library.apply_adoption";
+
+const ADOPTION_INSTANCES: Param =
+    Param { name: "instances", summary: "Unique part instance IDs from available revisions", required: true, kind: ParamKind::PartIds };
+
+/// List the current project's actual uses of one exact native item revision.
+pub const WHERE_USED: &str = "library.where_used";
+/// Read-only pad geometry and endpoint preview for one placed part instance.
+pub const PREVIEW_FOOTPRINT_REVISION: &str = "library.preview_footprint_revision";
+/// Resolve a part's exact dependencies and validate its typed values and complete package maps.
+pub const RESOLVE_PART: &str = "library.resolve_part";
+/// Read one symbol definition's pins, drawings and default fields from a loaded library record
+/// or a placed symbol's pinned definition, without editing the project.
+pub const READ_SYMBOL: &str = "library.read_symbol";
+/// Normalize typed quantity input into the canonical base-unit representation.
+pub const PARSE_QUANTITY: &str = "library.parse_quantity";
+/// Prepare validated native revision documents; only a host can confirm a durable publication.
+pub const PREPARE_PART_PUBLICATION: &str = "library.prepare_part_publication";
+/// Prepare drawing documents through the same durable host boundary.
+pub const PREPARE_PUBLICATION: &str = "library.prepare_publication";
+/// Validate an explicit draft pin remap and inspect current placed nets without changing a project.
+pub const PREVIEW_PIN_REMAP: &str = "library.preview_pin_remap";
+/// Parse and validate a CSV/TSV pin table without creating pins or changing any document.
+pub const PREVIEW_PIN_TABLE: &str = "library.preview_pin_table";
+
+/// Accept missing legacy attribution only when every definition field otherwise matches.
+/// Complete source definitions still compare their full content, including provenance.
+pub(crate) fn matches_pinned(pinned: &SymbolDefinition, selected: &SymbolDefinition) -> bool {
+    if pinned == selected {
+        return true;
+    }
+    if pinned.provenance.is_some() {
+        return false;
+    }
+    let body = |symbol: &SymbolDefinition| {
+        serde_json::to_value(saved_copy(symbol)).map(|mut value| {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("provenance");
+            }
+            value
+        })
+    };
+    body(pinned).ok().zip(body(selected).ok()).is_some_and(|(a, b)| a == b)
+}
+
+/// Hash all definition data and portable attribution, regardless of its delivery adapter.
+pub fn symbol_digest(symbol: &SymbolDefinition) -> Result<String, String> {
+    serde_json::to_value(saved_copy(symbol)).map(|value| format!("{:x}", Sha256::digest(value.to_string().as_bytes()))).map_err(|e| e.to_string())
+}
+
+const SOURCE: Param = Param {
+    name: "source",
+    summary: "Personal source ID, independent of the library ID or folder path",
+    required: true,
+    kind: ParamKind::LibrarySource,
+};
+pub(crate) const COMMANDS: [Command; 17] = [
+    Command {
+        id: PREVIEW_PIN_REMAP,
+        title: "Preview symbol pin remap",
+        summary: "Prepare an explicit simultaneous draft remap and report current placed nets and native part maps. No save, project edit or history step.",
+        params: &[
+            Param { name: "item", summary: "Captured native authoring envelope", required: true, kind: ParamKind::AuthoringItem },
+            Param { name: "pins", summary: "Explicit unit/object to new terminal correspondences", required: true, kind: ParamKind::PinRemaps },
+            Param {
+                name: "base_revision",
+                summary: "Canonical decimal published revision string; omit for an unassociated draft",
+                required: false,
+                kind: ParamKind::RemapBaseRevision,
+            },
+        ],
+    },
+    Command {
+        id: PREPARE_PUBLICATION,
+        title: "Prepare library publication",
+        summary: "Validate a captured authoring draft and return immutable native documents. No files are written and no save is confirmed.",
+        params: &[
+            Param { name: "item", summary: "Captured native authoring envelope", required: true, kind: ParamKind::AuthoringItem },
+            Param {
+                name: "documents",
+                summary: "Transported destination documents including library.json; no filesystem paths",
+                required: true,
+                kind: ParamKind::LibraryDocuments,
+            },
+            Param {
+                name: "base_revision",
+                summary: "Published revision on which this edit is based",
+                required: false,
+                kind: ParamKind::DefinitionRevision,
+            },
+            Param {
+                name: "allow_older",
+                summary: "Confirm that publishing an older edit may omit intervening changes",
+                required: false,
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "copy",
+                summary: "Prepare a derivative under a new identity, preserving the original published item",
+                required: false,
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: LOAD,
+        title: "Load library source",
+        summary: "Load native UTF-8 documents into the session catalog. No project change or undo step.",
+        params: &[
+            SOURCE,
+            Param {
+                name: "documents",
+                summary: "library.json and flat symbols, footprints, categories and parts JSON documents",
+                required: true,
+                kind: ParamKind::LibraryDocuments,
+            },
+        ],
+    },
+    Command {
+        id: REMOVE,
+        title: "Remove library source",
+        summary: "Remove an external source from the catalog, preserving bundled sources and pinned project copies.",
+        params: &[SOURCE],
+    },
+    Command {
+        id: LIST,
+        title: "List library sources",
+        summary: "Inspect source identities, counts and validation/conflict diagnostics.",
+        params: &[],
+    },
+    Command {
+        id: SEARCH,
+        title: "Search libraries",
+        summary: "Search native records, excluding conflicts; latest revisions by default, with explicit older-revision browsing.",
+        params: &[
+            Param {
+                name: "query",
+                summary: "Search name, item/library ID, symbol prefix or manufacturer/MPN",
+                required: false,
+                kind: ParamKind::LibraryQuery,
+            },
+            Param {
+                name: "kind",
+                summary: "symbol, footprint, category, part, manufacturer_part or model; omit for all",
+                required: false,
+                kind: ParamKind::LibraryKind,
+            },
+            Param {
+                name: "include_older",
+                summary: "Include individually addressable older revisions; default is latest only",
+                required: false,
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: RESOLVE_PART,
+        title: "Resolve native part",
+        summary: "Inspect one exact part and validate all dependencies without editing a project or fetching sources.",
+        params: &[
+            Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
+            Param { name: "definition", summary: "Exact native part identity", required: true, kind: ParamKind::LibrarySource },
+            Param { name: "definition_revision", summary: "Pinned part revision", required: true, kind: ParamKind::DefinitionRevision },
+        ],
+    },
+    Command {
+        id: READ_SYMBOL,
+        title: "Read symbol definition",
+        summary: "Return one symbol's pins, drawings and default fields in nanometres, by library record or placed symbol. No project edit.",
+        params: &[
+            Param { name: "library", summary: "Exact library identity; use with definition", required: false, kind: ParamKind::LibrarySource },
+            Param { name: "definition", summary: "Exact native symbol identity", required: false, kind: ParamKind::LibrarySource },
+            Param { name: "definition_revision", summary: "Exact symbol revision", required: false, kind: ParamKind::DefinitionRevision },
+            Param {
+                name: "symbol",
+                summary: "Placed symbol ID; reads the definition pinned in the project instead",
+                required: false,
+                kind: ParamKind::SymbolId,
+            },
+        ],
+    },
+    Command {
+        id: AVAILABLE_REVISIONS,
+        title: "List available library revisions",
+        summary: "Compare existing project instances with loaded native revisions. No adoption or network access; availability is not compatibility.",
+        params: &[],
+    },
+    Command {
+        id: PREVIEW_ADOPTION,
+        title: "Preview library adoption",
+        summary: "Review name and default-value changes for selected instances; no project edit.",
+        params: &[ADOPTION_INSTANCES, crate::EXPECTED_REVISION],
+    },
+    Command {
+        id: APPLY_ADOPTION,
+        title: "Apply library adoption",
+        summary: "Adopt the selected text-only updates in one project transaction.",
+        params: &[
+            ADOPTION_INSTANCES,
+            crate::EXPECTED_REVISION,
+            Param { name: "preview", summary: "Confirmation from library.preview_adoption", required: true, kind: ParamKind::LibraryDigest },
+        ],
+    },
+    Command {
+        id: PREVIEW_FOOTPRINT_REVISION,
+        title: "Preview footprint revision",
+        summary: "Compare a placed footprint with its latest available library revision without editing the board or resolving pad maps.",
+        params: &[
+            Param { name: "board", summary: "Explicit physical board ID", required: true, kind: ParamKind::BoardId },
+            Param { name: "part_instance", summary: "Part instance ID from library.available_revisions", required: true, kind: ParamKind::Text },
+            Param { name: "pad", summary: "Limit the preview to this exact pad number", required: false, kind: ParamKind::Text },
+        ],
+    },
+    Command {
+        id: PARSE_QUANTITY,
+        title: "Normalize typed quantity",
+        summary: "Convert unit-aware input to an exact canonical base-unit value, without editing a project.",
+        params: &[
+            Param {
+                name: "quantity",
+                summary: "Declared physical quantity from the category field",
+                required: true,
+                kind: ParamKind::LibraryQuantity,
+            },
+            Param {
+                name: "value",
+                summary: "Decimal input with an optional compatible unit or SI prefix",
+                required: true,
+                kind: ParamKind::LibraryQuery,
+            },
+        ],
+    },
+    Command {
+        id: PREPARE_PART_PUBLICATION,
+        title: "Prepare part publication",
+        summary: "Resolve a native part or orderable draft and return immutable publication bytes without paths or a project edit.",
+        params: &[
+            Param { name: "record", summary: "Captured native part or manufacturer record", required: true, kind: ParamKind::PartDraft },
+            Param {
+                name: "documents",
+                summary: "Destination native documents including library.json",
+                required: true,
+                kind: ParamKind::LibraryDocuments,
+            },
+            Param {
+                name: "base_revision",
+                summary: "Published revision on which this draft is based",
+                required: false,
+                kind: ParamKind::DefinitionRevision,
+            },
+            Param { name: "allow_older", summary: "Confirm publication without merging a newer revision", required: false, kind: ParamKind::Flag },
+            Param { name: "copy", summary: "Publish a derivative under a fresh item identity", required: false, kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: PREVIEW_PIN_TABLE,
+        title: "Preview symbol pin table",
+        summary: "Parse and validate a CSV or TSV pin table and report per-row findings and unit layout estimates. Creates no pins and changes no document.",
+        params: &[
+            Param {
+                name: "text",
+                summary: "CSV or TSV pin table text, at most 262,144 UTF-8 bytes (256 KiB)",
+                required: true,
+                kind: ParamKind::PinTableText,
+            },
+            Param {
+                name: "delimiter",
+                summary: "Field delimiter: auto, comma, tab or semicolon",
+                required: false,
+                kind: ParamKind::PinTableDelimiter,
+            },
+            Param {
+                name: "has_header",
+                summary: "Whether the first non-empty row contains column headers (default true)",
+                required: false,
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "mapping",
+                summary: "Optional complete column mapping replacing header auto-detection: zero-based indices for number, name, electrical_type, unit and side; omitted fields and indices past the last column are unmapped, and the reply echoes the mapping used",
+                required: false,
+                kind: ParamKind::PinTableMapping,
+            },
+        ],
+    },
+    Command {
+        id: WHERE_USED,
+        title: "Find library item uses",
+        summary: "List actual instances of one exact native item revision in the open project without editing it.",
+        params: &[
+            Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
+            Param { name: "kind", summary: "Native item kind", required: true, kind: ParamKind::LibraryKind },
+            Param { name: "definition", summary: "Exact item identity", required: true, kind: ParamKind::LibrarySource },
+            Param { name: "definition_revision", summary: "Exact item revision", required: true, kind: ParamKind::DefinitionRevision },
+        ],
+    },
+    Command {
+        id: super::check::CHECK,
+        title: "Check library items",
+        summary: "Report typed pad-number and package-map findings for transported documents and optional drafts. No files, project edit or history step.",
+        params: &[
+            Param {
+                name: "documents",
+                summary: "Native relative paths to document text. Nonempty maps require library.json; use an empty map for drafts alone. UTF-8 limits: 128 bytes per filename, 1 MiB per file, 32 MiB total.",
+                required: true,
+                kind: ParamKind::CheckDocuments,
+            },
+            Param { name: "item", summary: "Captured footprint authoring envelope", required: false, kind: ParamKind::AuthoringItem },
+            Param { name: "record", summary: "Captured native generic part draft", required: false, kind: ParamKind::PartDraft },
+            Param { name: "stage", summary: "Run only rules for edit (default), publish or place", required: false, kind: ParamKind::CheckStage },
+            Param {
+                name: "severity",
+                summary: "Severity per rule ID for this run; required rules go no lower than warning",
+                required: false,
+                kind: ParamKind::CheckSeverities,
+            },
+        ],
+    },
+];
+
+/// Attribution pinned with an external symbol. Personal source IDs and machine paths stay out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provenance {
+    pub library_name: String,
+    pub license: String,
+}
+impl Provenance {
+    /// Match the manifest's single-line bounds before adopting a saved attribution record.
+    pub(super) fn validate(&self) -> Result<(), String> {
+        super::check_text("library name", &self.library_name, 64)?;
+        super::check_text("license", &self.license, 128)
+    }
+}
+
+/// Item kind is part of identity: a symbol and a footprint may share an item ID.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Symbol,
+    Footprint,
+    Category,
+    Part,
+    ManufacturerPart,
+    Model,
+}
+
+/// An exact native item revision, independent of source registration and file location.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Key {
+    pub library: String,
+    pub kind: Kind,
+    pub id: String,
+    pub revision: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Definition {
+    Symbol(Arc<SymbolDefinition>),
+    Footprint(Arc<FootprintDefinition>),
+    Category(Arc<Category>),
+    Part(Arc<PartDefinition>),
+    ManufacturerPart(Arc<ManufacturerPart>),
+    Model(Arc<ModelRecord>),
+}
+
+/// A validated catalog item with portable provenance and its source-relative diagnostic path.
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub key: Key,
+    pub name: String,
+    pub license: String,
+    pub file: String,
+    definition: Definition,
+    canonical: Value,
+    digest: sha2::digest::Output<Sha256>,
+}
+impl Item {
+    /// Cache the canonical fingerprint as the item is parsed so catalog refreshes can compare
+    /// revisions without reserializing geometry.
+    fn new(key: Key, name: String, license: String, file: String, definition: Definition, canonical: Value) -> Self {
+        let digest = Sha256::digest(canonical.to_string().as_bytes());
+        Self { key, name, license, file, definition, canonical, digest }
+    }
+
+    /// Inspect explicit identities and provenance without embedding large geometry in search results.
+    pub fn inspect(&self) -> Value {
+        let mut value = json!({"key":self.key,"name":self.name,"license":self.license,"file":self.file,
+            "digest":format!("{:x}",self.digest),
+            "format":self.canonical["format"]});
+        if let Definition::Symbol(symbol) = &self.definition {
+            value["units"] = json!(symbol.units.iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
+        }
+        if let Some(record) = self.manufacturer_part() {
+            value["manufacturer_part"] = json!(record.as_ref());
+        }
+        value
+    }
+    /// Return symbol geometry for preview or validated placement; footprints return None.
+    pub fn symbol(&self) -> Option<Arc<SymbolDefinition>> {
+        match &self.definition {
+            Definition::Symbol(symbol) => Some(symbol.clone()),
+            _ => None,
+        }
+    }
+    /// Return validated footprint geometry for inspection; assignment remains a separate workflow.
+    pub fn footprint(&self) -> Option<Arc<FootprintDefinition>> {
+        match &self.definition {
+            Definition::Footprint(footprint) => Some(footprint.clone()),
+            _ => None,
+        }
+    }
+    /// Inspect a parsed generic part without assuming that its dependencies are available.
+    pub fn part(&self) -> Option<Arc<PartDefinition>> {
+        match &self.definition {
+            Definition::Part(part) => Some(part.clone()),
+            _ => None,
+        }
+    }
+    /// Exact manufacturer metadata remains a library record, independent of supplier integrations.
+    pub fn manufacturer_part(&self) -> Option<Arc<ManufacturerPart>> {
+        match &self.definition {
+            Definition::ManufacturerPart(record) => Some(record.clone()),
+            _ => None,
+        }
+    }
+    /// A 3D model record; its geometry bytes are neither loaded nor verified by the catalog.
+    pub fn model(&self) -> Option<Arc<ModelRecord>> {
+        match &self.definition {
+            Definition::Model(record) => Some(record.clone()),
+            _ => None,
+        }
+    }
+    /// Inspect a parsed typed category without changing source or project state.
+    pub fn category(&self) -> Option<Arc<Category>> {
+        match &self.definition {
+            Definition::Category(category) => Some(category.clone()),
+            _ => None,
+        }
+    }
+    /// Search stable identity, display name, symbol prefix and a part's authored description and
+    /// keywords, without interpreting names as IDs. Link labels and URLs are not searchable.
+    fn matches(&self, query: &str) -> bool {
+        self.name.to_lowercase().contains(query)
+            || self.key.id.contains(query)
+            || self.key.library.contains(query)
+            || self.part().is_some_and(|part| part.search_text().contains(query))
+            || self
+                .manufacturer_part()
+                .is_some_and(|part| part.manufacturer.to_lowercase().contains(query) || part.mpn.to_lowercase().contains(query))
+            || self.symbol().is_some_and(|symbol| symbol.reference_prefix().eq_ignore_ascii_case(query))
+    }
+}
+
+/// Immutable parsed source. Invalid files are diagnosed individually; an invalid manifest fails the load.
+#[derive(Clone, Debug)]
+pub struct NativeSource {
+    library: String,
+    name: String,
+    license: String,
+    items: Vec<Item>,
+    assertions: Vec<(String, Arc<lifecycle::Assertion>)>,
+    problems: Vec<String>,
+    /// The original text, kept so the whole library can be exported unchanged.
+    documents: Documents,
+    reference_images: BTreeMap<String, Arc<[u8]>>,
+}
+impl NativeSource {
+    /// Stable manifest identity, including for sources with no valid item documents.
+    pub fn library(&self) -> &str {
+        &self.library
+    }
+    /// Validated native items, retaining exact revisions and source-relative diagnostic paths.
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+    /// Per-file schema and adapter diagnostics; catalog conflicts are added during inspection.
+    pub fn problems(&self) -> &[String] {
+        &self.problems
+    }
+    /// Add bounded read/encoding diagnostics from an adapter without changing any parsed item.
+    pub fn add_adapter_problems(&mut self, problems: impl IntoIterator<Item = String>) {
+        let available = MAX_FILES.saturating_sub(self.problems.len());
+        self.problems.extend(problems.into_iter().take(available));
+    }
+    /// Validate all bounds before parsing. Unknown paths are refused rather than silently omitted.
+    /// Duplicate identities remain available to the catalog for conflict detection and quarantine.
+    pub fn load(documents: &Documents) -> Result<Self, String> {
+        check_documents(documents)?;
+        let manifest =
+            parse_manifest(documents.get("library.json").ok_or("library.json: missing manifest")?).map_err(|e| format!("library.json: {e}"))?;
+        if manifest.id.starts_with("project-") {
+            return Err("library.json: project- library IDs are reserved for pinned project records".into());
+        }
+        let mut source = Self {
+            library: manifest.id,
+            name: manifest.name,
+            license: manifest.license,
+            items: Vec::new(),
+            assertions: Vec::new(),
+            problems: Vec::new(),
+            documents: documents.clone(),
+            reference_images: BTreeMap::new(),
+        };
+        for (path, text) in documents.iter().filter(|(path, _)| path.as_str() != "library.json") {
+            if path.starts_with("lifecycle-assertions/") {
+                match lifecycle::Assertion::read(text) {
+                    Ok(assertion) if assertion.address.library == source.library => source.assertions.push((path.clone(), Arc::new(assertion))),
+                    Ok(_) => source.problems.push(format!("{path}: lifecycle assertion library does not match library.json")),
+                    Err(error) => source.problems.push(format!("{path}: {error}")),
+                }
+                continue;
+            }
+            match source.parse_item(path, text) {
+                Ok(item) => source.items.push(item),
+                Err(error) => source.problems.push(format!("{path}: {error}")),
+            }
+        }
+        Ok(source)
+    }
+
+    /// Read a browser-uploadable bundle using the same bounded document loader as desktop folders.
+    pub fn from_bundle(bytes: &[u8]) -> Result<Self, String> {
+        Self::load(&Self::bundle_documents(bytes)?)
+    }
+
+    /// Validate the transport and path/size limits while retaining original native text for installation.
+    pub fn bundle_documents(bytes: &[u8]) -> Result<Documents, String> {
+        // JSON string escaping can expand source text; bound the transport separately too.
+        if bytes.len() > MAX_SOURCE_BYTES * 2 {
+            return Err(format!("Library bundle exceeds {} MiB", MAX_SOURCE_BYTES * 2 / (1 << 20)));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Bundle {
+            format: String,
+            #[serde(deserialize_with = "bounded_documents")]
+            documents: Documents,
+        }
+        let bundle: Bundle = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if bundle.format != "pcbcraft-library-bundle/1" {
+            return Err("Unsupported library bundle format".into());
+        }
+        check_documents(&bundle.documents)?;
+        Self::load(&bundle.documents)?;
+        Ok(bundle.documents)
+    }
+
+    /// Parse an individual native item and bind its identity to the manifest, never its filename.
+    fn parse_item(&self, file: &str, text: &str) -> Result<Item, String> {
+        let (definition, key, name, license, canonical) = if file.starts_with("symbols/") {
+            let mut symbol = parse_symbol(text)?;
+            symbol.library = self.library.clone();
+            symbol.provenance = Some(Provenance { library_name: self.name.clone(), license: self.license.clone() });
+            let canonical = serde_json::to_value(saved_copy(&symbol)).map_err(|e| e.to_string())?;
+            let key = Key { library: self.library.clone(), kind: Kind::Symbol, id: symbol.id.clone(), revision: symbol.revision() };
+            let name = symbol.name.clone();
+            (Definition::Symbol(Arc::new(symbol)), key, name, self.license.clone(), canonical)
+        } else if file.starts_with("footprints/") {
+            let footprint = crate::board::definition::read_saved(text.as_bytes())?;
+            if footprint.library != self.library {
+                return Err("Footprint library does not match library.json".into());
+            }
+            let key = Key { library: self.library.clone(), kind: Kind::Footprint, id: footprint.id.clone(), revision: footprint.revision };
+            let canonical = serde_json::to_value(footprint.as_ref()).map_err(|e| e.to_string())?;
+            (Definition::Footprint(footprint.clone()), key, footprint.name.clone(), footprint.license.clone(), canonical)
+        } else if file.starts_with("parts/") {
+            let part = Arc::new(PartDefinition::read(text)?);
+            if part.library != self.library {
+                return Err("Part library does not match library.json".into());
+            }
+            let key = Key { library: part.library.clone(), kind: Kind::Part, id: part.id.clone(), revision: part.revision };
+            let canonical = serde_json::to_value(part.as_ref()).map_err(|e| e.to_string())?;
+            (Definition::Part(part.clone()), key, part.name.clone(), part.license.clone(), canonical)
+        } else if file.starts_with("manufacturer-parts/") {
+            let record = Arc::new(ManufacturerPart::read(text)?);
+            if record.library != self.library {
+                return Err("Manufacturer-part library does not match library.json".into());
+            }
+            let key = Key { library: record.library.clone(), kind: Kind::ManufacturerPart, id: record.id.clone(), revision: record.revision };
+            let canonical = serde_json::to_value(record.as_ref()).map_err(|error| error.to_string())?;
+            (Definition::ManufacturerPart(record.clone()), key, record.name.clone(), record.license.clone(), canonical)
+        } else if file.starts_with("models/") {
+            let record = Arc::new(ModelRecord::read(text)?);
+            if record.library != self.library {
+                return Err("Model library does not match library.json".into());
+            }
+            let key = Key { library: record.library.clone(), kind: Kind::Model, id: record.id.clone(), revision: record.revision };
+            let canonical = serde_json::to_value(record.as_ref()).map_err(|error| error.to_string())?;
+            (Definition::Model(record.clone()), key, record.name.clone(), record.license.clone(), canonical)
+        } else {
+            let category = Arc::new(Category::read(text)?);
+            if category.library != self.library {
+                return Err("Category library does not match library.json".into());
+            }
+            let key = Key { library: category.library.clone(), kind: Kind::Category, id: category.id.clone(), revision: category.revision };
+            let canonical = serde_json::to_value(category.as_ref()).map_err(|e| e.to_string())?;
+            (Definition::Category(category.clone()), key, category.name.clone(), category.license.clone(), canonical)
+        };
+        Ok(Item::new(key, name, license, file.into(), definition, canonical))
+    }
+}
+
+/// Bound the map during deserialization rather than allocating an entire oversized index first.
+/// Duplicate paths are rejected instead of silently choosing the last supplied file.
+fn bounded_documents<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Documents, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Documents;
+        /// Describe the source map expected by the bundle decoder.
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bounded native library documents")
+        }
+        /// Reject count/path collisions before reading another value; bound text before retaining it.
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Documents, M::Error> {
+            let mut documents = Documents::new();
+            let mut total = 0;
+            while let Some(path) = map.next_key::<String>()? {
+                if documents.len() >= MAX_FILES || !is_document_path(&path) || documents.contains_key(&path) {
+                    return Err(serde::de::Error::custom("Too many, duplicate or unsupported library paths"));
+                }
+                let text = map.next_value::<String>()?;
+                total += text.len();
+                if text.len() > MAX_FILE_BYTES || total > MAX_SOURCE_BYTES {
+                    return Err(serde::de::Error::custom("Library content exceeds its per-file or aggregate bounds"));
+                }
+                documents.insert(path, text);
+            }
+            Ok(documents)
+        }
+    }
+    deserializer.deserialize_map(Visitor)
+}
+
+/// Validate transported document bounds before cloning JSON values for native parsing.
+pub(crate) fn valid_documents_value(value: &Value) -> bool {
+    value.as_object().is_some_and(|files| {
+        if files.len() > MAX_FILES {
+            return false;
+        }
+        let mut remaining = MAX_SOURCE_BYTES;
+        files.iter().all(|(path, text)| {
+            let Some(text) = text.as_str() else { return false };
+            if !is_document_path(path) || text.len() > MAX_FILE_BYTES || text.len() > remaining {
+                return false;
+            }
+            remaining -= text.len();
+            true
+        })
+    })
+}
+
+/// Only flat JSON item directories are supported; no traversal, nested trees or arbitrary files.
+pub fn is_document_path(path: &str) -> bool {
+    if path == "library.json" {
+        return true;
+    }
+    let Some((directory, name)) = path.split_once('/') else { return false };
+    matches!(directory, "symbols" | "footprints" | "categories" | "parts" | "manufacturer-parts" | "models" | lifecycle::DIRECTORY)
+        && name.ends_with(".json")
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
+/// Bound the complete source before allocating parsed definitions, on GUI and MCP paths alike.
+pub fn check_documents(documents: &Documents) -> Result<(), String> {
+    if documents.len() > MAX_FILES {
+        return Err(format!("A library source has at most {MAX_FILES} files"));
+    }
+    let mut total = 0;
+    for (path, text) in documents {
+        if !is_document_path(path) {
+            return Err(format!("Unsupported library path {path:?}"));
+        }
+        if text.len() > MAX_FILE_BYTES {
+            return Err(format!("{path}: exceeds 1 MiB"));
+        }
+        total += text.len();
+        if total > MAX_SOURCE_BYTES {
+            return Err("Library source exceeds 32 MiB".into());
+        }
+    }
+    Ok(())
+}
+
+/// The canonical fingerprint first seen at an address, or `None` once it has conflicted.
+type RevisionHistory = BTreeMap<Key, Option<sha2::digest::Output<Sha256>>>;
+
+/// A session-local index. Refresh/removal cannot edit a project or its undo/redo snapshots.
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    generation: u64,
+    sources: BTreeMap<String, Arc<NativeSource>>,
+    /// Trusted delivery origin, assigned only by the embedded-source adapter.
+    builtin: BTreeSet<String>,
+    unavailable: BTreeSet<String>,
+    /// Keep observed revisions and quarantine state until their registration is removed.
+    observed: BTreeMap<String, Arc<RevisionHistory>>,
+    conflicts: BTreeSet<Key>,
+    assertion_conflicts: BTreeSet<Reference>,
+    changed_assertions: BTreeMap<String, BTreeSet<Reference>>,
+    /// Retain prior assertions seen for each registration across refreshes that omit a revision,
+    /// until the registration is explicitly removed.
+    seen_assertions: BTreeMap<String, BTreeMap<Reference, Arc<lifecycle::Assertion>>>,
+    assertions: BTreeMap<Reference, Arc<lifecycle::Assertion>>,
+    /// Exact available definitions are indexed once per source generation.
+    index: BTreeMap<Key, (String, usize)>,
+    field_conflicts: BTreeSet<String>,
+    /// Read-only resolution is cached by exact identity and invalidated on every catalog mutation.
+    resolved_parts: BTreeMap<Key, OnceLock<Result<ResolvedPart, String>>>,
+    disabled_builtin: BTreeSet<String>,
+    manufacturer_index: BTreeMap<Reference, Vec<Reference>>,
+    inspection: OnceLock<Value>,
+    cache_identity: Arc<()>,
+}
+
+/// One validated library snapshot of a part and all definitions it requires; no project mutation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedPart {
+    pub definition: Arc<PartDefinition>,
+    pub symbol: Option<Arc<SymbolDefinition>>,
+    pub category: Option<Arc<Category>>,
+    pub footprints: BTreeMap<String, Arc<FootprintDefinition>>,
+}
+impl ResolvedPart {
+    /// Schematic placement and pinned electrical instances require an explicitly declared symbol.
+    pub fn schematic_symbol(&self) -> Result<&Arc<SymbolDefinition>, String> {
+        self.symbol.as_ref().ok_or_else(|| "This part has no symbol and cannot be placed in a schematic.".into())
+    }
+    /// Expose exact native documents for shared GUI/MCP inspection without fetching or changing them.
+    fn snapshot(&self) -> Value {
+        let footprints: BTreeMap<_, _> = self.footprints.iter().map(|(id, definition)| (id, definition.as_ref())).collect();
+        json!({"part":self.definition.as_ref(),"symbol":self.symbol.as_ref().map(|symbol| saved_copy(symbol)),"category":self.category.as_deref(),"footprints":footprints})
+    }
+    /// Return immutable native documents and a digest covering the complete dependency closure.
+    pub fn inspect(&self) -> Value {
+        let mut value = self.snapshot();
+        value["digest"] = json!(part_digest(self));
+        value
+    }
+}
+/// Fingerprint exact dependency content, so refreshing a category or footprint invalidates a pending placement.
+pub fn part_digest(part: &ResolvedPart) -> String {
+    format!("{:x}", Sha256::digest(part.snapshot().to_string().as_bytes()))
+}
+/// Manufacturer selections pin supplied specification content in addition to the generic-part closure.
+pub fn manufacturer_digest(part: &ManufacturerPart) -> String {
+    format!("{:x}", Sha256::digest(serde_json::to_value(part).unwrap_or(Value::Null).to_string().as_bytes()))
+}
+impl Catalog {
+    /// Keep allocation above all observed revisions, including omitted or quarantined copies.
+    pub fn highest_revision(&self, library: &str, kind: Kind, id: &str) -> u32 {
+        let first = Key { library: library.into(), kind, id: id.into(), revision: 0 };
+        let last = Key { revision: u32::MAX, ..first.clone() };
+        let range = (std::ops::Bound::Included(&first), std::ops::Bound::Included(&last));
+        let external = self.observed.values().filter_map(|history| history.range::<Key, _>(range).next_back().map(|(key, _)| key));
+        let bundled = self.builtin.iter().filter_map(|id| self.sources.get(id)).flat_map(|source| source.items.iter().map(|item| &item.key));
+        external.chain(bundled.filter(|key| key.library == library && key.kind == kind && key.id == id)).map(|key| key.revision).max().unwrap_or(0)
+    }
+    /// Resolve an exact item, refusing missing, conflicting and unavailable definitions without fallback.
+    fn exact(&self, reference: &Reference, kind: Kind) -> Result<&Item, String> {
+        reference.validate()?;
+        let key = Key { library: reference.library.clone(), kind, id: reference.id.clone(), revision: reference.revision };
+        if self.conflicts.contains(&key) {
+            return Err(format!("Conflicting {kind:?} {}/{} r{}.", reference.library, reference.id, reference.revision));
+        }
+        self.index
+            .get(&key)
+            .and_then(|(source, index)| self.sources.get(source).and_then(|source| source.items.get(*index)))
+            .ok_or_else(|| format!("Unavailable {kind:?} {}/{} r{}.", reference.library, reference.id, reference.revision))
+    }
+
+    /// Resolve a category and reject conflicting meanings for shared namespaced field identities.
+    pub fn category(&self, reference: &Reference) -> Result<Arc<Category>, String> {
+        let category = self.exact(reference, Kind::Category)?.category().ok_or("Expected a category record.")?;
+        if let Some(id) = category.fields.keys().find(|id| self.field_conflicts.contains(*id)) {
+            return Err(format!("Conflicting type definitions for category field {id}."));
+        }
+        Ok(category)
+    }
+
+    /// Resolve an exact unambiguous footprint for native assignment without substituting a newer revision.
+    pub fn footprint(&self, library: &str, id: &str, revision: u32) -> Option<Arc<FootprintDefinition>> {
+        self.exact(&Reference { library: library.into(), id: id.into(), revision }, Kind::Footprint).ok()?.footprint()
+    }
+    /// Resolve native manufacturer metadata and its exact part/package/category dependencies.
+    pub fn manufacturer_part(&self, reference: &Reference) -> Result<Arc<ManufacturerPart>, String> {
+        let record = self.exact(reference, Kind::ManufacturerPart)?.manufacturer_part().ok_or("Expected a manufacturer-part record.")?;
+        record.validate_part(self.resolve_part(&record.part)?)?;
+        Ok(record)
+    }
+    /// List resolvable manufacturer records belonging to one exact reusable part revision.
+    pub fn manufacturers_for(&self, part: &Reference) -> Vec<Arc<ManufacturerPart>> {
+        self.manufacturer_index.get(part).into_iter().flatten().filter_map(|reference| self.manufacturer_part(reference).ok()).collect()
+    }
+    /// Validate a part against exact currently available dependencies, including every package option.
+    /// The operation is read-only, performs no network I/O, and never substitutes a newer revision.
+    pub fn resolve_part(&self, reference: &Reference) -> Result<&ResolvedPart, String> {
+        reference.validate()?;
+        let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
+        let cache = self
+            .resolved_parts
+            .get(&key)
+            .ok_or_else(|| format!("Unavailable Part {}/{} r{}.", reference.library, reference.id, reference.revision))?;
+        cache.get_or_init(|| self.resolve_part_uncached(reference)).as_ref().map_err(Clone::clone)
+    }
+
+    /// Resolve only direct symbol/category/footprint dependencies, so cache initialization cannot recurse.
+    fn resolve_part_uncached(&self, reference: &Reference) -> Result<ResolvedPart, String> {
+        let part = self.exact(reference, Kind::Part)?.part().ok_or("Expected a part record.")?;
+        self.validate_part(part)
+    }
+
+    /// Validate an unpublished native part against loaded exact dependencies without
+    /// installing it, choosing revisions or changing any project or catalog state.
+    pub fn validate_part(&self, part: Arc<PartDefinition>) -> Result<ResolvedPart, String> {
+        let symbol = part
+            .symbol
+            .as_ref()
+            .map(|reference| self.exact(reference, Kind::Symbol)?.symbol().ok_or_else(|| "Expected a symbol record.".to_owned()))
+            .transpose()?;
+        let category = part.category.as_ref().map(|binding| self.category(&binding.definition)).transpose()?;
+        part.validate_category(category.as_deref())?;
+        part.validate_rating_terminals(symbol.as_deref())?;
+        let mut footprints = BTreeMap::new();
+        for (id, package) in &part.packages {
+            let footprint = self.exact(&package.footprint, Kind::Footprint)?.footprint().ok_or("Expected a footprint record.")?;
+            if let Some(symbol) = &symbol {
+                package.validate_definitions(symbol, &footprint).map_err(|error| format!("Package {id}: {error}"))?;
+            }
+            footprints.insert(id.clone(), footprint);
+        }
+        super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints }, self)
+    }
+    /// Install read-only embedded registrations through the ordinary validator and conflict index.
+    /// Broken bundled manifests remain visible as unavailable registrations rather than hiding
+    /// another library. This adapter has no project or history ownership.
+    pub fn bundled() -> Self {
+        let mut catalog = Self::default();
+        for (id, documents) in super::bundled_documents() {
+            let source = NativeSource::load(&documents).unwrap_or_else(|error| NativeSource {
+                library: id.into(),
+                name: id.into(),
+                license: String::new(),
+                items: Vec::new(),
+                assertions: Vec::new(),
+                problems: vec![error],
+                documents: Documents::new(),
+                reference_images: BTreeMap::new(),
+            });
+            // Embedded registrations are bounded by this repository's delivery adapter.
+            let source_id = format!("bundled-{id}");
+            catalog.builtin.insert(source_id.clone());
+            catalog.sources.insert(source_id, Arc::new(source));
+        }
+        catalog.builtin.insert(super::compatibility::SOURCE.into());
+        if let Ok(legacy) = NativeSource::load(&super::compatibility::documents()) {
+            catalog.sources.insert(super::compatibility::SOURCE.into(), Arc::new(legacy));
+        }
+        catalog.rebuild_conflicts();
+        catalog.generation = 0;
+        catalog
+    }
+    /// Enable or exclude one embedded collection without removing its immutable source data.
+    /// Exclusion affects search and exact resolution for new selections, not project-pinned
+    /// records. The compatibility registration follows Basic components to avoid a bypass.
+    pub fn set_builtin_enabled(&mut self, library: &str, enabled: bool) -> Result<(), String> {
+        let id = format!("bundled-{library}");
+        if !self.builtin.contains(&id) || id == super::compatibility::SOURCE {
+            return Err("Unknown built-in library.".into());
+        }
+        let mut changed = if enabled { self.disabled_builtin.remove(&id) } else { self.disabled_builtin.insert(id) };
+        if library == "basic-components" {
+            changed |= if enabled {
+                self.disabled_builtin.remove(super::compatibility::SOURCE)
+            } else {
+                self.disabled_builtin.insert(super::compatibility::SOURCE.into())
+            };
+        }
+        if changed {
+            self.rebuild_conflicts();
+            self.generation = self.generation.wrapping_add(1);
+        }
+        Ok(())
+    }
+    /// The same effective availability governs indexing, exact resolution and discovery.
+    fn source_available(&self, id: &str) -> bool {
+        !self.unavailable.contains(id) && !self.disabled_builtin.contains(id)
+    }
+    /// Resolve the latest unambiguous native symbol through the same index as an exact revision.
+    pub fn latest_symbol(&self, library: &str, id: &str) -> Option<Arc<SymbolDefinition>> {
+        self.sources
+            .iter()
+            .filter(|(source, _)| self.source_available(source))
+            .flat_map(|(_, source)| &source.items)
+            .filter(|item| item.key.kind == Kind::Symbol && item.key.library == library && item.key.id == id)
+            .max_by_key(|item| item.key.revision)
+            .filter(|item| !self.conflicts.contains(&item.key))
+            .and_then(Item::symbol)
+    }
+    /// Whether an embedded collection participates in new source discovery and resolution.
+    pub fn builtin_enabled(&self, library: &str) -> bool {
+        self.builtin.contains(&format!("bundled-{library}")) && !self.disabled_builtin.contains(&format!("bundled-{library}"))
+    }
+    /// Opaque identity for disposable result caches. Cloned snapshots share it until a source
+    /// mutation, while unrelated catalogs with equal numeric generations remain distinct.
+    pub fn cache_identity(&self) -> Arc<()> {
+        self.cache_identity.clone()
+    }
+    /// A session-local load/removal generation for rejecting delayed background source results.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    /// Refuse mutations to registrations owned by embedded delivery before changing catalog state.
+    fn check_writable(&self, id: &str) -> Result<(), String> {
+        if self.builtin.contains(id) { Err("Built-in library sources are read-only".into()) } else { Ok(()) }
+    }
+    /// Atomically replace a source snapshot. Reusing an immutable revision with changed content
+    /// quarantines it even after an intervening snapshot omitted it. Exceeding the per-registration
+    /// history limit leaves the current snapshot intact. Bundled registrations are read-only.
+    pub fn install(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
+        self.check_writable(id).map_err(CommandError::InvalidParams)?;
+        if !crate::board::definition::valid_id(id) {
+            return Err(CommandError::InvalidParams("Invalid or reserved source ID".into()));
+        }
+        if !self.sources.contains_key(id) && self.sources.len() - usize::from(self.sources.contains_key(super::compatibility::SOURCE)) >= MAX_SOURCES
+        {
+            return Err(CommandError::InvalidParams("At most 32 native sources may be loaded".into()));
+        }
+        let mut observed = self.observed.get(id).map(|history| (**history).clone()).unwrap_or_default();
+        for item in &source.items {
+            observed
+                .entry(item.key.clone())
+                .and_modify(|digest| {
+                    if *digest != Some(item.digest) {
+                        *digest = None;
+                    }
+                })
+                .or_insert(Some(item.digest));
+            if observed.len() > MAX_FILES {
+                return Err(CommandError::CapExceeded(format!(
+                    "Source update refused. A registration can remember at most {MAX_FILES} distinct revisions. Remove and re-add the source to reset its history."
+                )));
+            }
+        }
+        let mut seen_assertions = self.seen_assertions.get(id).cloned().unwrap_or_default();
+        let mut changed_assertions = self.changed_assertions.get(id).cloned().unwrap_or_default();
+        for (_, assertion) in &source.assertions {
+            if let Some(previous) = seen_assertions.get(&assertion.address) {
+                if previous != assertion {
+                    changed_assertions.insert(assertion.address.clone());
+                }
+            } else {
+                seen_assertions.insert(assertion.address.clone(), assertion.clone());
+            }
+        }
+        if changed_assertions.len() > MAX_FILES {
+            return Err(CommandError::CapExceeded("Too many conflicting lifecycle assertions in this source registration".into()));
+        }
+        if seen_assertions.len() > MAX_FILES {
+            return Err(CommandError::CapExceeded(
+                "Too many lifecycle assertions tracked for this source registration; remove and re-add the source".into(),
+            ));
+        }
+        self.observed.insert(id.into(), Arc::new(observed));
+        self.changed_assertions.insert(id.into(), changed_assertions);
+        self.seen_assertions.insert(id.into(), seen_assertions);
+        self.sources.insert(id.into(), source);
+        self.unavailable.remove(id);
+        self.rebuild_conflicts();
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+    /// Remove external disposable source state, refusing unknown and read-only bundled IDs.
+    pub fn remove(&mut self, id: &str) -> Result<(), String> {
+        self.check_writable(id)?;
+        if self.sources.remove(id).is_none() {
+            return Err("Unknown native source ID".into());
+        }
+        self.observed.remove(id);
+        self.changed_assertions.remove(id);
+        self.seen_assertions.remove(id);
+        self.unavailable.remove(id);
+        self.rebuild_conflicts();
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+    /// Stop offering a failed external source while retaining its prior revision identities for
+    /// conflict checks. Bundled registrations cannot be disabled by a failed external refresh.
+    pub fn mark_unavailable(&mut self, id: &str) {
+        if !self.builtin.contains(id) && self.sources.contains_key(id) && self.unavailable.insert(id.into()) {
+            self.rebuild_conflicts();
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+    /// Rebuild immutable-revision conflicts, exact addresses and shared field meanings after a
+    /// source change. Drop all cached dependency outcomes so missing/conflicting peers can recover.
+    fn rebuild_conflicts(&mut self) {
+        self.rebuild_assertions();
+        let mut known: BTreeMap<&Key, &Value> = BTreeMap::new();
+        let mut conflicts: BTreeSet<_> =
+            self.observed.values().flat_map(|history| history.iter()).filter(|(_, digest)| digest.is_none()).map(|(key, _)| key.clone()).collect();
+        for item in self.sources.iter().filter(|(id, _)| !self.disabled_builtin.contains(*id)).flat_map(|(_, source)| &source.items) {
+            if let Some(previous) = known.insert(&item.key, &item.canonical)
+                && previous != &item.canonical
+            {
+                conflicts.insert(item.key.clone());
+            }
+        }
+        self.conflicts = conflicts;
+        self.index.clear();
+        self.field_conflicts.clear();
+        let mut fields: BTreeMap<String, super::parts::FieldType> = BTreeMap::new();
+        for (source_id, source) in self.sources.iter().filter(|(id, _)| !self.unavailable.contains(*id) && !self.disabled_builtin.contains(*id)) {
+            for (index, item) in source.items.iter().enumerate() {
+                self.index.entry(item.key.clone()).or_insert_with(|| (source_id.clone(), index));
+                if self.conflicts.contains(&item.key) {
+                    continue;
+                }
+                if let Some(category) = item.category() {
+                    for (id, field) in &category.fields {
+                        if let Some(previous) = fields.get(id) {
+                            if !previous.same_meaning(&field.value_type) {
+                                self.field_conflicts.insert(id.clone());
+                            }
+                        } else {
+                            fields.insert(id.clone(), field.value_type.clone());
+                        }
+                    }
+                }
+            }
+        }
+        self.resolved_parts = self.index.keys().filter(|key| key.kind == Kind::Part).map(|key| (key.clone(), OnceLock::new())).collect();
+        self.inspection = OnceLock::new();
+        self.cache_identity = Arc::new(());
+        self.manufacturer_index.clear();
+        let records: Vec<_> = self.search("", Some(Kind::ManufacturerPart)).into_iter().filter_map(|(_, item)| item.manufacturer_part()).collect();
+        for record in records {
+            self.manufacturer_index.entry(record.part.clone()).or_default().push(record.reference());
+        }
+    }
+    /// Compare retained and current assertion content across registrations, but only offer
+    /// assertions present in a current, available source.
+    fn rebuild_assertions(&mut self) {
+        let mut known = BTreeMap::new();
+        let mut conflicts: BTreeSet<_> = self.changed_assertions.values().flatten().cloned().collect();
+        for (address, assertion) in self.seen_assertions.values().flatten() {
+            if known.insert(address, assertion).is_some_and(|old| old != assertion) {
+                conflicts.insert(address.clone());
+            }
+        }
+        let mut available = BTreeMap::new();
+        for (id, source) in self.sources.iter().filter(|(id, _)| !self.disabled_builtin.contains(*id)) {
+            for (_, assertion) in &source.assertions {
+                if known.insert(&assertion.address, assertion).is_some_and(|old| old != assertion) {
+                    conflicts.insert(assertion.address.clone());
+                }
+                if self.source_available(id) {
+                    available.insert(assertion.address.clone(), assertion.clone());
+                }
+            }
+        }
+        available.retain(|address, _| !conflicts.contains(address));
+        self.assertions = available;
+        self.assertion_conflicts = conflicts;
+    }
+
+    /// Read an exact unambiguous assertion without selecting a newer revision or mutating a project.
+    pub fn lifecycle_assertion(&self, address: &Reference) -> Result<&Arc<lifecycle::Assertion>, String> {
+        address.validate()?;
+        if self.assertion_conflicts.contains(address) {
+            return Err("Conflicting content at this immutable lifecycle assertion address".into());
+        }
+        self.assertions.get(address).ok_or_else(|| "Lifecycle assertion revision is unavailable".into())
+    }
+
+    /// Search the latest revision of each native identity, omitting all copies of conflicting keys.
+    /// Identical copies appear once; their source registrations remain separately inspectable.
+    pub fn search(&self, query: &str, kind: Option<Kind>) -> Vec<(&str, &Item)> {
+        let query = query.trim().to_lowercase();
+        let conflicts = &self.conflicts;
+        let mut latest: BTreeMap<(&str, Kind, &str), (&str, &Item)> = BTreeMap::new();
+        for (source, item) in self
+            .sources
+            .iter()
+            .filter(|(id, _)| self.source_available(id) && id.as_str() != super::compatibility::SOURCE)
+            .flat_map(|(id, source)| source.items.iter().map(move |item| (id.as_str(), item)))
+        {
+            if kind.is_some_and(|kind| kind != item.key.kind) {
+                continue;
+            }
+            let key = (item.key.library.as_str(), item.key.kind, item.key.id.as_str());
+            if latest.get(&key).is_none_or(|(_, old)| item.key.revision > old.key.revision) {
+                latest.insert(key, (source, item));
+            }
+        }
+        latest.into_values().filter(|(_, item)| !conflicts.contains(&item.key) && item.matches(&query)).collect()
+    }
+    /// Search all available exact revisions with the same matching/conflict policy as the
+    /// latest-only catalog. Identical copies appear once and unavailable registrations stay out.
+    pub fn search_revisions(&self, query: &str, kind: Option<Kind>) -> Vec<(&str, &Item)> {
+        let query = query.trim().to_lowercase();
+        self.index
+            .iter()
+            .filter(|(key, _)| kind.is_none_or(|kind| key.kind == kind) && !self.conflicts.contains(key))
+            .filter_map(|(_, (source, index))| {
+                if source == super::compatibility::SOURCE {
+                    return None;
+                }
+                let item = self.sources.get(source)?.items.get(*index)?;
+                item.matches(&query).then_some((source.as_str(), item))
+            })
+            .collect()
+    }
+
+    /// Read one exact available, unambiguous catalog record without enumerating its source.
+    pub fn item(&self, key: &Key) -> Result<&Item, String> {
+        self.exact(&Reference { library: key.library.clone(), id: key.id.clone(), revision: key.revision }, key.kind)
+    }
+
+    /// Resolve an exact unambiguous symbol for placement; a stale catalog selection fails explicitly.
+    pub fn symbol(&self, library: &str, id: &str, revision: u32) -> Option<Arc<SymbolDefinition>> {
+        let conflicts = &self.conflicts;
+        self.sources
+            .iter()
+            .filter(|(id, _)| self.source_available(id))
+            .flat_map(|(_, source)| &source.items)
+            .find(|item| {
+                item.key.library == library
+                    && item.key.id == id
+                    && item.key.revision == revision
+                    && item.key.kind == Kind::Symbol
+                    && !conflicts.contains(&item.key)
+            })
+            .and_then(Item::symbol)
+    }
+    /// Exact symbol lookup for the checker, without rescanning the catalog for each part.
+    pub(super) fn indexed_symbol(&self, reference: &Reference) -> Option<Arc<SymbolDefinition>> {
+        self.exact(reference, Kind::Symbol).ok()?.symbol()
+    }
+
+    /// Inspect every revision from one available registration, including quarantined items.
+    /// Browsing does not select placement candidates or silently substitute another source.
+    pub fn source_items(&self, source: &str) -> &[Item] {
+        if !self.source_available(source) {
+            return &[];
+        }
+        self.sources.get(source).map_or(&[], |source| source.items.as_slice())
+    }
+
+    /// Explain whether an exact item is quarantined; previews may show it but cannot place it.
+    pub fn conflicting(&self, key: &Key) -> bool {
+        self.conflicts.contains(key)
+    }
+
+    /// Refuse a redundant installation only when every revision already has identical content
+    /// in available registrations. Conflicting or empty collections are never called redundant.
+    pub fn contains_source(&self, source: &NativeSource) -> bool {
+        (!source.items.is_empty() || !source.assertions.is_empty())
+            && source.assertions.iter().all(|(_, assertion)| self.lifecycle_assertion(&assertion.address).is_ok_and(|existing| existing == assertion))
+            && source.items.iter().all(|item| {
+                !self.conflicts.contains(&item.key)
+                    && self
+                        .sources
+                        .iter()
+                        .filter(|(id, _)| self.source_available(id))
+                        .any(|(_, existing)| existing.items.iter().any(|other| other.key == item.key && other.canonical == item.canonical))
+            })
+    }
+
+    /// List sources with trusted built-in status and validation/conflict messages by filename.
+    pub fn inspect(&self) -> Value {
+        self.inspection.get_or_init(|| self.inspect_sources()).clone()
+    }
+    /// Resolve source diagnostics once per catalog generation, not once per painted frame.
+    fn inspect_sources(&self) -> Value {
+        let conflicts = &self.conflicts;
+        let mut sources = Vec::new();
+        sources.extend(self.sources.iter().filter(|(id, _)| id.as_str() != super::compatibility::SOURCE && !self.disabled_builtin.contains(*id)).map(|(id,source)| {
+            let mut problems = source.problems.clone();
+            for (file, assertion) in &source.assertions {
+                if self.assertion_conflicts.contains(&assertion.address) {
+                    problems.push(format!("{file}: conflicting lifecycle assertion; use a new revision"));
+                }
+            }
+            for item in &source.items {
+                if conflicts.contains(&item.key) { problems.push(format!("{}: conflicting {:?} {}/{} revision {}; use a new revision",item.file,item.key.kind,item.key.library,item.key.id,item.key.revision)); }
+                if let Some(part) = item.part()
+                    && let Err(error) = self.resolve_part(&part.reference())
+                {
+                    problems.push(format!("{}: {error}",item.file));
+                }
+                if let Some(record) = item.manufacturer_part() && let Err(error) = self.manufacturer_part(&record.reference()) {
+                    problems.push(format!("{}: {error}",item.file));
+                }
+                if let Some(symbol) = item.symbol()
+                    && let Some(binding) = &symbol.category
+                    && let Err(error) = self.category(&binding.definition).and_then(|category| binding.validate_category(&category))
+                {
+                    problems.push(format!("{}: {error}",item.file));
+                }
+            }
+            json!({"source":id,"builtin":self.builtin.contains(id),"library":source.library,"name":source.name,"license":source.license,"available":self.source_available(id),"enabled":!self.disabled_builtin.contains(id),"problems":problems,
+                "symbols":source.items.iter().filter(|i|i.key.kind==Kind::Symbol).count(),"footprints":source.items.iter().filter(|i|i.key.kind==Kind::Footprint).count(),
+                "manufacturer_parts":source.items.iter().filter(|i|i.key.kind==Kind::ManufacturerPart).count(),"models":source.items.iter().filter(|i|i.key.kind==Kind::Model).count(),
+                "parts":source.items.iter().filter(|i|i.key.kind==Kind::Part).count(),"categories":source.items.iter().filter(|i|i.key.kind==Kind::Category).count()})
+        }));
+        json!(sources)
+    }
+}
+
+impl Session {
+    /// Share the disposable library catalog with presentation, independently of the open project.
+    pub fn libraries(&self) -> &Catalog {
+        &self.libraries
+    }
+
+    /// Capture the current catalog for a read-only library check without copying its index or project history.
+    pub fn library_check_job(&self) -> super::check::Job {
+        super::check::Job::new(Arc::clone(&self.libraries))
+    }
+
+    /// Adopt a source parsed by a background filesystem worker through the same catalog transaction
+    /// as library.load_source. This never changes project revision, dirty state or undo history.
+    pub fn install_library_source(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
+        Arc::make_mut(&mut self.libraries).install(id, source)
+    }
+
+    /// Apply an application preference to the disposable catalog, leaving authored history intact.
+    pub fn set_builtin_library_enabled(&mut self, library: &str, enabled: bool) -> Result<(), CommandError> {
+        Arc::make_mut(&mut self.libraries).set_builtin_enabled(library, enabled).map_err(CommandError::InvalidParams)
+    }
+    /// Mark a filesystem source unavailable after a failed refresh, preserving pinned projects and
+    /// cached revision identity checks while removing that source's items from search/placement.
+    pub fn mark_library_unavailable(&mut self, id: &str) {
+        Arc::make_mut(&mut self.libraries).mark_unavailable(id);
+    }
+
+    /// Execute validated library commands. Adoption alone can edit the project and history.
+    /// Revision discovery treats the saved dependency closure as input, so inconsistent pins
+    /// are InvalidParams even when the command has no parameter fields.
+    pub(crate) fn library_command(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        let command = crate::command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
+        crate::check_params(command, params)?;
+        match id {
+            PREVIEW_PIN_TABLE => crate::authoring::pin_table::preview_from_params(params).map_err(CommandError::InvalidParams),
+            PREVIEW_PIN_REMAP => {
+                let fail = CommandError::InvalidParams;
+                let item = crate::authoring::Item::decode(&serde_json::to_vec(&params["item"]).map_err(|e| fail(e.to_string()))?).map_err(fail)?;
+                let pins = crate::authoring::remap::decode(&params["pins"]).map_err(fail)?;
+                let source_revision = params
+                    .get("base_revision")
+                    .map(|value| {
+                        crate::authoring::remap::Scalar::BaseRevision
+                            .parse(value)
+                            .and_then(|revision| u32::try_from(revision).map_err(|error| error.to_string()))
+                    })
+                    .transpose()
+                    .map_err(fail)?;
+                crate::authoring::remap::preview(&item, &pins, source_revision, self.project(), Some(self.libraries())).map_err(fail)
+            }
+            PREPARE_PART_PUBLICATION => {
+                let fail = CommandError::InvalidParams;
+                let record: crate::part_authoring::Record = serde_json::from_value(params["record"].clone()).map_err(|e| fail(e.to_string()))?;
+                let documents: Documents = serde_json::from_value(params["documents"].clone()).map_err(|e| fail(e.to_string()))?;
+                let destination = NativeSource::load(&documents).map_err(fail)?;
+                if !destination.problems().is_empty() {
+                    return Err(fail(destination.problems().join("\n")));
+                }
+                let reference = record.reference();
+                let latest = destination
+                    .items()
+                    .iter()
+                    .filter(|item| item.key.kind == record.kind() && item.key.id == reference.id)
+                    .map(|item| item.key.revision)
+                    .max()
+                    .unwrap_or(0)
+                    .max(self.libraries.highest_revision(destination.library(), record.kind(), &reference.id));
+                crate::part_authoring::prepare_record(
+                    &record,
+                    &self.libraries,
+                    documents.get("library.json").ok_or_else(|| fail("Missing library manifest".into()))?,
+                    latest,
+                    params["base_revision"].as_u64().map(|n| n as u32),
+                    params["allow_older"] == true,
+                    params["copy"] == true,
+                )
+                .and_then(|prepared| prepared.in_library(&destination).map(|prepared| prepared.inspect()))
+                .map_err(fail)
+            }
+            PREPARE_PUBLICATION => {
+                let fail = CommandError::InvalidParams;
+                let item = crate::authoring::Item::decode(&serde_json::to_vec(&params["item"]).map_err(|e| fail(e.to_string()))?).map_err(fail)?;
+                let documents: Documents = serde_json::from_value(params["documents"].clone()).map_err(|e| fail(e.to_string()))?;
+                let destination = NativeSource::load(&documents).map_err(fail)?;
+                let kind = if item.kind == crate::authoring::Kind::Symbol { Kind::Symbol } else { Kind::Footprint };
+                let latest = destination
+                    .items()
+                    .iter()
+                    .filter(|record| record.key.kind == kind && record.key.id == item.id)
+                    .map(|record| record.key.revision)
+                    .max()
+                    .unwrap_or(0)
+                    .max(self.libraries.highest_revision(destination.library(), kind, &item.id));
+                if params["copy"] == true {
+                    return crate::authoring::publishing::prepare_copy(
+                        Arc::new(item),
+                        documents.get("library.json").ok_or_else(|| fail("Missing library manifest".into()))?,
+                    )
+                    .and_then(|prepared| prepared.in_library(&destination).map(|prepared| prepared.inspect()))
+                    .map_err(fail);
+                }
+                crate::authoring::publishing::prepare(
+                    Arc::new(item),
+                    documents.get("library.json").ok_or_else(|| fail("Missing library manifest".into()))?,
+                    latest,
+                    params["base_revision"].as_u64().map(|n| n as u32),
+                    params["allow_older"] == true,
+                )
+                .and_then(|prepared| prepared.in_library(&destination).map(|prepared| prepared.inspect()))
+                .map_err(fail)
+            }
+            LOAD => {
+                let documents: Documents =
+                    serde_json::from_value(params["documents"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                let source = NativeSource::load(&documents).map_err(CommandError::InvalidParams)?;
+                self.install_library_source(params["source"].as_str().unwrap_or_default(), Arc::new(source))?;
+                Ok(self.libraries.inspect())
+            }
+            REMOVE => {
+                Arc::make_mut(&mut self.libraries).remove(params["source"].as_str().unwrap_or_default()).map_err(CommandError::InvalidParams)?;
+                Ok(self.libraries.inspect())
+            }
+            LIST => Ok(self.libraries.inspect()),
+            lifecycle::LOOKUP => self.lookup_lifecycle(params),
+            AVAILABLE_REVISIONS => {
+                let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+                updates::inspect(project, &self.libraries, self.revision()).map_err(CommandError::InvalidParams)
+            }
+            PREVIEW_ADOPTION | APPLY_ADOPTION => updates::adopt::run(self, params, id == APPLY_ADOPTION),
+            WHERE_USED => {
+                let kind = serde_json::from_value(params["kind"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+                let key = Key {
+                    library: params["library"].as_str().unwrap_or_default().into(),
+                    kind,
+                    id: params["definition"].as_str().unwrap_or_default().into(),
+                    revision: params["definition_revision"].as_u64().and_then(|revision| u32::try_from(revision).ok()).unwrap_or_default(),
+                };
+                serde_json::to_value(self.library_where_used(&key)?).map_err(|error| CommandError::InvalidParams(error.to_string()))
+            }
+            PREVIEW_FOOTPRINT_REVISION => {
+                let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+                updates::preview_footprint(project, &self.libraries, self.revision(), params)
+            }
+            PARSE_QUANTITY => {
+                let quantity: super::parts::Quantity =
+                    serde_json::from_value(params["quantity"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+                let value = quantity
+                    .parse(params["value"].as_str().unwrap_or_default())
+                    .map(super::parts::Value::from)
+                    .map_err(CommandError::InvalidParams)?;
+                serde_json::to_value(value).map_err(|error| CommandError::InvalidParams(error.to_string()))
+            }
+            RESOLVE_PART => {
+                let reference = Reference {
+                    library: params["library"].as_str().unwrap_or_default().into(),
+                    id: params["definition"].as_str().unwrap_or_default().into(),
+                    revision: params["definition_revision"]
+                        .as_u64()
+                        .and_then(|revision| u32::try_from(revision).ok())
+                        .ok_or_else(|| CommandError::InvalidParams("Invalid part revision.".into()))?,
+                };
+                self.libraries.resolve_part(&reference).map(|part| part.inspect()).map_err(CommandError::InvalidParams)
+            }
+            READ_SYMBOL => self.read_symbol(params),
+            SEARCH => {
+                let query = params["query"].as_str().unwrap_or_default().trim().to_lowercase();
+                let kind = params
+                    .get("kind")
+                    .map(|kind| serde_json::from_value::<Kind>(kind.clone()))
+                    .transpose()
+                    .map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                let matches =
+                    if params["include_older"] == true { self.libraries.search_revisions(&query, kind) } else { self.libraries.search(&query, kind) };
+                let items: Vec<_> = matches
+                    .into_iter()
+                    .map(|(source, item)| {
+                        let mut value = item.inspect();
+                        value["source"] = json!(source);
+                        if let Some(part) = item.part()
+                            && let Ok(resolved) = self.libraries.resolve_part(&part.reference())
+                        {
+                            value["digest"] = json!(part_digest(resolved));
+                        }
+                        if let Some(part) = item.part() {
+                            value["resolution"] = match self.libraries.resolve_part(&part.reference()) {
+                                Ok(_) => json!({"status":"resolved"}),
+                                Err(error) => json!({"status":"unresolved","reason":error}),
+                            };
+                        }
+                        value
+                    })
+                    .collect();
+                Ok(json!(items))
+            }
+            super::check::CHECK => super::check::execute(params, &self.libraries, None),
+            _ => Err(CommandError::Unknown(id.into())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

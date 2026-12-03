@@ -1,0 +1,561 @@
+//! Colours and sizes. Every colour the chrome uses comes from [`Tokens`]. The values are SolidCraft's
+//! dark and light palettes, so PCBCraft looks like family from the first frame.
+//!
+//! The canvas has its own tokens because it will be themed apart from the chrome: `VISION.md` wants
+//! it close to what KiCad users know, and always themeable.
+
+use std::cell::Cell;
+
+use egui::{Color32, CornerRadius, Stroke};
+
+thread_local! {
+    /// Theme state belongs to the UI thread drawing the frame, so tests running side by side can't
+    /// change one another's palette.
+    static DARK: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Unresolved parameter references on the paper, such as a misspelt `@sheet.Titel`, are drawn
+/// as typed in this orange, which reads on the paper in either theme.
+pub const SCHEMATIC_UNRESOLVED: Color32 = Color32::from_rgb(214, 108, 16);
+/// Width of the frame lines drawn on the paper, in logical points.
+pub const SCHEMATIC_PAPER_BORDER: f32 = 1.0;
+/// Offset and opacity of the soft shadow that lifts the paper off the canvas.
+pub const SCHEMATIC_PAPER_SHADOW: egui::Vec2 = egui::vec2(2.0, 3.0);
+pub const SCHEMATIC_PAPER_SHADOW_ALPHA: u8 = 40;
+
+/// Default schematic zoom and drawing weights, in logical points.
+pub const SCHEMATIC_GRID_SPACING: f32 = 10.16;
+pub const SCHEMATIC_GRID_DOT_RADIUS: f32 = 0.75;
+/// Minimum spacing between painted grid dots when zoomed out.
+pub const SCHEMATIC_MIN_GRID_SPACING: f32 = 5.0;
+/// Space around the contents when fitting the schematic to its viewport.
+pub const SCHEMATIC_FIT_MARGIN: f32 = 28.0;
+pub const SCHEMATIC_SYMBOL_STROKE: f32 = 1.6;
+/// PCBcraft Next's minimum catalog extent, in schematic grid units, and maximum scale.
+pub const SCHEMATIC_PREVIEW_EXTENT: egui::Vec2 = egui::vec2(10.0, 64.0 / SCHEMATIC_GRID_SPACING);
+pub const SCHEMATIC_PREVIEW_MAX_STEP: f32 = 1.4 * SCHEMATIC_GRID_SPACING;
+/// Fine symbol strokes in the library; canvas and placement feedback keep their own weight.
+pub const SCHEMATIC_PREVIEW_STROKE: f32 = 1.1;
+/// Radius of a terminal marker while the Wire tool is active.
+pub const SCHEMATIC_PIN_RADIUS: f32 = 3.0;
+/// Terminal/node target radius in logical points, independent of canvas zoom.
+pub const SCHEMATIC_PIN_HIT_RADIUS: f32 = 14.0;
+/// Wire stroke target radius for selection and connection, independent of canvas zoom.
+pub const SCHEMATIC_WIRE_HIT_RADIUS: f32 = 10.0;
+/// Keep reshape handles precise even though electrical connection targets are larger.
+pub const SCHEMATIC_HANDLE_HIT_RADIUS: f32 = 8.0;
+/// Wiring crosshair half-extent in logical points.
+pub const WIRE_CURSOR_ARM: f32 = 12.0;
+/// Empty center of each wiring crosshair arm, in logical points.
+pub const WIRE_CURSOR_GAP: f32 = 3.0;
+/// Radius of the ring around a snapped connection target, in logical points.
+pub const WIRE_CURSOR_TARGET_RADIUS: f32 = 7.0;
+/// Radius of the dot marking the snapped free point under the wiring crosshair, in logical points.
+pub const WIRE_CURSOR_SNAP_RADIUS: f32 = 2.0;
+/// Radius in logical points of a connected branch dot, kept visible at every canvas zoom.
+/// Its eight-point diameter distinguishes a connection from a plain wire crossing.
+pub const SCHEMATIC_JUNCTION_RADIUS: f32 = 4.0;
+/// Half the side of the open square on an unconnected wire end.
+pub const SCHEMATIC_DANGLING_HALF_SIZE: f32 = 2.5;
+/// Radius of the ring marking where Slice will split a wire.
+pub const SCHEMATIC_BREAK_MARK_RADIUS: f32 = 4.0;
+/// Half the side of the square handles on a selected wire's corners and free ends.
+pub const SCHEMATIC_HANDLE_HALF_SIZE: f32 = 3.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tokens {
+    /// Background of the title bar that holds the brand and project actions.
+    pub app_bar: Color32,
+    pub app_bar_tab: Color32,
+    pub ribbon_tab_text: Color32,
+    pub panel: Color32,
+    pub panel_header: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub text_dim: Color32,
+    pub accent: Color32,
+    pub accent_soft: Color32,
+    pub hover: Color32,
+    pub field: Color32,
+    pub error: Color32,
+    pub canvas: Color32,
+    pub canvas_ink: Color32,
+    pub canvas_grid: Color32,
+    /// Fill of symbol bodies drawn with Background fill, in the Symbol Editor and the schematic:
+    /// a pale warm tint distinct from the canvas and the paper, so a body reads as a body.
+    /// Print output uses opaque white instead.
+    pub symbol_body: Color32,
+    /// Optional shaded-paper fill: white in light and darker than the canvas in dark.
+    /// Uniform presentation uses the resolved canvas colour instead.
+    pub schematic_paper: Color32,
+    pub schematic_wire: Color32,
+    /// Intentional no-connect geometry is distinct from electrical wire ink.
+    pub schematic_no_connect: Color32,
+    /// Counterpart highlight from another editor, distinct from this view's edit selection.
+    pub schematic_highlight: Color32,
+    /// PCB canvas stays near-black with either chrome theme, following the FigCraft layout.
+    pub board_canvas: Color32,
+    pub board_ink: Color32,
+    pub board_silkscreen: Color32,
+    /// Material-role colors for the illustrative stackup, independent of editor layer colors.
+    pub stack_copper: Color32,
+    pub stack_copper_highlight: Color32,
+    pub stack_dielectric: Color32,
+    pub stack_dielectric_weave: Color32,
+    /// Visible grid marks against the near-black board canvas, shared by dots and lines.
+    pub board_grid: Color32,
+    pub board_highlight: Color32,
+    /// Existing copper that prevents the current router proposal from being placed.
+    pub route_collision: Color32,
+    /// Copper colors for front, back, plated through-hole and internal board lands.
+    pub board_front: Color32,
+    pub board_back: Color32,
+    pub board_through: Color32,
+    pub board_inner: Color32,
+    /// Alternate internal copper key; individual layer overrides live in editor appearance settings.
+    pub board_inner_alt: Color32,
+    /// Symbol ink on the Parts library's raised preview tiles.
+    pub catalog_symbol: Color32,
+    /// Home page: page fill, card surface and border, and secondary text. These and the rail and
+    /// primary tile colours below are derived from the rest of the palette by [`Tokens::with_home`].
+    pub file_background: Color32,
+    pub file_surface: Color32,
+    pub file_border: Color32,
+    pub file_dim: Color32,
+    /// Home page navigation rail and the ink drawn on it.
+    pub file_rail: Color32,
+    pub file_rail_ink: Color32,
+    pub file_rail_hover: Color32,
+    /// The Home page's primary action tile.
+    pub file_primary: Color32,
+    pub file_primary_ink: Color32,
+    pub file_primary_border: Color32,
+    /// Paged windows such as Preferences: the page body, the sidebar and footer bands, and the
+    /// rules between them. Derived from the palette by [`Tokens::with_dialogs`].
+    pub dialog_body: Color32,
+    pub dialog_footer: Color32,
+    pub dialog_rule: Color32,
+    /// The selected sidebar page and its ink.
+    pub selected_bg: Color32,
+    pub form_primary: Color32,
+    /// Hints and section titles in forms.
+    pub form_dim: Color32,
+    /// Icon artwork roles, from SolidCraft's icon palette: outlines drawn over a face, three
+    /// passive faces from lightest to darkest, and three active blues from palest to strongest.
+    pub icon_ink: Color32,
+    /// Line art drawn straight on the interface background, such as ribbon and Browser glyphs.
+    pub icon_line: Color32,
+    pub icon_face_1: Color32,
+    pub icon_face_2: Color32,
+    pub icon_face_3: Color32,
+    pub icon_active_1: Color32,
+    pub icon_active_2: Color32,
+    pub icon_active_3: Color32,
+    /// A small solid accent label, such as the workspace picker's Current badge, and its text.
+    pub badge: Color32,
+    pub badge_ink: Color32,
+
+    pub space_2: f32,
+    pub space_3: f32,
+    pub space_4: f32,
+    pub space_6: f32,
+    pub space_8: f32,
+    pub space_12: f32,
+    pub space_16: f32,
+    pub space_24: f32,
+    pub radius_sm: u8,
+    pub radius_md: u8,
+    pub radius_lg: u8,
+    pub control_height: f32,
+    pub control_radius: u8,
+    /// Home page layout, in logical points.
+    pub file_nav_width: f32,
+    pub file_nav_height: f32,
+    pub file_back_height: f32,
+    pub file_tile_height: f32,
+    /// Preferred preview width divided by height.
+    pub file_preview_aspect_ratio: f32,
+    /// Minimum preview height in logical points.
+    pub file_preview_min_height: f32,
+    /// Maximum preview height in logical points.
+    pub file_preview_max_height: f32,
+    pub file_card_inset: f32,
+    /// Recent-project cards stay compact even when a grid row has few entries.
+    pub file_recent_card_max_width: f32,
+    pub file_tile_icon: f32,
+    pub file_tile_min_width: f32,
+    /// Maximum width of Home start cards, independent of recent-project preview cards.
+    pub file_tile_max_width: f32,
+    pub file_grid_gap: f32,
+    pub file_content_inset_x: f32,
+    pub file_content_inset_y: f32,
+    pub file_section_gap: f32,
+    /// Form layout: the label column unit, the gap between rows, the title bar and footer
+    /// heights of a paged window, and the card width its size is measured in.
+    pub form_label_width: f32,
+    pub form_gap_y: f32,
+    pub form_header_height: f32,
+    pub form_footer_height: f32,
+    pub form_card_width: f32,
+    pub font_small: f32,
+    pub font_body: f32,
+    pub font_label: f32,
+    pub font_button: f32,
+    pub font_title: f32,
+    /// Home page navigation rows and tile titles.
+    pub font_heading: f32,
+    /// Home page section titles.
+    pub font_intro: f32,
+    /// The Home page title.
+    pub font_start_title: f32,
+    /// A settings page heading.
+    pub font_page_heading: f32,
+}
+
+impl Tokens {
+    /// The light palette and shared spacing for the workspace and its chrome.
+    pub const fn light() -> Self {
+        Self {
+            app_bar: Color32::from_rgb(236, 238, 242),
+            app_bar_tab: Color32::from_rgb(220, 226, 235),
+            ribbon_tab_text: Color32::from_rgb(20, 69, 123),
+            panel: Color32::from_rgb(250, 251, 252),
+            panel_header: Color32::from_rgb(236, 238, 242),
+            border: Color32::from_rgb(208, 212, 220),
+            text: Color32::from_rgb(38, 42, 50),
+            text_dim: Color32::from_rgb(110, 116, 128),
+            accent: Color32::from_rgb(38, 120, 218),
+            accent_soft: Color32::from_rgb(214, 230, 250),
+            hover: Color32::from_rgb(226, 234, 246),
+            field: Color32::WHITE,
+            error: Color32::from_rgb(190, 40, 40),
+            canvas: Color32::from_rgb(240, 243, 247),
+            canvas_ink: Color32::from_rgb(110, 116, 128),
+            canvas_grid: Color32::from_rgb(135, 148, 166),
+            symbol_body: Color32::from_rgb(255, 250, 208),
+            schematic_paper: Color32::WHITE,
+            schematic_wire: Color32::from_rgb(20, 112, 75),
+            schematic_no_connect: Color32::from_rgb(30, 90, 190),
+            schematic_highlight: Color32::from_rgb(145, 88, 12),
+            board_canvas: Color32::from_rgb(0, 16, 32),
+            board_ink: Color32::from_rgb(213, 221, 221),
+            board_silkscreen: Color32::from_rgb(245, 235, 145),
+            stack_copper: Color32::from_rgb(177, 104, 54),
+            stack_copper_highlight: Color32::from_rgb(231, 170, 110),
+            stack_dielectric: Color32::from_rgb(177, 202, 192),
+            stack_dielectric_weave: Color32::from_rgb(143, 176, 163),
+            board_grid: Color32::from_rgb(96, 112, 128),
+            board_highlight: Color32::from_rgb(245, 195, 91),
+            route_collision: Color32::from_rgb(83, 234, 153),
+            board_front: Color32::from_rgb(255, 48, 48),
+            board_back: Color32::from_rgb(64, 96, 255),
+            board_through: Color32::from_rgb(224, 188, 50),
+            board_inner: Color32::from_rgb(178, 169, 207),
+            board_inner_alt: Color32::from_rgb(115, 190, 136),
+            catalog_symbol: Color32::from_rgb(55, 95, 130),
+            // Placeholders until `with_home` derives them from the colours above.
+            file_background: Color32::PLACEHOLDER,
+            file_surface: Color32::PLACEHOLDER,
+            file_border: Color32::PLACEHOLDER,
+            file_dim: Color32::PLACEHOLDER,
+            file_rail: Color32::PLACEHOLDER,
+            file_rail_ink: Color32::PLACEHOLDER,
+            file_rail_hover: Color32::PLACEHOLDER,
+            file_primary: Color32::PLACEHOLDER,
+            file_primary_ink: Color32::PLACEHOLDER,
+            file_primary_border: Color32::PLACEHOLDER,
+            dialog_body: Color32::PLACEHOLDER,
+            dialog_footer: Color32::PLACEHOLDER,
+            dialog_rule: Color32::PLACEHOLDER,
+            selected_bg: Color32::PLACEHOLDER,
+            form_primary: Color32::PLACEHOLDER,
+            form_dim: Color32::PLACEHOLDER,
+            icon_ink: Color32::from_rgb(0x34, 0x46, 0x5b),
+            icon_line: Color32::from_rgb(0x34, 0x46, 0x5b),
+            icon_face_1: Color32::from_rgb(0xe2, 0xe8, 0xef),
+            icon_face_2: Color32::from_rgb(0xb8, 0xc3, 0xcf),
+            icon_face_3: Color32::from_rgb(0x8e, 0x9f, 0xaf),
+            icon_active_1: Color32::from_rgb(0xb9, 0xdd, 0xf8),
+            icon_active_2: Color32::from_rgb(0x32, 0x8b, 0xd3),
+            icon_active_3: Color32::from_rgb(0x23, 0x6e, 0xad),
+            badge: Color32::PLACEHOLDER,
+            badge_ink: Color32::PLACEHOLDER,
+
+            space_2: 2.0,
+            space_3: 3.0,
+            space_4: 4.0,
+            space_6: 6.0,
+            space_8: 8.0,
+            space_12: 12.0,
+            space_16: 16.0,
+            space_24: 24.0,
+            radius_sm: 4,
+            radius_md: 6,
+            radius_lg: 12,
+            control_height: 28.0,
+            control_radius: 6,
+            file_nav_width: 248.0,
+            file_nav_height: 38.0,
+            file_back_height: 40.0,
+            file_tile_height: 68.0,
+            file_preview_aspect_ratio: 16.0 / 9.0,
+            file_preview_min_height: 112.0,
+            file_preview_max_height: 180.0,
+            file_card_inset: 10.0,
+            file_recent_card_max_width: 320.0,
+            file_tile_icon: 32.0,
+            file_tile_min_width: 240.0,
+            file_tile_max_width: 288.0,
+            file_grid_gap: 14.0,
+            file_content_inset_x: 40.0,
+            file_content_inset_y: 32.0,
+            file_section_gap: 28.0,
+            form_label_width: 70.0,
+            form_gap_y: 5.0,
+            form_header_height: 40.0,
+            form_footer_height: 48.0,
+            form_card_width: 264.0,
+            font_small: 11.0,
+            font_body: 12.0,
+            font_label: 12.5,
+            font_button: 13.0,
+            font_title: 22.0,
+            font_heading: 14.0,
+            font_intro: 16.0,
+            font_start_title: 28.0,
+            font_page_heading: 20.0,
+        }
+        .with_home(false)
+        .with_dialogs(false)
+    }
+
+    /// The dark palette using the same layout metrics as the light theme.
+    pub const fn dark() -> Self {
+        let mut t = Self::light();
+        t.app_bar = Color32::from_rgb(28, 31, 38);
+        t.app_bar_tab = Color32::from_rgb(53, 59, 71);
+        t.ribbon_tab_text = Color32::from_rgb(170, 206, 247);
+        t.panel = Color32::from_rgb(39, 43, 52);
+        t.panel_header = Color32::from_rgb(47, 52, 62);
+        t.border = Color32::from_rgb(63, 69, 82);
+        t.text = Color32::from_rgb(222, 226, 232);
+        t.text_dim = Color32::from_rgb(148, 155, 168);
+        t.accent = Color32::from_rgb(58, 136, 238);
+        t.accent_soft = Color32::from_rgb(42, 70, 110);
+        t.hover = Color32::from_rgb(54, 61, 74);
+        t.field = Color32::from_rgb(30, 34, 41);
+        t.error = Color32::from_rgb(240, 110, 110);
+        t.canvas = Color32::from_rgb(46, 52, 64);
+        t.canvas_ink = Color32::from_rgb(148, 155, 168);
+        t.canvas_grid = Color32::from_rgb(85, 93, 108);
+        t.symbol_body = Color32::from_rgb(80, 74, 52);
+        t.schematic_paper = Color32::from_rgb(32, 36, 45);
+        t.schematic_wire = Color32::from_rgb(111, 210, 160);
+        t.schematic_no_connect = Color32::from_rgb(110, 175, 255);
+        t.schematic_highlight = Color32::from_rgb(240, 192, 106);
+        t.catalog_symbol = Color32::from_rgb(143, 176, 205);
+        t.stack_dielectric = Color32::from_rgb(57, 90, 80);
+        t.stack_dielectric_weave = Color32::from_rgb(78, 113, 99);
+        t.icon_ink = Color32::from_rgb(0x1f, 0x20, 0x21);
+        t.icon_line = Color32::from_rgb(0xdb, 0xe4, 0xee);
+        t.icon_face_1 = Color32::from_rgb(0x8d, 0xa3, 0xc3);
+        t.icon_face_2 = Color32::from_rgb(0x6d, 0x81, 0xa2);
+        t.icon_face_3 = Color32::from_rgb(0x54, 0x67, 0x82);
+        t.icon_active_1 = Color32::from_rgb(0x4e, 0xa1, 0xdc);
+        t.icon_active_2 = Color32::from_rgb(0x32, 0x87, 0xd1);
+        t.icon_active_3 = Color32::from_rgb(0x29, 0x76, 0xb8);
+        t.with_home(true).with_dialogs(true)
+    }
+
+    /// Derive the paged window colours from the palette. In dark these land on SolidCraft's own
+    /// dialog values; in light the bands sit between the panel and its header, on a white body.
+    /// Selection uses the same accent pair as menus and the ribbon tab.
+    pub const fn with_dialogs(mut self, dark: bool) -> Self {
+        self.dialog_body = if dark { self.panel } else { self.field };
+        self.dialog_footer = if dark { self.panel_header } else { mix(self.panel, self.panel_header, 0.43) };
+        self.dialog_rule = if dark { self.app_bar_tab } else { mix(self.panel_header, self.border, 0.2) };
+        self.selected_bg = self.accent_soft;
+        self.form_primary = self.ribbon_tab_text;
+        self.form_dim = self.file_dim;
+        self
+    }
+
+    /// Derive the Home page colours from the palette, as SolidCraft does for theme files that
+    /// leave them out: the page uses the panel and border colours, the cards lift off the page,
+    /// and the rail is the accent deepened toward the palette's darkest colour. The hover moves
+    /// back toward the accent in dark and deeper in light. The primary tile uses the ribbon tab's
+    /// accent pair.
+    pub const fn with_home(mut self, dark: bool) -> Self {
+        self.file_background = self.panel;
+        self.file_surface = if dark { self.panel_header } else { self.field };
+        self.file_border = self.border;
+        // Captions sit on cards and tinted tiles, so they lean further toward the text than `text_dim`.
+        self.file_dim = mix(self.text_dim, self.text, 0.35);
+        self.file_rail = if dark { mix(self.accent, self.app_bar, 0.45) } else { mix(self.accent, self.text, 0.15) };
+        // The light rail is already near the accent, so its hover deepens instead of brightening.
+        self.file_rail_hover = if dark { mix(self.file_rail, self.accent, 0.25) } else { mix(self.file_rail, self.text, 0.2) };
+        self.file_rail_ink = if dark { self.text } else { self.panel };
+        self.file_primary = self.accent_soft;
+        self.file_primary_ink = self.ribbon_tab_text;
+        self.file_primary_border = self.accent;
+        // Badges share the rail's accent pair, which keeps small text readable on solid accent.
+        self.badge = self.file_rail;
+        self.badge_ink = self.file_rail_ink;
+        self
+    }
+
+    /// The current palette on this thread.
+    pub fn get() -> Self {
+        if is_dark() { Self::dark() } else { Self::light() }
+    }
+}
+
+/// Move `from` the fraction `k` of the way to `to`, channel by channel in gamma space, like
+/// `Color32::lerp_to_gamma`, but usable while building the constant palettes.
+const fn mix(from: Color32, to: Color32, k: f32) -> Color32 {
+    const fn channel(a: u8, b: u8, k: f32) -> u8 {
+        let value = a as f32 + (b as f32 - a as f32) * k;
+        (value + 0.5) as u8
+    }
+    Color32::from_rgb(channel(from.r(), to.r(), k), channel(from.g(), to.g(), k), channel(from.b(), to.b(), k))
+}
+
+pub fn is_dark() -> bool {
+    DARK.get()
+}
+
+/// Apply shared surfaces and control corners consistently across resting and interactive states.
+fn visuals(t: Tokens, dark: bool) -> egui::Visuals {
+    let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    v.panel_fill = t.panel;
+    v.window_fill = t.panel;
+    v.window_stroke = Stroke::new(1.0, t.border);
+    v.extreme_bg_color = t.field;
+    v.faint_bg_color = t.panel_header;
+    v.override_text_color = Some(t.text);
+    v.error_fg_color = t.error;
+    v.widgets.inactive.weak_bg_fill = t.panel_header;
+    v.widgets.inactive.bg_fill = t.panel_header;
+    v.widgets.active.weak_bg_fill = t.accent_soft;
+    v.selection.bg_fill = t.accent_soft;
+    v.selection.stroke = Stroke::new(1.0, t.accent);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.border);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, t.text);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, t.text);
+    v.widgets.hovered.weak_bg_fill = t.hover;
+    v.widgets.hovered.bg_fill = t.hover;
+    v.widgets.open.weak_bg_fill = t.panel_header;
+    v.window_corner_radius = CornerRadius::same(t.radius_md);
+    v.menu_corner_radius = CornerRadius::same(t.radius_md);
+    for widget in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.active, &mut v.widgets.open, &mut v.widgets.hovered] {
+        widget.corner_radius = CornerRadius::same(t.control_radius);
+    }
+    v
+}
+
+/// Switch to the dark or light palette and style the widgets to match. Call it when the choice
+/// changes, not every frame: it asks for a repaint.
+pub fn apply(ctx: &egui::Context, dark: bool) {
+    DARK.set(dark);
+    solidcraft_theme::set_dark(dark);
+    let t = Tokens::get();
+    ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+    ctx.set_visuals(visuals(t, dark));
+    ctx.global_style_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(t.space_6, t.space_4);
+        s.spacing.button_padding = egui::vec2(t.space_6, t.space_3);
+    });
+    ctx.request_repaint();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG relative luminance of an opaque colour.
+    fn luminance(c: Color32) -> f32 {
+        let channel = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_stays_readable_in_both_palettes() {
+        for t in [Tokens::dark(), Tokens::light()] {
+            for surface in [t.panel, t.panel_header, t.field, t.app_bar, t.app_bar_tab] {
+                assert!(contrast(t.text, surface) >= 4.5);
+            }
+            assert!(contrast(t.text, t.accent_soft) >= 4.5);
+            assert!(contrast(t.ribbon_tab_text, t.accent_soft) >= 4.5);
+            assert!(contrast(t.text_dim, t.panel) >= 4.5);
+            assert!(contrast(t.canvas_ink, t.canvas) >= 3.0);
+            assert!(contrast(t.board_grid, t.board_canvas) >= 3.0);
+            assert!(contrast(t.schematic_highlight, t.canvas) >= 4.5);
+            // The same schematic ink reads on the paper and on the canvas around it.
+            for surface in [t.canvas, t.schematic_paper] {
+                assert!(contrast(t.canvas_ink, surface) >= 3.0);
+                assert!(contrast(t.schematic_highlight, surface) >= 4.5);
+            }
+            // Frame labels and unresolved references stay readable on the paper.
+            assert!(contrast(t.text_dim, t.schematic_paper) >= 4.5);
+            assert!(contrast(SCHEMATIC_UNRESOLVED, t.schematic_paper) >= 3.0);
+            assert_ne!(t.schematic_paper, t.canvas, "optional shaded paper stays distinct");
+            // Symbol ink reads on a body fill, and the body is visibly distinct from its surroundings.
+            assert!(contrast(t.canvas_ink, t.symbol_body) >= 3.0, "ink on the symbol body");
+            // A pale body may be as light as the paper, so distinctness is a colour distance.
+            for surface in [t.canvas, t.schematic_paper] {
+                let distance = [(t.symbol_body.r(), surface.r()), (t.symbol_body.g(), surface.g()), (t.symbol_body.b(), surface.b())]
+                    .iter()
+                    .map(|(a, b)| (f32::from(*a) - f32::from(*b)).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                assert!(distance >= 40.0, "symbol body {:?} too close to {surface:?}", t.symbol_body);
+            }
+            assert!(contrast(t.error, t.panel) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn home_page_text_stays_readable_in_both_palettes() {
+        for t in [Tokens::dark(), Tokens::light()] {
+            for (ink, surface) in [
+                (t.file_rail_ink, t.file_rail),
+                (t.badge_ink, t.badge),
+                (t.file_rail_ink, t.file_rail_hover),
+                (t.file_primary_ink, t.file_primary),
+                (t.text, t.file_surface),
+                (t.text, t.file_background),
+                (t.file_dim, t.file_surface),
+                (t.file_dim, t.file_background),
+                (t.file_dim, t.file_primary),
+                (t.text, t.hover),
+                (t.text, t.dialog_body),
+                (t.text, t.dialog_footer),
+                (t.form_dim, t.dialog_body),
+                (t.form_dim, t.dialog_footer),
+                (t.form_primary, t.selected_bg),
+                (t.text, t.field),
+            ] {
+                assert!(contrast(ink, surface) >= 4.5, "{ink:?} on {surface:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn apply_sets_the_palette_and_the_widget_style() {
+        let ctx = egui::Context::default();
+        apply(&ctx, false);
+        assert!(!is_dark());
+        assert_eq!(ctx.global_style().visuals.panel_fill, Tokens::light().panel);
+        apply(&ctx, true);
+        assert!(is_dark());
+        assert_eq!(ctx.global_style().visuals.panel_fill, Tokens::dark().panel);
+    }
+}

@@ -1,0 +1,2545 @@
+//! Desktop opt-in for live MCP. The socket worker hands requests to the editor thread.
+
+use std::{
+    io,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread::{self, ScopedJoinHandle, Thread},
+    time::{Duration, Instant},
+};
+
+use craft_control::loopback::{AcceptedPeer, Listener, Token};
+use pcbcraft_engine::{
+    APPLY_FOOTPRINT_REVISION, CommandError, Session,
+    board::{
+        track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
+        work::{Progress, Source},
+    },
+    error_codes::ErrorCode,
+    library::sources::{FootprintRevisionJob, PreparedFootprintRevision},
+};
+use pcbcraft_mcp::{
+    Failure,
+    live::{Editor, TOKEN_ENV, call_editor_with_package_commit, check_deferred_version, normalize_request, success_reply},
+};
+use serde_json::{Value, json};
+
+use crate::{Dialog, PcbApp, window_commands};
+
+mod connection_file;
+#[cfg(windows)]
+pub(crate) use connection_file::restrict_to_user;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
+const ACCEPT_POLL: Duration = Duration::from_millis(20);
+const MAX_PEERS: usize = 4;
+
+/// One editor window's local endpoint. Dropping it revokes the port and credential.
+pub(super) struct LiveControl {
+    port: u16,
+    token: Arc<Token>,
+    requests: Receiver<Request>,
+    stop: Arc<AtomicBool>,
+    /// The current request generation ([`Self::next_generation`]); each request is stamped with
+    /// it when it authenticates.
+    generation: Arc<AtomicU64>,
+    worker: Thread,
+    /// Keeps the startup descriptor alive until the listener is revoked.
+    _connection_file: Option<tempfile::TempPath>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RequestDecision {
+    #[default]
+    Pending,
+    Cancelled,
+    Committing,
+}
+
+/// Serialize server cancellation and publication authorization. Never hold this lock while
+/// preparing an edit, publishing it, waiting for a response or talking to the peer.
+#[derive(Default)]
+struct RequestAuthority(Mutex<RequestDecision>);
+
+impl RequestAuthority {
+    /// A disconnect or listener stop can cancel only before the editor has acquired the grant.
+    fn cancel(&self) {
+        let mut decision = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *decision == RequestDecision::Pending {
+            *decision = RequestDecision::Cancelled;
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) == RequestDecision::Cancelled
+    }
+
+    /// Sample the deadline under the same lock used by the socket wait, including when its
+    /// next poll has not yet run. Only the first decision can authorize publication.
+    fn grant_commit(&self, deadline: Instant) -> bool {
+        let mut decision = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *decision != RequestDecision::Pending {
+            return false;
+        }
+        if Instant::now() >= deadline {
+            *decision = RequestDecision::Cancelled;
+            return false;
+        }
+        *decision = RequestDecision::Committing;
+        true
+    }
+
+    /// Pending requests retain the original deadline. Once granted, wait for the editor's
+    /// response or actual transport loss instead of abandoning at that deadline.
+    fn next_wait(&self, deadline: Instant) -> Option<Duration> {
+        let mut decision = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *decision {
+            RequestDecision::Cancelled => None,
+            RequestDecision::Committing => Some(ACCEPT_POLL),
+            RequestDecision::Pending => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    *decision = RequestDecision::Cancelled;
+                    None
+                } else {
+                    Some(remaining.min(ACCEPT_POLL))
+                }
+            }
+        }
+    }
+}
+
+/// Keep the response channel and deadline with the request until the editor answers it.
+pub(super) struct Request {
+    body: Value,
+    deadline: Instant,
+    reply: SyncSender<Value>,
+    /// The endpoint's generation when the request authenticated.
+    generation: u64,
+    authority: Arc<RequestAuthority>,
+}
+
+impl Request {
+    /// The authenticated request, as `{"method": ..., "params": ...}`.
+    pub(super) fn body(&self) -> &Value {
+        &self.body
+    }
+
+    /// Move `params.params` out of the request in O(1) so large command payloads are not
+    /// deep-cloned on the editor thread before queuing background work.
+    pub(super) fn take_command_params(&mut self) -> Value {
+        self.body
+            .get_mut("params")
+            .and_then(Value::as_object_mut)
+            .and_then(|params| params.get_mut("params"))
+            .map(std::mem::take)
+            .unwrap_or(Value::Null)
+    }
+
+    /// The endpoint's generation when this request arrived, for [`LiveControl::current`].
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether the peer has given up waiting, so an answer would be dropped.
+    pub(super) fn expired(&self) -> bool {
+        self.expired_at(Instant::now())
+    }
+
+    /// Whether the peer has given up waiting by `now`: its deadline passed or it disconnected.
+    pub(super) fn expired_at(&self, now: Instant) -> bool {
+        now >= self.deadline || self.authority.cancelled()
+    }
+
+    /// Dispatch on the editor thread. Effectful package completion and bulk component edits
+    /// acquire the socket's commit grant after validation and preparation.
+    pub(super) fn dispatch(&self, app: &mut PcbApp, ctx: &egui::Context) -> Result<Value, Failure> {
+        call_editor_with_package_commit(&mut LiveEditor { app, ctx }, self.body(), || {
+            if self.authority.grant_commit(self.deadline) {
+                Ok(())
+            } else {
+                Err(Failure::new(ErrorCode::Cancelled, "Edit request expired or disconnected before publication"))
+            }
+        })
+    }
+
+    /// Send the editor's answer. A failure keeps its message in `error` and adds its stable
+    /// `code` and `details`. A peer that has already given up is ignored.
+    pub(super) fn answer(self, result: Result<Value, Failure>) {
+        let _ = self.reply.try_send(match result {
+            Ok(result) => success_reply(&self.body, result),
+            Err(failure) => failed_reply(&failure),
+        });
+    }
+}
+
+#[cfg(test)]
+impl Request {
+    /// A request as an authenticated peer sends it, with the receiver its answer goes to.
+    pub(super) fn local(body: Value, deadline: Instant, generation: u64) -> (Self, Receiver<Value>) {
+        let (reply, response) = mpsc::sync_channel(1);
+        (Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()) }, response)
+    }
+}
+
+fn failed_reply(failure: &Failure) -> Value {
+    json!({"error": failure.message(), "code": failure.code(), "details": failure.details()})
+}
+
+impl std::fmt::Debug for LiveControl {
+    /// Identify the endpoint in diagnostics without logging its credential.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("LiveControl").field("port", &self.port).finish_non_exhaustive()
+    }
+}
+
+impl LiveControl {
+    /// Bind a fresh loopback endpoint and start the socket worker after explicit opt-in.
+    pub(super) fn start(ctx: &egui::Context) -> io::Result<Self> {
+        Self::start_with_wait(ctx, EDITOR_TIMEOUT)
+    }
+
+    /// Start a desktop endpoint and publish its credential only after the file is private.
+    /// On publication failure the endpoint drops before the app can dispatch any request.
+    pub(super) fn start_with_file(ctx: &egui::Context, path: &std::path::Path) -> io::Result<Self> {
+        let mut endpoint = Self::start(ctx)?;
+        endpoint._connection_file = Some(connection_file::publish(path, endpoint.port(), endpoint.secret())?);
+        Ok(endpoint)
+    }
+
+    /// Like [`Self::start`], but each request may wait up to `wait` for the editor: long enough
+    /// for the in-app chat to hold one until the person allows or denies it. The peer gives up
+    /// at the same time, so a late answer is dropped.
+    pub(super) fn start_with_wait(ctx: &egui::Context, wait: Duration) -> io::Result<Self> {
+        let listener = Listener::bind(0)?;
+        listener.set_nonblocking(true)?;
+        let port = listener.port()?;
+        let token = Arc::new(Token::generate()?);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (send, requests) = mpsc::sync_channel(1);
+        let ctx = ctx.clone();
+        let generation = Arc::new(AtomicU64::new(0));
+        let worker_token = Arc::clone(&token);
+        let worker_stop = Arc::clone(&stop);
+        let worker_generation = Arc::clone(&generation);
+        let worker = thread::Builder::new().name("pcbcraft-live-mcp".to_owned()).spawn(move || {
+            listen(listener, &worker_token, &worker_stop, &worker_generation, &send, &ctx, wait);
+            drop(send);
+            ctx.request_repaint();
+        })?;
+        Ok(Self { port, token, requests, stop, generation, worker: worker.thread().clone(), _connection_file: None })
+    }
+
+    /// Start a new request generation, revoking every request that arrived before: the chat
+    /// calls it when a reply starts, stops or the chat resets, so a request belonging to an
+    /// earlier turn never runs in a later one, however it was delayed on its way.
+    pub(super) fn next_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// The current request generation.
+    pub(super) fn current(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Retain revocation identity for queued input even if a replacement listener reuses its port.
+    pub(super) fn automation_owner(&self, chat: bool, generation: u64) -> crate::ui_automation::Owner {
+        crate::ui_automation::Owner { port: self.port, generation, chat, stopped: self.stop.clone() }
+    }
+
+    /// The endpoint's port, for a bridge the app configures itself.
+    pub(super) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The endpoint's credential, for a bridge the app configures itself. Never log it.
+    pub(super) fn secret(&self) -> &str {
+        self.token.secret()
+    }
+
+    /// Build a configuration for clients that accept an `mcpServers` object.
+    pub(super) fn client_configuration(&self) -> String {
+        let config = json!({
+            "mcpServers": {
+                "pcbcraft-live": {
+                    "command": "pcbcraft-cli",
+                    "args": ["mcp", "--connect", self.port.to_string()],
+                    "env": { (TOKEN_ENV): self.token.secret() }
+                }
+            }
+        });
+        format!("{config:#}")
+    }
+
+    /// Take at most one request for the editor thread to run. Expired requests are answered
+    /// here and never reach the editor. Return an error if the listener has stopped so the
+    /// window can clear its enabled state.
+    pub(super) fn poll(&self) -> Result<Option<Request>, String> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err("The local MCP connection stopped".to_owned());
+        }
+        let request = match self.requests.try_recv() {
+            Ok(request) => request,
+            Err(mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => return Err("The local MCP connection stopped".to_owned()),
+        };
+        if !request.expired() {
+            return Ok(Some(request));
+        }
+        request.answer(Err(Failure::new(ErrorCode::Cancelled, "The live request expired or disconnected before the editor received it")));
+        Ok(None)
+    }
+}
+
+/// One deferred read-only MCP check. The existing endpoint bounds additional peers;
+/// another check is refused while this slot is occupied, rather than growing a queue.
+#[derive(Debug, Default)]
+pub(super) struct RemoteCheck {
+    queue: crate::board_drc::jobs::Queue,
+    request: Option<(Request, bool, u16)>,
+}
+
+/// Live requests whose `ui.screenshot` was accepted, waiting for the picture: the request,
+/// whether it came from the Assistant's chat, the endpoint's port and the automation token.
+#[derive(Debug, Default)]
+pub(super) struct RemoteScreenshots(Vec<(Request, bool, u16, u64)>);
+
+/// A held screenshot still waiting this close to its connection's deadline is answered with
+/// why, since the endpoint closes an expired request's socket without a reply.
+const SCREENSHOT_ANSWER_MARGIN: Duration = Duration::from_millis(150);
+
+/// The automation token of an accepted `ui.screenshot`, whose request waits for the picture
+/// rather than taking this pending reply.
+fn screenshot_token(body: &Value, result: &Result<Value, Failure>) -> Option<u64> {
+    if body["method"] != "engine.execute" || body["params"]["command"] != "ui.screenshot" {
+        return None;
+    }
+    let result = result.as_ref().ok().filter(|result| result["state"] == "pending")?;
+    result["screenshot"].as_u64()
+}
+
+/// One deferred mutation shares the checker worker limit and retains an authenticated lease.
+#[derive(Debug, Default)]
+pub(super) struct RemoteCopper {
+    queue: crate::board_drc::jobs::Queue<RemoteEditJob>,
+    request: Option<(Request, bool, u16)>,
+}
+
+enum RemoteEditJob {
+    Copper(Box<CopperEditJob>),
+    Footprint(Box<FootprintRevisionJob>),
+}
+
+enum PreparedRemoteEdit {
+    Copper(Box<PreparedCopperEdit>),
+    Footprint(Box<PreparedFootprintRevision>),
+}
+
+impl crate::board_drc::jobs::Work for RemoteEditJob {
+    type Output = Result<PreparedRemoteEdit, CommandError>;
+
+    fn source(&self) -> &Source {
+        match self {
+            Self::Copper(job) => job.source(),
+            Self::Footprint(job) => job.source(),
+        }
+    }
+
+    fn progress(&self) -> Progress {
+        match self {
+            Self::Copper(job) => job.progress(),
+            Self::Footprint(job) => job.progress(),
+        }
+    }
+
+    fn step(&mut self, budget: usize) -> bool {
+        match self {
+            Self::Copper(job) => job.step(budget),
+            Self::Footprint(job) => job.step(budget),
+        }
+    }
+
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(match self {
+            Self::Copper(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Copper(Box::new(edit)))),
+            Self::Footprint(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Footprint(Box::new(edit)))),
+        }
+        .transpose())
+    }
+}
+
+impl PreparedRemoteEdit {
+    /// Prepared footprint revisions always require a commit grant; copper preparation can return a report without publishing.
+    fn is_effectful(&self) -> bool {
+        match self {
+            Self::Copper(edit) => edit.is_effectful(),
+            Self::Footprint(_) => true,
+        }
+    }
+
+    /// Consume the opaque engine edit; no project reconstruction happens on the editor here.
+    fn commit(self, session: &mut Session) -> Result<(u64, Option<Value>), CommandError> {
+        match self {
+            Self::Copper(edit) => session.commit_copper_edit_with_report(*edit),
+            Self::Footprint(edit) => session.commit_footprint_revision(*edit).map(|revision| (revision, None)),
+        }
+    }
+}
+
+/// Preserve the existing copper diagnostics and distinguish footprint preparation.
+fn edit_subject(command: &str) -> &'static str {
+    if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper preparation" }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    /// Cancel any still-running background preparation on teardown without blocking the editor.
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Background preparation result: `None` when the worker observed cancellation.
+type PackageCompletionOutcome = Result<Option<pcbcraft_engine::package_completion::PreparedPackageCompletion>, pcbcraft_engine::CommandError>;
+
+struct PendingPackageCompletion {
+    source: pcbcraft_engine::package_completion::PackageCompletionSource,
+    _cancel: CancelOnDrop,
+    result: Receiver<PackageCompletionOutcome>,
+    request: Request,
+    chat: bool,
+    port: u16,
+}
+
+/// One deferred package-completion preparation running off the editor thread so large schematics
+/// do not stall the UI frame while planning or reconciling nets.
+#[derive(Default)]
+pub(super) struct RemotePackageCompletion {
+    pending: Option<PendingPackageCompletion>,
+    #[cfg(test)]
+    reply_limit: Option<usize>,
+}
+
+impl std::fmt::Debug for RemotePackageCompletion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemotePackageCompletion").field("busy", &self.pending.is_some()).finish()
+    }
+}
+
+impl RemotePackageCompletion {
+    fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn reply_limit(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limit) = self.reply_limit {
+            return limit;
+        }
+        pcbcraft_mcp::live::MAX_REPLY_BYTES
+    }
+}
+impl std::fmt::Debug for Request {
+    /// Diagnostic output omits request contents and response channels.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveRequest").field("generation", &self.generation).finish_non_exhaustive()
+    }
+}
+
+/// Only exhausted worker capacity is a busy refusal; spawn and runtime failures remain unavailable.
+pub(crate) fn snapshot_worker_failure(kind: Option<crate::board_drc::jobs::ScheduleFailure>, message: String) -> Failure {
+    let code = match kind {
+        Some(crate::board_drc::jobs::ScheduleFailure::Capacity) => ErrorCode::Busy,
+        _ => ErrorCode::Unavailable,
+    };
+    Failure::new(code, message)
+}
+
+/// Why deferred work was dropped: the project changed under a still-valid request, or the
+/// request was canceled, expired or lost its endpoint.
+fn obsolete(valid: bool, message: &str, revision: u64) -> Failure {
+    if valid {
+        Failure::new(ErrorCode::StaleRevision, message).with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())]))
+    } else {
+        Failure::new(ErrorCode::Cancelled, message)
+    }
+}
+
+impl PcbApp {
+    /// Answer a dispatched request, except an accepted `ui.screenshot`, which is held until its
+    /// picture is ready. `chat`: the request came from the Assistant's chat.
+    pub(super) fn answer_or_hold(&mut self, request: Request, result: Result<Value, Failure>, chat: bool) {
+        match screenshot_token(request.body(), &result) {
+            Some(token) => {
+                let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                self.remote_screenshots.0.push((request, chat, port, token));
+            }
+            None => request.answer(result),
+        }
+    }
+
+    /// Answer held screenshots whose picture is ready or failed. A request that expired, or
+    /// whose endpoint or chat turn ended, is answered as cancelled and its picture discarded;
+    /// one about to reach its connection's deadline is answered with why. Runs every frame, so
+    /// a frame or encoding that arrives after its request was dropped is released at once
+    /// rather than kept until the next screenshot.
+    pub(super) fn poll_remote_screenshots(&mut self, ctx: &egui::Context) {
+        self.poll_remote_screenshots_at(ctx, Instant::now());
+    }
+
+    /// [`Self::poll_remote_screenshots`] as of `now`, so expiry and the answer margin read one
+    /// clock. Finished pictures are collected first, so one that is ready is delivered even
+    /// inside the margin. A request that is still unfinished near its deadline is told the
+    /// stage it reached: no frame yet (the window may be hidden) or still encoding (a smaller
+    /// `max_side` encodes sooner).
+    pub(super) fn poll_remote_screenshots_at(&mut self, ctx: &egui::Context, now: Instant) {
+        let mut finished = self.automation_screenshots(ctx);
+        let held = std::mem::take(&mut self.remote_screenshots.0);
+        for (request, chat, port, token) in held {
+            let valid = !request.expired_at(now)
+                && if chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == port && live.current() == request.generation())
+                };
+            if !valid {
+                self.automation_forget_screenshot(token);
+                request.answer(Err(Failure::new(ErrorCode::Cancelled, "Screenshot request expired or its connection closed")));
+            } else if let Some(index) = finished.iter().position(|(answered, _)| *answered == token) {
+                let (_, result) = finished.swap_remove(index);
+                request.answer(result.map_err(Failure::from));
+            } else if request.deadline.saturating_duration_since(now) <= SCREENSHOT_ANSWER_MARGIN {
+                let why = if self.automation_screenshot_awaits_frame(token) {
+                    "The window presented no frame within this connection's reply time; it may be hidden or covered"
+                } else {
+                    "The screenshot was not encoded within this connection's reply time; retry, or ask for a smaller max_side"
+                };
+                self.automation_forget_screenshot(token);
+                request.answer(Err(Failure::new(ErrorCode::Unavailable, why)));
+            } else {
+                self.remote_screenshots.0.push((request, chat, port, token));
+            }
+        }
+    }
+
+    /// Recognize the existing read-only command while preserving the live dispatcher's policy.
+    pub(super) fn defer_design_check(&mut self, _ctx: &egui::Context, body: &Value) -> bool {
+        body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::CHECK_DESIGN
+    }
+
+    /// Validate through the shared command path, then hand only the captured job to the queue.
+    pub(super) fn start_remote_check(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
+        use pcbcraft_mcp::live::Editor as _;
+        if request.expired() {
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Design check request expired")));
+            return;
+        }
+        if self.remote_check.queue.busy() {
+            request.answer(Err(Failure::new(ErrorCode::Busy, "A design check is already running; retry after it completes")));
+            return;
+        }
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::CHECK_DESIGN) {
+            request.answer(Err(failure));
+            return;
+        }
+        if let Err(failure) = check_deferred_version(pcbcraft_engine::CHECK_DESIGN, &request.body()["params"]) {
+            request.answer(Err(failure));
+            return;
+        }
+        let params = &request.body()["params"]["params"];
+        let job = self.session.apply(pcbcraft_engine::CHECK_DESIGN, params).and_then(|_| self.session.design_check_job(params));
+        match job {
+            Ok(job) => {
+                let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                self.remote_check.queue.submit(crate::board_drc::jobs::Request { id: 0, job });
+                self.remote_check.request = Some((request, chat, port));
+                ctx.request_repaint();
+            }
+            Err(error) => request.answer(Err(error.into())),
+        }
+    }
+
+    /// Retire expired/revoked/stale checks without blocking other MCP edits or window input.
+    pub(super) fn poll_remote_check(&mut self, ctx: &egui::Context) {
+        let valid = self.remote_check.request.as_ref().is_some_and(|(request, chat, port)| {
+            !request.expired()
+                && if *chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == *port && live.current() == request.generation())
+                }
+        });
+        // The captured source validates its own board; no focused-view dependency is imposed on MCP.
+        if !valid || !self.remote_check.queue.authority_current(&self.session) {
+            self.remote_check.queue.cancel();
+            if let Some((request, _, _)) = self.remote_check.request.take() {
+                request.answer(Err(obsolete(valid, "Design check canceled or request expired", self.session.revision())));
+            }
+        }
+        if let Some(completion) = self.remote_check.queue.poll()
+            && let Some((request, _, _)) = self.remote_check.request.take()
+        {
+            let result = if !completion.source.is_current(&self.session) {
+                Err(Failure::new(ErrorCode::StaleRevision, "Project changed during design check; retry against the current revision")
+                    .with_details(serde_json::Map::from_iter([("current_revision".into(), self.session.revision().into())])))
+            } else {
+                completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|report| {
+                    report
+                        .map(|report| json!({"revision":completion.source.revision(),"design_check":report}))
+                        .ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Design check canceled"))
+                })
+            };
+            request.answer(result);
+        }
+        if self.remote_check.queue.busy() {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        }
+    }
+
+    /// Use the bounded worker for prepared copper edits and footprint revisions. Parameter and policy checks remain shared.
+    pub(super) fn defer_copper(&self, body: &Value) -> bool {
+        let call = &body["params"];
+        body["method"] == "engine.execute"
+            && call["command"]
+                .as_str()
+                .is_some_and(|command| command == APPLY_FOOTPRINT_REVISION || can_prepare_copper_edit(command, &call["params"]))
+    }
+
+    /// Capture a read-only preparation job after policy checks, without executing a mutation.
+    pub(super) fn start_remote_copper(&mut self, ctx: &egui::Context, mut request: Request, chat: bool) {
+        let command = request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
+        if request.expired() {
+            let subject = if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper edit" };
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected"))));
+            return;
+        }
+        if self.remote_copper.queue.busy() {
+            let subject = if command == APPLY_FOOTPRINT_REVISION { "An edit" } else { "A copper edit" };
+            request.answer(Err(Failure::new(ErrorCode::Busy, format!("{subject} is already preparing; retry after it completes"))));
+            return;
+        }
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(&command) {
+            request.answer(Err(failure));
+            return;
+        }
+        if let Err(failure) = check_deferred_version(&command, &request.body()["params"]) {
+            request.answer(Err(failure));
+            return;
+        }
+        let job = if command == APPLY_FOOTPRINT_REVISION {
+            self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
+        } else {
+            let prepared = if command == pcbcraft_engine::MERGE_TRACKS {
+                let params = request.take_command_params();
+                self.session.prepare_copper_edit_owned(&command, params)
+            } else {
+                self.session.prepare_copper_edit(&command, &request.body()["params"]["params"])
+            };
+            prepared.map(|job| RemoteEditJob::Copper(Box::new(job)))
+        };
+        match job {
+            Ok(job) => {
+                let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                self.remote_copper.queue.submit(crate::board_drc::jobs::Request { id: 0, job });
+                self.remote_copper.request = Some((request, chat, port));
+                ctx.request_repaint();
+            }
+            Err(error) => request.answer(Err(error.into())),
+        }
+    }
+
+    /// Recheck endpoint, turn, modal and snapshot authority immediately before the shared atomic
+    /// transaction. Failed, canceled or obsolete work returns an error without partial state;
+    /// engine refusals retain their code across the worker boundary.
+    pub(super) fn poll_remote_copper(&mut self, ctx: &egui::Context) {
+        let valid = self.remote_copper.request.as_ref().is_some_and(|(request, chat, port)| {
+            !request.expired()
+                && if *chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == *port && live.current() == request.generation())
+                }
+        });
+        if !valid || !self.remote_copper.queue.authority_current(&self.session) {
+            self.remote_copper.queue.cancel();
+            if let Some((request, _, _)) = self.remote_copper.request.take() {
+                let subject = edit_subject(request.body()["params"]["command"].as_str().unwrap_or_default());
+                request.answer(Err(obsolete(valid, &format!("{subject} canceled, disconnected or stale"), self.session.revision())));
+            }
+        }
+        if let Some(completion) = self.remote_copper.queue.poll()
+            && let Some((request, chat, _)) = self.remote_copper.request.take()
+        {
+            let revision = self.session.revision();
+            let command = request.body()["params"]["command"].as_str().unwrap_or_default();
+            let refusal = (LiveEditor { app: self, ctx }).refusal_failure(command);
+            let subject = edit_subject(command);
+            let obsolete_message = || format!("{subject} canceled or project changed");
+            let result = if request.expired() {
+                Err(Failure::new(ErrorCode::Cancelled, obsolete_message()))
+            } else if !completion.source.is_current(&self.session) {
+                Err(Failure::new(ErrorCode::StaleRevision, obsolete_message())
+                    .with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())])))
+            } else if let Some(failure) = refusal {
+                Err(failure)
+            } else {
+                completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|edit| {
+                    let edit = edit.ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))??;
+                    if edit.is_effectful() && !request.authority.grant_commit(request.deadline) {
+                        let subject = if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper edit" };
+                        return Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected before publication")));
+                    }
+                    let (revision, report) = edit.commit(&mut self.session)?;
+                    Ok(if let Some(report) = report {
+                        report
+                    } else if request.body()["params"]["inspect"].as_bool() == Some(false) {
+                        json!({"revision":revision})
+                    } else {
+                        self.session.inspect()
+                    })
+                })
+            };
+            if self.session.revision() != revision {
+                self.views.sync(&self.session);
+                let title = pcbcraft_engine::command(command).map_or("Edit", |c| c.title);
+                self.message = None;
+                self.file_notice = Some(format!("{title} {}", if chat { "by the Assistant" } else { "through MCP" }));
+                if chat {
+                    self.assistant.note(format!("Edited: {title}. Undo reverts it."));
+                }
+                self.repaint_editors(ctx);
+            }
+            request.answer(result);
+        }
+        if self.remote_copper.queue.busy() {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        }
+    }
+
+    /// Recognize package completion so planning and net reconciliation run off the editor thread.
+    pub(super) fn defer_package_completion(&self, body: &Value) -> bool {
+        body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::COMPLETE_PACKAGES
+    }
+
+    /// Validate policy, version, scope and revision on the editor thread, then move planning and
+    /// net reconciliation onto a background worker without mutating session state.
+    pub(super) fn start_remote_package_completion(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
+        if request.expired() {
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Package completion request expired or disconnected")));
+            return;
+        }
+        if self.remote_package_completion.busy() {
+            request.answer(Err(Failure::new(ErrorCode::Busy, "Package completion is already preparing; retry after it completes")));
+            return;
+        }
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::COMPLETE_PACKAGES) {
+            request.answer(Err(failure));
+            return;
+        }
+        if let Err(failure) = check_deferred_version(pcbcraft_engine::COMPLETE_PACKAGES, &request.body()["params"]) {
+            request.answer(Err(failure));
+            return;
+        }
+        match self.session.prepare_package_completion(&request.body()["params"]["params"]) {
+            Ok(job) => {
+                let source = job.source().clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = Arc::clone(&cancel);
+                let worker_ctx = ctx.clone();
+                let (tx, result) = mpsc::sync_channel(1);
+                match thread::Builder::new().name("pcbcraft-pkg-complete".to_owned()).spawn(move || {
+                    let outcome = job.run_cancellable(&worker_cancel);
+                    let _ = tx.try_send(outcome);
+                    worker_ctx.request_repaint();
+                }) {
+                    Ok(_) => {
+                        let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                        self.remote_package_completion.pending =
+                            Some(PendingPackageCompletion { source, _cancel: CancelOnDrop(cancel), result, request, chat, port });
+                        ctx.request_repaint();
+                    }
+                    Err(error) => {
+                        request.answer(Err(Failure::new(ErrorCode::Unavailable, format!("Could not start package completion worker: {error}"))));
+                    }
+                }
+            }
+            Err(error) => request.answer(Err(error.into())),
+        }
+    }
+
+    /// Recheck endpoint, turn, modal, snapshot currency, reply size and commit grant immediately
+    /// before atomic publication. Refused, oversized, stale or canceled runs never alter history.
+    pub(super) fn poll_remote_package_completion(&mut self, ctx: &egui::Context) {
+        let Some((valid, current)) = self.remote_package_completion.pending.as_ref().map(|pending| {
+            let valid = !pending.request.expired()
+                && if pending.chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(pending.request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == pending.port && live.current() == pending.request.generation())
+                };
+            (valid, pending.source.is_current(&self.session))
+        }) else {
+            return;
+        };
+        if !valid || !current {
+            if let Some(pending) = self.remote_package_completion.pending.take() {
+                let PendingPackageCompletion { request, .. } = pending;
+                request.answer(Err(obsolete(valid, "Package completion canceled, disconnected or stale", self.session.revision())));
+            }
+            return;
+        }
+        let outcome = match self.remote_package_completion.pending.as_ref().map(|pending| pending.result.try_recv()) {
+            Some(Ok(outcome)) => Ok(outcome),
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(8));
+                return;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                Err(Failure::new(ErrorCode::Unavailable, "Package completion worker stopped before completing"))
+            }
+            None => return,
+        };
+        let Some(PendingPackageCompletion { source, request, chat, .. }) = self.remote_package_completion.pending.take() else {
+            return;
+        };
+        let revision = self.session.revision();
+        let refusal = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::COMPLETE_PACKAGES);
+        let reply_limit = self.remote_package_completion.reply_limit();
+        let result = if request.expired() {
+            Err(Failure::new(ErrorCode::Cancelled, "Package completion canceled, disconnected or stale"))
+        } else if !source.is_current(&self.session) {
+            Err(Failure::new(ErrorCode::StaleRevision, "Package completion canceled, disconnected or stale")
+                .with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())])))
+        } else if let Some(failure) = refusal {
+            Err(failure)
+        } else {
+            outcome.and_then(|worker_result| {
+                let prepared =
+                    worker_result.map_err(Failure::from)?.ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Package completion canceled"))?;
+                pcbcraft_mcp::live::check_package_completion_reply_size_limit(
+                    request.body(),
+                    prepared.report(),
+                    prepared.is_effectful(),
+                    reply_limit,
+                )?;
+                if prepared.is_effectful() && !request.authority.grant_commit(request.deadline) {
+                    return Err(Failure::new(ErrorCode::Cancelled, "Package completion request expired or disconnected before publication"));
+                }
+                self.session.commit_package_completion(prepared).map_err(Failure::from)
+            })
+        };
+        if self.session.revision() != revision {
+            self.views.sync(&self.session);
+            let title = pcbcraft_engine::command(pcbcraft_engine::COMPLETE_PACKAGES).map_or("Edit", |c| c.title);
+            self.message = None;
+            self.file_notice = Some(format!("{title} {}", if chat { "by the Assistant" } else { "through MCP" }));
+            if chat {
+                self.assistant.note(format!("Edited: {title}. Undo reverts it."));
+            }
+            self.repaint_editors(ctx);
+        }
+        request.answer(result);
+    }
+
+    /// Serve the in-app chat's endpoint on the editor thread while a message is being answered:
+    /// run the tool calls the person answered, then gate the next request. Reading and allowed commands run through the same
+    /// dispatcher as live MCP, with its refusals; the rest wait in the chat for Allow or Deny.
+    /// A project edit is noted in the conversation and the status bar.
+    pub(super) fn serve_chat(&mut self, ctx: &egui::Context) {
+        // Calls belong to the message being answered. After Stop or a new chat (a project switch
+        // starts one), anything still queued, answered or arriving is refused unrun, so nothing
+        // the person stopped happens later, on this project or the next.
+        let open = self.assistant.turn_open();
+        let current = self.assistant.generation();
+        let belongs = |request: &Request| open && Some(request.generation()) == current;
+        let stopped = |what: &str| format!("No reply is in progress (it was stopped, or a new chat started), so {what} did not run.");
+        for (approval, answer) in self.assistant.take_answers() {
+            let crate::assistant::Source::Tool { request, command } = approval.source else { continue };
+            if answer == crate::assistant::Answer::Deny {
+                request.answer(Err(Failure::new(ErrorCode::Denied, format!("The person denied `{command}`. Ask them before trying again."))));
+            } else if !belongs(&request) {
+                request.answer(Err(Failure::new(ErrorCode::Cancelled, stopped(&format!("`{command}`")))));
+            } else {
+                self.run_chat_request(ctx, request);
+            }
+        }
+        // Requests from an earlier turn are refused as they come; the first current one is gated.
+        let request = loop {
+            let Some(request) = self.assistant.take_request() else { return };
+            if belongs(&request) {
+                break request;
+            }
+            let what = request.body()["params"]["command"].as_str().map_or_else(|| "the request".to_owned(), |command| format!("`{command}`"));
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, stopped(&what))));
+        };
+        let method = request.body()["method"].as_str().unwrap_or_default().to_owned();
+        let command = request.body()["params"]["command"].as_str().map(str::to_owned);
+        let verdict = crate::assistant::gate(self.assistant.mode(), &method, command.as_deref(), |command| self.assistant.always_allowed(command));
+        match (verdict, command) {
+            (crate::assistant::Verdict::Ask, Some(command)) if !request.expired() => {
+                let params = request.body()["params"]["params"].to_string();
+                let detail = if params == "null" { String::new() } else { params.chars().take(300).collect() };
+                self.assistant.hold(request, command, detail);
+                self.repaint_editors(ctx);
+            }
+            _ => self.run_chat_request(ctx, request),
+        }
+    }
+
+    /// Run one chat request through the live dispatcher and answer it. An expired request is
+    /// dropped unrun: its caller has already given up.
+    fn run_chat_request(&mut self, ctx: &egui::Context, request: Request) {
+        if request.expired() {
+            return;
+        }
+        if self.defer_design_check(ctx, request.body()) {
+            self.start_remote_check(ctx, request, true);
+            return;
+        }
+        if self.defer_copper(request.body()) {
+            self.start_remote_copper(ctx, request, true);
+            return;
+        }
+        if self.defer_package_completion(request.body()) {
+            self.start_remote_package_completion(ctx, request, true);
+            return;
+        }
+        let revision = self.session.revision();
+        let result = request.dispatch(self, ctx);
+        if let Some(owner) = self.assistant.automation_owner(request.generation()) {
+            self.automation.authorize(owner);
+        }
+        if self.session.revision() != revision {
+            self.views.sync(&self.session);
+            let title = request.body()["params"]["command"].as_str().and_then(pcbcraft_engine::command).map_or("Edit", |command| command.title);
+            self.message = None;
+            self.file_notice = Some(format!("{title} by the Assistant"));
+            self.assistant.note(format!("Edited: {title}. Undo reverts it."));
+        }
+        self.answer_or_hold(request, result, true);
+        self.repaint_editors(ctx);
+    }
+}
+
+/// The open editor as the live connection sees it, for one request on the editor thread.
+pub(super) struct LiveEditor<'a> {
+    pub(super) app: &'a mut PcbApp,
+    pub(super) ctx: &'a egui::Context,
+}
+
+impl LiveEditor<'_> {
+    /// The dialog, file job or project action that holds `command`, as the GUI disables its
+    /// controls. `file.abandon` is how a client releases a stalled file job, so nothing holds it;
+    /// the library item deletion and pin remap reviews let their own command act on their dialog.
+    fn modal_blocker(&self, command: &str) -> Option<crate::dialog_report::Blocker> {
+        if command == "file.abandon" {
+            return None;
+        }
+        let app = &*self.app;
+        let item_delete_review = command == "app.library_delete_part" && matches!(app.dialog, Dialog::DeleteLibraryItem(_));
+        let pin_remap_review = command == "app.library_pin_remap" && matches!(app.dialog, Dialog::LibraryPinRemap(_));
+        app.editor_blocker(item_delete_review || pin_remap_review)
+    }
+
+    /// Why the editor cannot run `command` now, in the order the GUI would stop it, with the
+    /// dialog, file job or project action when that is what holds it. `None` lets it run.
+    fn refuse(&self, command: &str) -> Option<(String, Option<crate::dialog_report::Blocker>)> {
+        let app = &*self.app;
+        if app.automation.busy() {
+            return Some(("Wait for the queued UI input to complete, or cancel it, before running another command".into(), None));
+        }
+        if let Some(reason) = app.library_sources.command_refusal(command) {
+            return Some((reason.into(), None));
+        }
+        // Footprint apply is a PCB command, not a member of the `library.*` family.
+        if command == APPLY_FOOTPRINT_REVISION && (app.library_sources.mutating() || app.library_sources.installing()) {
+            return Some(("Finish the current library folder operation before changing its sources or editors".into(), None));
+        }
+        if app.library_editors.publisher.busy()
+            && matches!(command, pcbcraft_engine::library::sources::LOAD | pcbcraft_engine::library::sources::REMOVE | "app.library_source")
+        {
+            return Some(("Finish the current publication before changing library sources".into(), None));
+        }
+        if app.views.editing_text() {
+            return Some((format!("Finish the current text edit before running `{command}`"), None));
+        }
+        if let Some(blocker) = self.modal_blocker(command) {
+            return Some((blocker.message(command), Some(blocker)));
+        }
+        if app.parts.is_modal() && !matches!(command, "window.set_catalog_mode" | "window.set_panel") {
+            return Some((format!("Close the Parts Catalog or switch it to compact mode before running `{command}`"), None));
+        }
+        if pcbcraft_engine::replaces_project(command) && app.files.dirty(&app.session) {
+            return Some(("The open project has unsaved changes. Save or discard them in the editor before replacing the project.".to_owned(), None));
+        }
+        None
+    }
+}
+
+impl Editor for LiveEditor<'_> {
+    /// Removal revokes every addressed board-view worker through the shared command path.
+    fn zone_unfill(&mut self, params: &Value) -> Option<Result<Value, pcbcraft_engine::CommandError>> {
+        Some(self.app.queue_zone_unfill(self.ctx, params))
+    }
+    /// Refill returns source-qualified pending state while the existing bounded worker runs.
+    fn zone_refill(&mut self, params: &Value) -> Option<Result<Value, pcbcraft_engine::CommandError>> {
+        Some(self.app.queue_zone_refill(self.ctx, params))
+    }
+    /// UI actions retain normal dialog and text-field interaction rather than bypassing them
+    /// through project commands. The queue validates native focus and endpoint ownership.
+    /// UI handler refusals read as unavailable, apart from parameters the catalog refuses.
+    fn ui_command(&mut self, id: &str, params: &Value) -> Result<Value, Failure> {
+        crate::ui_automation::check_command(id, params)?;
+        self.app.automation_command(self.ctx, id, params).map_err(Failure::from)
+    }
+    /// Finish a local color Undo or Redo inside the request that moved the history cursor.
+    fn restore_local_history(&mut self) {
+        self.app.restore_local_history();
+        self.app.repaint_editors(self.ctx);
+    }
+    fn session(&mut self) -> &mut Session {
+        &mut self.app.session
+    }
+
+    /// Hold commands while an inline edit, dialog, file operation or project close owns the editor, as the
+    /// GUI disables its controls. Catalog mode/panel commands can use its own modal controls,
+    /// including closing the catalog through the same panel command that opened it.
+    /// New Project waits for unsaved changes to be saved or
+    /// discarded in the editor, which is where the GUI asks.
+    fn refusal(&self, command: &str) -> Option<String> {
+        self.refuse(command).map(|(reason, _)| reason)
+    }
+
+    /// Carry the dialog, file job or project action that refused `command` in `details`
+    /// (`blocker`, plus `dialog` for a dialog). Earlier refusals keep empty details.
+    fn refusal_failure(&self, command: &str) -> Option<Failure> {
+        let (reason, blocker) = self.refuse(command)?;
+        let failure = Failure::new(ErrorCode::Unavailable, reason);
+        Some(match blocker {
+            Some(blocker) => failure.with_details(blocker.details()),
+            None => failure,
+        })
+    }
+
+    fn window_commands(&self) -> Vec<Value> {
+        let mut commands = window_commands::window_catalog();
+        commands.extend(crate::ui_automation::catalog());
+        commands
+    }
+
+    fn inspect(&self) -> Value {
+        window_commands::inspect_editor(self.app)
+    }
+
+    /// An unknown id or parameters the window catalog refuses fail with their own codes;
+    /// a handler's refusal reads as unavailable.
+    fn run_window_command(&mut self, id: &str, params: &Value) -> Result<(), Failure> {
+        window_commands::check_command(id, params)?;
+        self.app.run_window_command(self.ctx, id, params).map_err(Failure::from)
+    }
+}
+
+impl Drop for LiveControl {
+    /// Wake the worker so a disabled endpoint stops accepting new connections.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.worker.unpark();
+    }
+}
+
+/// Accept peers independently of authentication and replies. At capacity, leave new peers
+/// in the OS backlog until a worker finishes. Close the listener before waiting for workers.
+fn listen(
+    listener: Listener,
+    token: &Token,
+    stop: &AtomicBool,
+    generation: &AtomicU64,
+    send: &SyncSender<Request>,
+    ctx: &egui::Context,
+    wait: Duration,
+) {
+    thread::scope(|scope| {
+        let mut workers: Vec<ScopedJoinHandle<'_, ()>> = Vec::with_capacity(MAX_PEERS);
+        while !stop.load(Ordering::Acquire) {
+            workers.retain(|worker| !worker.is_finished());
+            if workers.len() == MAX_PEERS {
+                thread::park_timeout(ACCEPT_POLL);
+                continue;
+            }
+            let peer = match listener.accept_peer() {
+                Ok(peer) => peer,
+                Err(error) => match error.kind() {
+                    io::ErrorKind::WouldBlock => {
+                        thread::park_timeout(ACCEPT_POLL);
+                        continue;
+                    }
+                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset => continue,
+                    _ => break,
+                },
+            };
+            match thread::Builder::new().spawn_scoped(scope, move || serve_peer(peer, token, stop, generation, send, ctx, wait)) {
+                Ok(worker) => workers.push(worker),
+                Err(_) => thread::park_timeout(ACCEPT_POLL),
+            }
+        }
+        stop.store(true, Ordering::Release);
+        drop(listener);
+        ctx.request_repaint();
+    });
+}
+
+/// Configure and authenticate one peer before submitting its request to the editor.
+/// Failed authentication, I/O or unexpected trailing input closes only this peer. A full editor
+/// queue gets a busy reply; the single-request exchange never leaves trailing bytes unread.
+fn serve_peer(
+    peer: AcceptedPeer,
+    token: &Token,
+    stop: &AtomicBool,
+    generation: &AtomicU64,
+    send: &SyncSender<Request>,
+    ctx: &egui::Context,
+    wait: Duration,
+) {
+    let Ok(mut peer) = peer.configure(IO_TIMEOUT) else {
+        return;
+    };
+    let Ok(mut body) = peer.authenticate(token) else {
+        return;
+    };
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    if let Err(failure) = normalize_request(&mut body) {
+        let _ = peer.send(&failed_reply(&failure));
+        return;
+    }
+    let (reply, response) = mpsc::sync_channel(1);
+    let deadline = Instant::now() + wait;
+    // Stamped once authenticated: a request belongs to the generation it arrived in.
+    let generation = generation.load(Ordering::Acquire);
+    let authority = Arc::new(RequestAuthority::default());
+    if send.try_send(Request { body, deadline, reply, generation, authority: authority.clone() }).is_err() {
+        let _ = peer.send(&json!({"error": "The PCBCraft editor is busy", "code": ErrorCode::Busy.as_str(), "details": {}}));
+        return;
+    }
+    ctx.request_repaint();
+    while !stop.load(Ordering::Acquire) {
+        if peer.peer_closed_or_pending_input().unwrap_or(true) {
+            break;
+        }
+        let Some(wait) = authority.next_wait(deadline) else {
+            break;
+        };
+        match response.recv_timeout(wait) {
+            Ok(response) => {
+                let _ = peer.send(&response);
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    authority.cancel();
+    ctx.request_repaint();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, TcpStream};
+
+    use craft_control::loopback::Connection;
+
+    use super::*;
+
+    /// A server timeout cannot abandon a granted edit, and either ordering has one winner.
+    #[test]
+    fn package_commit_and_socket_timeout_are_one_decision() {
+        let expired = Instant::now();
+        let live = expired + Duration::from_secs(86_400);
+        let socket_won = RequestAuthority::default();
+        assert_eq!(socket_won.next_wait(expired), None);
+        assert!(!socket_won.grant_commit(live));
+
+        let editor_saw_deadline = RequestAuthority::default();
+        assert!(!editor_saw_deadline.grant_commit(expired));
+        assert_eq!(editor_saw_deadline.next_wait(live), None);
+
+        let editor_won = RequestAuthority::default();
+        assert!(editor_won.grant_commit(live));
+        assert_eq!(editor_won.next_wait(expired), Some(ACCEPT_POLL));
+        assert!(!editor_won.grant_commit(live));
+    }
+
+    /// A dequeued request reaches validation and preparation, but a lost grant cannot edit or
+    /// add an undo step. A live grant on the same request publishes exactly one undoable edit.
+    #[test]
+    fn package_completion_dispatch_requires_the_live_commit_grant() {
+        use pcbcraft_engine::{COMPLETE_PACKAGES, PLACE_SYMBOL, library::sources};
+
+        let mut h = crate::tests::harness();
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.session.apply("project.new", &json!({})).unwrap();
+        app.session
+            .execute(
+                sources::LOAD,
+                &json!({"source":"completion-test","documents":{
+                    "library.json":include_str!("../../../examples/native-parts/library.json"),
+                    "symbols/dual.json":include_str!("../../../examples/native-parts/symbols/dual-amplifier.json"),
+                }}),
+            )
+            .unwrap();
+        let definition = app.session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+        let digest = sources::symbol_digest(&definition).unwrap();
+        for (unit, x) in [("a", 0), ("b", 25_400_000)] {
+            app.session
+                .apply(
+                    PLACE_SYMBOL,
+                    &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
+                            "definition_digest":digest,"unit":unit,"x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}),
+                )
+                .unwrap();
+        }
+        let before = app.session.snapshot().unwrap();
+        let inspect = app.session.inspect();
+        let revision = app.session.revision();
+        let now = Instant::now();
+        for (deadline, cancelled) in [(now, false), (now + Duration::from_secs(86_400), true), (now + Duration::from_secs(86_400), false)] {
+            let (reply, response) = mpsc::sync_channel(1);
+            let authority = Arc::new(RequestAuthority::default());
+            if cancelled {
+                authority.cancel();
+            }
+            let request = Request {
+                body: json!({"method":"engine.execute","params":{"command":COMPLETE_PACKAGES,"inspect":false,
+                    "params":{"scope":"project","expected_revision":revision}}}),
+                deadline,
+                reply,
+                generation: 0,
+                authority,
+            };
+            let result = request.dispatch(app, &ctx);
+            request.answer(result);
+            let answer = response.try_recv().unwrap();
+            if deadline == now || cancelled {
+                assert_eq!(answer["code"], "cancelled", "{answer}");
+                assert_eq!(app.session.inspect(), inspect);
+                assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            } else {
+                assert_eq!(answer["result"]["changes"].as_array().unwrap().len(), 1);
+                assert_eq!(answer["result"]["revision"], revision + 1);
+                app.session.apply("edit.undo", &Value::Null).unwrap();
+                assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            }
+        }
+    }
+
+    /// A silent peer must not hold up a valid request until the authentication timeout.
+    #[test]
+    fn accepts_authenticated_requests_while_another_peer_is_silent() -> io::Result<()> {
+        let endpoint = LiveControl::start(&egui::Context::default())?;
+        let _silent = TcpStream::connect((Ipv4Addr::LOCALHOST, endpoint.port))?;
+        let request = json!({"method": "project.inspect", "params": {}});
+        let timeout = IO_TIMEOUT / 2;
+        let _client = Connection::connect(endpoint.port, &endpoint.token, request.clone(), timeout)?;
+        assert_eq!(endpoint.requests.recv_timeout(timeout).unwrap().body, request);
+        Ok(())
+    }
+
+    /// A valid wire pin enters the ordinary policy path; a missing one never reaches the queue.
+    #[test]
+    fn guarded_execution_is_normalized_before_editor_dispatch() -> io::Result<()> {
+        let endpoint = LiveControl::start(&egui::Context::default())?;
+        let timeout = IO_TIMEOUT / 2;
+        let body = json!({"method":"engine.execute_versioned", "params":{"command":"project.new", "version":1}});
+        let _client = Connection::connect(endpoint.port, &endpoint.token, body.clone(), timeout)?;
+        let request = endpoint.requests.recv_timeout(timeout).unwrap();
+        assert_eq!(request.body()["method"], "engine.execute");
+        assert_eq!(request.body()["params"], body["params"]);
+        let missing = json!({"method":"engine.execute_versioned", "params":{"command":"project.new"}});
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, missing, timeout)?;
+        let response = client.receive(4096)?.unwrap();
+        assert_eq!(response["code"], "invalid_request");
+        assert_eq!(endpoint.requests.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
+        Ok(())
+    }
+
+    /// Observe the worker's disconnect flag before letting the editor poll the queued request.
+    /// A bounded channel handoff preserves production poll/expiry behavior without a fixed delay.
+    #[test]
+    fn a_client_disconnected_before_acceptance_cannot_leave_queued_ui_input() {
+        let mut h = crate::tests::harness();
+        crate::tests::resistor_at_origin(&mut h);
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(LiveControl::start_with_wait(&ctx, Duration::from_secs(10)).unwrap());
+        h.state_mut().automation.observing = true;
+        h.run();
+        let live = h.state_mut().live_control.as_mut().unwrap();
+        let client = Connection::connect(
+            live.port(),
+            &live.token,
+            json!({"method":"engine.execute","params":{"command":"ui.key","params":{"window":0,"key":"W"}}}),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let request = live.requests.recv_timeout(Duration::from_secs(2)).expect("socket worker did not queue the request");
+        let authority = request.authority.clone();
+        let (send, receive) = mpsc::sync_channel(1);
+        send.try_send(request).unwrap();
+        live.requests = receive;
+        drop(client);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !authority.cancelled() {
+            assert!(Instant::now() < deadline, "socket worker did not publish peer disconnect");
+            thread::sleep(Duration::from_millis(1));
+        }
+        h.run_steps(4);
+        assert!(!h.state().automation.busy());
+        assert!(h.state().views.active.schematic.tool.is_none());
+    }
+}
+
+#[cfg(test)]
+mod checker_tests {
+    use super::*;
+    /// Deferred MCP reports preserve the existing response shape and never block a later edit.
+    /// Revoked endpoints, deadlines and changed snapshots produce errors rather than stale passes.
+    #[test]
+    fn deferred_check_allows_edits_and_rejects_stale_expired_and_revoked_requests() {
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+        app.live_control = Some(LiveControl::start(&ctx).unwrap());
+        let request = |app: &PcbApp, expired: bool| {
+            let (reply, receive) = mpsc::sync_channel(1);
+            let deadline = if expired { Instant::now() - Duration::from_secs(1) } else { Instant::now() + Duration::from_secs(10) };
+            (
+                Request {
+                    body: json!({"method":"engine.execute","params":{"command":pcbcraft_engine::CHECK_DESIGN,"params":{}}}),
+                    deadline,
+                    reply,
+                    generation: app.live_control.as_ref().unwrap().current(),
+                    authority: Arc::new(RequestAuthority::default()),
+                },
+                receive,
+            )
+        };
+        let (r, reply) = request(&app, false);
+        app.start_remote_check(&ctx, r, false);
+        for _ in 0..100 {
+            app.poll_remote_check(&ctx);
+        }
+        assert_eq!(reply.try_recv().unwrap()["result"]["design_check"]["total"], 0);
+        let (r, reply) = request(&app, false);
+        app.start_remote_check(&ctx, r, false);
+        let rev = app.session.revision();
+        app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":rev})).unwrap();
+        for _ in 0..100 {
+            app.poll_remote_check(&ctx);
+        }
+        let changed = reply.try_recv().unwrap();
+        assert_eq!(changed["error"], "Design check canceled or request expired");
+        assert_eq!(changed["code"], "stale_revision", "{changed}");
+        assert_eq!(changed["details"], json!({"current_revision": rev + 1}));
+        assert_eq!(app.session.revision(), rev + 1);
+        let (r, reply) = request(&app, true);
+        app.start_remote_check(&ctx, r, false);
+        for _ in 0..100 {
+            app.poll_remote_check(&ctx);
+        }
+        let expired = reply.try_recv().unwrap();
+        assert_eq!(expired["error"], "Design check request expired");
+        assert_eq!(expired["code"], "cancelled", "{expired}");
+        let (r, reply) = request(&app, false);
+        app.start_remote_check(&ctx, r, false);
+        app.live_control = None;
+        for _ in 0..100 {
+            app.poll_remote_check(&ctx);
+        }
+        let revoked = reply.try_recv().unwrap();
+        assert_eq!(revoked["code"], "cancelled");
+        assert_eq!(revoked["error"], "Design check canceled or request expired");
+        assert_eq!(app.session.revision(), rev + 1);
+        assert!(!app.remote_check.queue.busy());
+    }
+}
+
+#[cfg(test)]
+mod copper_tests {
+    use super::*;
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+    use std::net::{Ipv4Addr, TcpStream};
+
+    /// Existing commands provide a board and front copper for top-side pads. The layer
+    /// catalog is sorted by ID, so its first copper layer can be the back.
+    fn fixture() -> (PcbApp, egui::Context, Value) {
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+        app.session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":app.session.revision()})).unwrap();
+        app.live_control = Some(LiveControl::start(&ctx).unwrap());
+        let p = app.session.project().unwrap();
+        let view = p.board_view(p.board_target().unwrap()).unwrap();
+        let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+        let body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::ADD_TRACKS,"inspect":false,"params":{
+            "board":view.target.board,"layer":layer,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":1_000_000,"y_nm":0}],"expected_revision":app.session.revision()}}});
+        (app, ctx, body)
+    }
+    /// Keep the request's response and cancellation authority available for failure-path tests.
+    fn request(app: &PcbApp, body: Value) -> (Request, Receiver<Value>, Arc<RequestAuthority>) {
+        let (reply, receive) = mpsc::sync_channel(1);
+        let authority = Arc::new(RequestAuthority::default());
+        (
+            Request {
+                body,
+                deadline: Instant::now() + Duration::from_secs(10),
+                reply,
+                generation: app.live_control.as_ref().unwrap().current(),
+                authority: authority.clone(),
+            },
+            receive,
+            authority,
+        )
+    }
+    /// The native request path captures large Apply jobs without a synchronous commit. In the
+    /// test scheduler one poll runs at most one 256-record batch, and disconnects cannot publish.
+    #[test]
+    fn large_board_live_footprint_revision_defers_and_bounds_editor_work() {
+        use pcbcraft_engine::{
+            ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL,
+            authoring::{
+                Item, Kind, Primitive,
+                publishing::{new_library, prepare},
+            },
+            library::sources::{LOAD, PREVIEW_FOOTPRINT_REVISION, symbol_digest},
+            persistence::{decode_documents, encode_documents},
+        };
+        let (mut app, ctx, copper) = fixture();
+        let manifest = new_library("live-pad-test", "Live pad test", "MIT OR Apache-2.0").unwrap();
+        let symbol = prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+        let first = prepare(Arc::new(Item::new(Kind::Footprint).unwrap()), &manifest, 0, None, false).unwrap();
+        let mut next = first.item().as_ref().clone();
+        let Primitive::Pad { pad } = next.objects.get_mut(&2).unwrap() else { panic!("expected authored pad 2") };
+        pad.center.x_nm += 200_000;
+        let second = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
+        let mut documents = symbol.documents().clone();
+        documents.extend(first.documents().clone());
+        documents.extend(second.documents().clone());
+        documents.insert("library.json".into(), manifest);
+        app.session.execute(LOAD, &json!({"source":"live-pad-test","documents":documents})).unwrap();
+        let draft = symbol.item();
+        let symbol = app.session.libraries().symbol(&draft.library, &draft.id, draft.revision).unwrap();
+        let footprint = first.item().footprint().unwrap();
+        app.session
+            .apply(
+                PLACE_SYMBOL,
+                &json!({"library":symbol.library,"definition":symbol.id,"definition_revision":1,
+            "definition_digest":symbol_digest(&symbol).unwrap(),"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        let part = app.session.project().unwrap().components().next().unwrap().id();
+        app.session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":part,"library":footprint.library,"definition":footprint.id,
+            "definition_revision":1,"mapping":{"1":"1","2":"2"},"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        app.session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":part,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()})).unwrap();
+        let mut track = copper["params"]["params"].clone();
+        track["expected_revision"] = json!(app.session.revision());
+        track["points"] = json!([{"x_nm":0,"y_nm":10_000_000},{"x_nm":1_000_000,"y_nm":10_000_000}]);
+        app.session.apply(pcbcraft_engine::ADD_TRACKS, &track).unwrap();
+        // Seed one saved fixture without simulating thousands of route and undo gestures.
+        const TRACKS: usize = 4096;
+        let snapshot = app.session.snapshot().unwrap();
+        let board_path = snapshot.board_document_path().unwrap();
+        let mut files = encode_documents(snapshot).unwrap();
+        let mut board: Value = serde_json::from_slice(&files[&board_path]).unwrap();
+        let seed: pcbcraft_engine::board::track::Track = serde_json::from_value(board["tracks"][0].clone()).unwrap();
+        board["tracks"] = json!(
+            (1..=TRACKS)
+                .map(|i| {
+                    let offset = 180_000 * i as i64;
+                    let mut track = seed.clone();
+                    track.id = uuid::Uuid::from_u128(i as u128);
+                    track.start.y_nm += offset;
+                    track.end.y_nm += offset;
+                    track
+                })
+                .collect::<Vec<_>>()
+        );
+        files.insert(board_path, serde_json::to_vec(&board).unwrap());
+        app.session.open_snapshot(decode_documents(&files).unwrap());
+        let before = app.session.snapshot().unwrap();
+        let target = before.board_target().unwrap();
+        let revision = app.session.revision();
+        let report = app.session.execute(PREVIEW_FOOTPRINT_REVISION, &json!({"board":target.board,"part_instance":part})).unwrap();
+        let body = json!({"method":"engine.execute","params":{"command":APPLY_FOOTPRINT_REVISION,"inspect":false,"params":{
+            "board":target.board,"part_instance":part,"expected_revision":revision,"acceptance":report["acceptance"],"mapping":{"1":"1","2":"2"}}}});
+        assert!(app.defer_copper(&body));
+        let (r, canceled, authority) = request(&app, body.clone());
+        app.start_remote_copper(&ctx, r, false);
+        assert_eq!(canceled.try_recv(), Err(mpsc::TryRecvError::Empty));
+        authority.cancel();
+        app.poll_remote_copper(&ctx);
+        assert_eq!(canceled.try_recv().unwrap()["code"], "cancelled");
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+        let (r, reply, _) = request(&app, body);
+        app.start_remote_copper(&ctx, r, false);
+        let (batches, result) = (1..=32)
+            .find_map(|batches| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok().map(|result| (batches, result))
+            })
+            .expect("4096 tracks must complete within 32 worker batches of at most 256 records");
+        assert!(batches > TRACKS / 256);
+        assert_eq!(result["result"], json!({"revision":revision+1}));
+        assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), TRACKS);
+    }
+
+    /// Both deferred command paths refuse a mismatched pin without queuing work or editing.
+    #[test]
+    fn version_pins_reach_deferred_checks_and_copper_preparation() {
+        use pcbcraft_engine::command_api::COMMAND_API_VERSION;
+        let (mut app, ctx, mut copper) = fixture();
+        let version = COMMAND_API_VERSION + 1;
+        let revision = app.session.revision();
+        copper["params"]["version"] = json!(version);
+        let check = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::CHECK_DESIGN,"version":version}});
+        let (r, check_reply, _) = request(&app, check);
+        app.start_remote_check(&ctx, r, false);
+        let (r, copper_reply, _) = request(&app, copper);
+        app.start_remote_copper(&ctx, r, false);
+        for reply in [check_reply, copper_reply] {
+            let refusal = reply.try_recv().unwrap();
+            assert_eq!(refusal["code"], "version_mismatch");
+            assert_eq!(refusal["details"]["current_version"], COMMAND_API_VERSION);
+            assert!(refusal.get("warnings").is_none());
+        }
+        assert!(!app.remote_check.queue.busy());
+        assert!(!app.remote_copper.queue.busy());
+        assert_eq!(app.session.revision(), revision);
+    }
+
+    /// Deferred GUI/MCP commands have identical engine authority and response shape. Full slots,
+    /// concurrent edits, expired/disconnected clients and modal ownership cannot publish copper.
+    #[test]
+    fn remote_preparation_rechecks_lease_policy_and_revision_before_atomic_publication() {
+        for mode in 0..7 {
+            let (mut app, ctx, body) = fixture();
+            let revision = app.session.revision();
+            let (r, reply, authority) = request(&app, body.clone());
+            app.start_remote_copper(&ctx, r, false);
+            assert_eq!(app.session.revision(), revision);
+            match mode {
+                1 => {
+                    app.session.apply("project.rename", &json!({"name":"Concurrent MCP edit"})).unwrap();
+                }
+                2 => authority.cancel(),
+                3 => app.remote_copper.request.as_mut().unwrap().0.deadline = Instant::now(),
+                4 => app.live_control = None,
+                5 => app.dialog = Dialog::About,
+                6 => {
+                    let (r, second, _) = request(&app, body);
+                    app.start_remote_copper(&ctx, r, false);
+                    let busy = second.try_recv().unwrap();
+                    assert!(busy["error"].as_str().unwrap().contains("already"));
+                    assert_eq!(busy["code"], "busy");
+                }
+                _ => {}
+            }
+            for _ in 0..100 {
+                app.poll_remote_copper(&ctx);
+            }
+            let result = reply.try_recv().unwrap();
+            if mode == 0 || mode == 6 {
+                assert_eq!(result["result"], json!({"revision":revision+1}));
+                assert_eq!(app.session.project().unwrap().boards().next().unwrap().tracks().len(), 1);
+                app.session.apply("edit.undo", &Value::Null).unwrap();
+            } else {
+                let reason = if mode == 5 {
+                    format!(
+                        "The About PCBCraft dialog is open in window {}; close it or finish it before running `{}`",
+                        app.views.main.0,
+                        pcbcraft_engine::ADD_TRACKS
+                    )
+                } else {
+                    "Copper preparation canceled, disconnected or stale".to_owned()
+                };
+                assert_eq!(result["error"], reason, "{mode}: {result}");
+                let code = match mode {
+                    1 => "stale_revision",
+                    5 => "unavailable",
+                    _ => "cancelled",
+                };
+                assert_eq!(result["code"], code, "{mode}: {result}");
+                if mode == 5 {
+                    // The deferred path keeps what holds the editor, as direct dispatch does.
+                    assert_eq!(result["details"]["blocker"], "dialog", "{result}");
+                    assert_eq!(result["details"]["dialog"]["kind"], "about", "{result}");
+                }
+            }
+            assert!(app.session.project().unwrap().boards().next().unwrap().tracks().is_empty());
+            assert!(!app.remote_copper.queue.busy());
+        }
+    }
+    /// A valid unroute is deferred and cannot publish after its lease expires. A fresh
+    /// request returns the same report as headless preview and publishes exactly once.
+    #[test]
+    fn deferred_unroute_honors_expiry_and_returns_report() {
+        use pcbcraft_engine as engine;
+        let (mut app, ctx, body) = fixture();
+        let board = body["params"]["params"]["board"].clone();
+        let layer = body["params"]["params"]["layer"].clone();
+        let apply = |session: &mut Session, command, mut params: Value| {
+            params["expected_revision"] = json!(session.revision());
+            session.apply(command, &params).unwrap();
+        };
+        for x_nm in [0, 10_000_000] {
+            apply(&mut app.session, engine::PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":0}));
+            let symbol = app.session.project().unwrap().symbols().last().unwrap().id();
+            apply(
+                &mut app.session,
+                engine::PLACE_FOOTPRINT,
+                json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":0}),
+            );
+        }
+        let symbols = app.session.project().unwrap().symbols();
+        let connection = json!({"from":{"symbol":symbols[0].id(),"terminal":"1"},"to":{"symbol":symbols[1].id(),"terminal":"1"}});
+        apply(&mut app.session, engine::CONNECT_PINS, connection);
+        apply(&mut app.session, engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+        let line = app.session.project().unwrap().boards().next().unwrap().ratsnest().unwrap().lines.remove(0);
+        let (a, b) = (line.from.position, line.to.position);
+        apply(
+            &mut app.session,
+            engine::ADD_TRACKS,
+            json!({"board":board,"layer":layer,"width_nm":250_000,
+            "points":[a,{"x_nm":a.x_nm,"y_nm":2_000_000},{"x_nm":b.x_nm,"y_nm":2_000_000},b]}),
+        );
+        let revision = app.session.revision();
+        let snapshot = app.session.snapshot().unwrap();
+        let mut params = json!({"board":board,"expected_revision":revision,"dry_run":true,
+            "from":{"footprint":line.from.footprint,"pad":"1"},"to":{"footprint":line.to.footprint,"pad":"1"}});
+        let mut expected = app.session.execute(engine::UNROUTE_CONNECTION, &params).unwrap();
+        params["dry_run"] = json!(false);
+        let body = json!({"method":"engine.execute","params":{"command":engine::UNROUTE_CONNECTION,"inspect":false,"params":params}});
+        assert!(app.defer_copper(&body));
+        let (first, cancelled, _) = request(&app, body.clone());
+        app.start_remote_copper(&ctx, first, false);
+        assert!(app.remote_copper.queue.busy());
+        app.remote_copper.request.as_mut().unwrap().0.deadline = Instant::now();
+        for _ in 0..100 {
+            app.poll_remote_copper(&ctx);
+        }
+        assert_eq!(cancelled.try_recv().unwrap()["code"], "cancelled");
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        let (next, reply, _) = request(&app, body);
+        app.start_remote_copper(&ctx, next, false);
+        for _ in 0..100 {
+            app.poll_remote_copper(&ctx);
+        }
+        expected["revision"] = json!(revision + 1);
+        expected["dry_run"] = json!(false);
+        assert_eq!(reply.try_recv().unwrap()["result"], expected);
+        assert_eq!(app.session.revision(), revision + 1);
+        assert!(!app.remote_copper.queue.busy());
+    }
+
+    /// Deferred admission shares headless validation, after live lease/queue/host checks.
+    #[test]
+    fn malformed_deferred_copper_matches_headless_before_queuing() {
+        use pcbcraft_mcp::{Backend, Headless};
+        let (mut app, ctx, _) = fixture();
+        let snapshot = app.session.snapshot().unwrap();
+        app.session = Session::default();
+        app.session.open_snapshot(snapshot.clone());
+        let mut headless = Headless::with_project(snapshot);
+        let before = app.session.inspect();
+        let revision = app.session.revision();
+        for (expected, code, reason) in
+            [(revision, "invalid_params", "has no parameter `no_such_parameter`"), (revision + 1, "stale_revision", "project changed")]
+        {
+            let body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::RESHAPE_TRACKS,"params":{
+                "board":uuid::Uuid::from_u128(1),"tracks":[],"expected_revision":expected,"no_such_parameter":true}}});
+            assert!(app.defer_copper(&body));
+            let (request, reply, _) = request(&app, body.clone());
+            app.start_remote_copper(&ctx, request, false);
+            let live = reply.try_recv().unwrap();
+            let failure = headless.call("engine.execute", body["params"].clone()).unwrap_err();
+            assert_eq!(failure.code(), code);
+            assert!(failure.message().contains(reason), "{failure}");
+            assert_eq!(live["code"], failure.code());
+            assert_eq!(live["error"], failure.message());
+            assert_eq!(live["details"], *failure.details());
+            assert!(!app.remote_copper.queue.busy());
+            assert!(app.remote_copper.request.is_none());
+            assert_eq!(app.session.inspect(), before);
+            assert_eq!(headless.call("project.inspect", Value::Null).unwrap(), before);
+        }
+    }
+
+    /// A two-footprint pitch edit on a routed board yields across bounded contact steps.
+    /// No revision or copper changes before completion; a concurrent edit invalidates the job.
+    #[test]
+    fn live_pitch_yields_on_a_large_routed_board_and_rejects_stale_completion() {
+        use pcbcraft_engine::{ADD_TRACKS, ALIGN_FOOTPRINTS, PLACE_FOOTPRINT, PLACE_RESISTOR};
+        let (mut app, ctx, base) = fixture();
+        let mut route = base["params"]["params"].clone();
+        // One command creates 255 segments away from the two placements.
+        route["points"] = json!((0..256).map(|i| json!({"x_nm":i * 1_000_000,"y_nm":30_000_000})).collect::<Vec<_>>());
+        app.session.apply(ADD_TRACKS, &route).unwrap();
+        for x in [0, 10_000_000] {
+            let revision = app.session.revision();
+            app.session.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":revision})).unwrap();
+            let symbol = app.session.project().unwrap().symbols().last().unwrap().id();
+            let revision = app.session.revision();
+            app.session.apply(PLACE_FOOTPRINT, &json!({"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":0,"expected_revision":revision})).unwrap();
+        }
+        let before = app.session.snapshot().unwrap();
+        let view = before.boards().next().unwrap();
+        assert_eq!(view.tracks().len(), 255);
+        let mut body = json!({"method":"engine.execute","params":{"command":ALIGN_FOOTPRINTS,"inspect":false,"params":{
+            "board":view.target.board,"footprints":view.footprint_ids().collect::<Vec<_>>(),"mode":"distribute_x","pitch_nm":5_080_000}}});
+        let mut legacy = body.clone();
+        legacy["params"]["params"].as_object_mut().unwrap().remove("pitch_nm");
+        assert!(!app.defer_copper(&legacy));
+        assert!(app.defer_copper(&body));
+        for stale in [false, true] {
+            let pending_snapshot = app.session.snapshot().unwrap();
+            let revision = app.session.revision();
+            body["params"]["params"]["expected_revision"] = json!(revision);
+            let (r, reply, _) = request(&app, body.clone());
+            app.start_remote_copper(&ctx, r, false);
+            assert!(app.remote_copper.queue.busy());
+            // At least one indexed contact batch must yield, not just the two setup phases.
+            for _ in 0..4 {
+                app.poll_remote_copper(&ctx);
+                assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                assert_eq!(app.session.revision(), revision);
+                assert!(Arc::ptr_eq(&app.session.snapshot().unwrap(), &pending_snapshot));
+            }
+            let concurrent_snapshot = if stale {
+                app.session.apply("project.rename", &json!({"name":"Stale pitch fixture"})).unwrap();
+                app.session.snapshot()
+            } else {
+                None
+            };
+            let completed = (0..300)
+                .find_map(|_| {
+                    app.poll_remote_copper(&ctx);
+                    reply.try_recv().ok()
+                })
+                .expect("copper preparation finishes within the bounded tick count");
+            let view = app.session.project().unwrap().boards().next().unwrap();
+            let expected_x = if stale { 10_000_000 } else { 5_080_000 };
+            assert_eq!(view.footprints().last().unwrap().position.x_nm, expected_x);
+            assert_eq!(view.tracks(), before.boards().next().unwrap().tracks());
+            assert_eq!(app.session.revision(), revision + 1);
+            if let Some(concurrent_snapshot) = concurrent_snapshot {
+                assert_eq!(completed["code"], "stale_revision", "{completed}");
+                assert!(Arc::ptr_eq(&app.session.snapshot().unwrap(), &concurrent_snapshot));
+            } else {
+                assert_eq!(completed["result"], json!({"revision":revision+1}));
+                app.session.apply("edit.undo", &Value::Null).unwrap();
+                // Undo may adopt an equivalent Arc after retaining its allocation watermark.
+                assert_eq!(app.session.project().unwrap().boards().next().unwrap().footprints().last().unwrap().position.x_nm, 10_000_000);
+            }
+        }
+    }
+
+    /// A missing track fails during queued preparation, with the same code and reason as the
+    /// headless command on the same snapshot, revision and input. Neither route changes history.
+    #[test]
+    fn deferred_copper_engine_failure_matches_headless_without_changing_history() {
+        use pcbcraft_mcp::{Backend, Headless};
+        let (mut app, ctx, _) = fixture();
+        let snapshot = app.session.snapshot().unwrap();
+        app.session = pcbcraft_engine::Session::default();
+        app.session.open_snapshot(snapshot.clone());
+        let mut headless = Headless::with_project(snapshot);
+        for name in ["First copper edit", "Copper error fixture"] {
+            let params = json!({"name":name});
+            app.session.apply("project.rename", &params).unwrap();
+            headless.call("engine.execute", json!({"command":"project.rename","params":params})).unwrap();
+        }
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        headless.call("engine.execute", json!({"command":"edit.undo","params":null})).unwrap();
+        let before = app.session.inspect();
+        assert_eq!(headless.call("project.inspect", Value::Null).unwrap(), before);
+        assert_eq!(before["can_undo"], true);
+        assert_eq!(before["can_redo"], true);
+        let snapshot = app.session.snapshot().unwrap();
+        let board = app.session.project().unwrap().board_target().unwrap().board;
+        let body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::RESHAPE_TRACKS,"inspect":false,"params":{
+            "board":board,"tracks":[{"track":uuid::Uuid::from_u128(1),"start":{"x_nm":0,"y_nm":0},"end":{"x_nm":1_000_000,"y_nm":0}}],
+            "expected_revision":app.session.revision()}}});
+        assert!(app.defer_copper(&body));
+        let (r, reply, _) = request(&app, body.clone());
+        app.start_remote_copper(&ctx, r, false);
+        assert!(app.remote_copper.queue.busy());
+        assert!(app.remote_copper.request.is_some());
+        assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        for _ in 0..100 {
+            app.poll_remote_copper(&ctx);
+        }
+        let result = reply.try_recv().unwrap();
+        let failure = headless.call("engine.execute", body["params"].clone()).unwrap_err();
+        assert_eq!(failure.code(), "not_found");
+        assert_eq!(failure.message(), "unknown track");
+        assert_eq!(failure.details(), &json!({}));
+        assert_eq!(result["code"], failure.code(), "{result}");
+        assert_eq!(result["error"], failure.message());
+        assert_eq!(result["details"], *failure.details());
+        assert_eq!(app.session.inspect(), before);
+        assert_eq!(headless.call("project.inspect", Value::Null).unwrap(), before);
+        assert!(Arc::ptr_eq(&app.session.snapshot().unwrap(), &snapshot));
+        assert!(!app.remote_copper.queue.busy());
+        assert!(app.remote_copper.request.is_none());
+    }
+    /// The actual socket worker revokes a deferred request when it observes a client disconnect,
+    /// rather than keeping that mutation alive until the original request timeout. Trailing
+    /// input, including an incomplete frame, cannot conceal the shutdown.
+    #[test]
+    fn socket_disconnect_revokes_copper_preparation() {
+        use std::io::Write;
+        for trailing in [b"".as_slice(), b"x", b"{}\n"] {
+            let (mut app, ctx, mut body) = fixture();
+            let endpoint = app.live_control.as_ref().unwrap();
+            body["token"] = json!(endpoint.token.secret());
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, endpoint.port)).unwrap();
+            let mut frame = serde_json::to_vec(&body).unwrap();
+            frame.push(b'\n');
+            client.write_all(&frame).unwrap();
+            let r = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+            let authority = r.authority.clone();
+            let revision = app.session.revision();
+            app.start_remote_copper(&ctx, r, false);
+            client.write_all(trailing).unwrap();
+            drop(client);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !authority.cancelled() {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            for _ in 0..100 {
+                app.poll_remote_copper(&ctx);
+            }
+            assert_eq!(app.session.revision(), revision);
+            assert!(app.session.project().unwrap().boards().next().unwrap().tracks().is_empty());
+            assert!(!app.remote_copper.queue.busy());
+        }
+    }
+
+    /// Deferred copper edits must acquire the request's commit grant before publishing: a lost
+    /// grant leaves board state and Undo history untouched, and a live publication claims the
+    /// grant so a subsequent socket timeout or cancel cannot abandon it.
+    #[test]
+    fn deferred_edit_requires_and_acquires_commit_grant_before_publish() {
+        let (mut app, ctx, mut body) = fixture();
+        let before_rename = app.session.snapshot().unwrap();
+        app.session.apply("project.rename", &json!({"name":"Prior edit"})).unwrap();
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        body["params"]["params"]["expected_revision"] = json!(revision);
+
+        // Claim the commit grant before poll_remote_copper publishes. The request is neither
+        // expired nor cancelled, so only grant_commit prevents publication.
+        let (r, reply, authority) = request(&app, body.clone());
+        app.start_remote_copper(&ctx, r, false);
+        assert!(authority.grant_commit(Instant::now() + Duration::from_secs(10)));
+        let refused = (0..100)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("deferred edit with spent grant must answer");
+        assert_eq!(refused["code"], "cancelled", "{refused}");
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert!(app.session.project().unwrap().boards().next().unwrap().tracks().is_empty());
+        assert!(!app.remote_copper.queue.busy());
+        // Undo reverts the prior rename rather than a refused deferred edit.
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before_rename, &app.session.snapshot().unwrap()));
+        app.session.apply("edit.redo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+        // A live request acquires the commit grant when it publishes, locking out socket timeouts.
+        body["params"]["params"]["expected_revision"] = json!(app.session.revision());
+        let (r, reply, authority) = request(&app, body);
+        let live_revision = app.session.revision();
+        app.start_remote_copper(&ctx, r, false);
+        let committed = (0..100)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("live deferred edit must answer");
+        assert_eq!(committed["result"], json!({"revision": live_revision + 1}), "{committed}");
+        assert_eq!(app.session.revision(), live_revision + 1);
+        assert_eq!(app.session.project().unwrap().boards().next().unwrap().tracks().len(), 1);
+        assert_eq!(authority.next_wait(Instant::now()), Some(ACCEPT_POLL));
+        authority.cancel();
+        assert!(!authority.cancelled());
+        assert!(!authority.grant_commit(Instant::now() + Duration::from_secs(10)));
+    }
+
+    /// Deferred live `pcb.merge_tracks` matches headless preview and apply on a small fixture,
+    /// preserves the full diff response and single undo step, and leaves the board unchanged on
+    /// cancellation or a stale revision.
+    #[test]
+    fn deferred_merge_tracks_matches_headless_and_rejects_stale_and_cancelled() {
+        use pcbcraft_engine as engine;
+        let (mut app, ctx, body) = fixture();
+        let board = body["params"]["params"]["board"].clone();
+        let layer = body["params"]["params"]["layer"].clone();
+        let rev = app.session.revision();
+        app.session
+            .apply(
+                engine::ADD_TRACKS,
+                &json!({"board":board,"layer":layer,"width_nm":250_000,
+                    "points":[{"x_nm":0,"y_nm":0},{"x_nm":2_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":0}],
+                    "expected_revision":rev}),
+            )
+            .unwrap();
+        let tracks: Vec<_> = app.session.project().unwrap().boards().next().unwrap().tracks().iter().map(|t| t.id).collect();
+        let revision = app.session.revision();
+        let snapshot = app.session.snapshot().unwrap();
+
+        let preview_params = json!({"board":board,"tracks":tracks,"dry_run":true,"expected_revision":revision});
+        let expected_preview = app.session.execute(engine::MERGE_TRACKS, &preview_params).unwrap();
+        let preview_body = json!({"method":"engine.execute","params":{"command":engine::MERGE_TRACKS,"inspect":false,"params":preview_params}});
+        assert!(app.defer_copper(&preview_body));
+        let (req, reply, _) = request(&app, preview_body);
+        app.start_remote_copper(&ctx, req, false);
+        assert!(app.remote_copper.queue.busy());
+        for _ in 0..100 {
+            app.poll_remote_copper(&ctx);
+        }
+        assert_eq!(reply.try_recv().unwrap()["result"], expected_preview);
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        // Cancellation leaves the board and revision unchanged.
+        let apply_params = json!({"board":board,"tracks":tracks,"dry_run":false,"expected_revision":revision});
+        let apply_body = json!({"method":"engine.execute","params":{"command":engine::MERGE_TRACKS,"inspect":false,"params":apply_params}});
+        let (req, cancelled, _) = request(&app, apply_body.clone());
+        app.start_remote_copper(&ctx, req, false);
+        app.remote_copper.request.as_mut().unwrap().0.deadline = Instant::now();
+        for _ in 0..100 {
+            app.poll_remote_copper(&ctx);
+        }
+        assert_eq!(cancelled.try_recv().unwrap()["code"], "cancelled");
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        // A concurrent edit makes the in-flight merge stale and leaves the board unmerged.
+        let (req, stale, _) = request(&app, apply_body);
+        app.start_remote_copper(&ctx, req, false);
+        app.session.apply("project.rename", &json!({"name":"Concurrent edit"})).unwrap();
+        let renamed_rev = app.session.revision();
+        for _ in 0..100 {
+            app.poll_remote_copper(&ctx);
+        }
+        let stale_reply = stale.try_recv().unwrap();
+        assert_eq!(stale_reply["code"], "stale_revision", "{stale_reply}");
+        assert_eq!(app.session.revision(), renamed_rev);
+        assert_eq!(app.session.project().unwrap().boards().next().unwrap().tracks().len(), 2);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+
+        // Fresh deferred apply matches the preview diff and reverts in one undo step.
+        let cur_rev = app.session.revision();
+        let cur_snapshot = app.session.snapshot().unwrap();
+        let fresh_params = json!({"board":board,"tracks":tracks,"dry_run":false,"expected_revision":cur_rev});
+        let fresh_body = json!({"method":"engine.execute","params":{"command":engine::MERGE_TRACKS,"inspect":false,"params":fresh_params}});
+        let (req, reply, _) = request(&app, fresh_body);
+        app.start_remote_copper(&ctx, req, false);
+        for _ in 0..100 {
+            app.poll_remote_copper(&ctx);
+        }
+        let applied = reply.try_recv().unwrap()["result"].clone();
+        assert_eq!(applied["revision"], json!(cur_rev + 1));
+        assert_eq!(applied["merge_tracks"]["dry_run"], json!(false));
+        for key in ["before", "after", "removed", "reshaped", "locked", "changed"] {
+            assert_eq!(applied["merge_tracks"][key], expected_preview["merge_tracks"][key], "{key}");
+        }
+        assert_eq!(app.session.revision(), cur_rev + 1);
+        assert_eq!(app.session.project().unwrap().boards().next().unwrap().tracks().len(), 1);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&cur_snapshot, &app.session.snapshot().unwrap()));
+        assert!(!app.remote_copper.queue.busy());
+    }
+
+    /// On a large multi-batch board, live `pcb.merge_tracks` yields across batches, leaves the
+    /// board unchanged when cancelled or stale mid-flight, and publishes the full merge in one
+    /// undo step when current.
+    #[test]
+    fn deferred_merge_tracks_on_large_board_cancels_rejects_stale_and_applies() {
+        use pcbcraft_engine as engine;
+        let (mut app, ctx, body) = fixture();
+        let board = body["params"]["params"]["board"].clone();
+        let layer = body["params"]["params"]["layer"].clone();
+        for row in 0..8_i64 {
+            let y = row * 1_000_000;
+            let points: Vec<_> = (0..=255_i64).map(|i| json!({"x_nm":i * 100_000,"y_nm":y})).collect();
+            let rev = app.session.revision();
+            app.session
+                .apply(engine::ADD_TRACKS, &json!({"board":board,"layer":layer,"width_nm":150_000,"points":points,"expected_revision":rev}))
+                .unwrap();
+        }
+        let tracks: Vec<_> = app.session.project().unwrap().boards().next().unwrap().tracks().iter().map(|t| t.id).collect();
+        assert_eq!(tracks.len(), 8 * 255);
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let make_body = |rev: u64, dry_run: bool| {
+            json!({"method":"engine.execute","params":{"command":engine::MERGE_TRACKS,"inspect":false,"params":{
+                "board":board,"tracks":tracks,"dry_run":dry_run,"expected_revision":rev}}})
+        };
+
+        // Cancel after the first batch while preparation is still in flight.
+        let (req, cancelled, authority) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        app.poll_remote_copper(&ctx);
+        assert!(app.remote_copper.queue.busy(), "large merge should still be in flight after one batch");
+        authority.cancel();
+        app.poll_remote_copper(&ctx);
+        assert_eq!(cancelled.try_recv().unwrap()["code"], "cancelled");
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        // Concurrent edit mid-flight rejects the stale merge without changing tracks.
+        let (req, stale, _) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        app.poll_remote_copper(&ctx);
+        assert!(app.remote_copper.queue.busy());
+        app.session.apply("project.rename", &json!({"name":"Mid-flight edit"})).unwrap();
+        app.poll_remote_copper(&ctx);
+        assert_eq!(stale.try_recv().unwrap()["code"], "stale_revision");
+        assert_eq!(app.session.project().unwrap().boards().next().unwrap().tracks().len(), 8 * 255);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+
+        // Current deferred apply completes across multiple polls and collapses to 8 segments in one undo step.
+        let cur_rev = app.session.revision();
+        let cur_snapshot = app.session.snapshot().unwrap();
+        let (req, reply, _) = request(&app, make_body(cur_rev, false));
+        app.start_remote_copper(&ctx, req, false);
+        let mut polls = 0usize;
+        let response = loop {
+            app.poll_remote_copper(&ctx);
+            polls += 1;
+            if let Ok(value) = reply.try_recv() {
+                break value;
+            }
+            assert!(polls < 10_000, "deferred large merge did not finish");
+        };
+        assert!(polls > 1, "expected multi-batch polling on large board");
+        assert_eq!(response["result"]["revision"], json!(cur_rev + 1));
+        assert_eq!(response["result"]["merge_tracks"]["removed"].as_array().unwrap().len(), 8 * 254);
+        assert_eq!(app.session.revision(), cur_rev + 1);
+        assert_eq!(app.session.project().unwrap().boards().next().unwrap().tracks().len(), 8);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&cur_snapshot, &app.session.snapshot().unwrap()));
+        assert!(!app.remote_copper.queue.busy());
+    }
+
+    /// On the full-capacity `envelope-v1` fixture (65,536 tracks, 32,768 selected), live
+    /// `pcb.merge_tracks` prepares across bounded batches, leaves the board unchanged on
+    /// mid-flight cancellation or stale revision, and completes deferred preview and apply in
+    /// one undo step.
+    #[cfg(feature = "performance-harness")]
+    pub(super) fn verify_envelope_v1_deferred_merge() {
+        use pcbcraft_engine as engine;
+        let artifact_json = crate::performance::generate("envelope-v1", "test").unwrap();
+        let artifact: Value = serde_json::from_str(&artifact_json).unwrap();
+        let archive: Vec<u8> = serde_json::from_value(artifact["project"].clone()).unwrap();
+        let project = engine::persistence::decode_packed(&archive).unwrap().project;
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.open_snapshot(project);
+        app.live_control = Some(LiveControl::start(&ctx).unwrap());
+        let target = app.session.project().unwrap().board_target().unwrap();
+        let selected: Vec<_> = {
+            let tracks = app.session.project().unwrap().board_view(target).unwrap().tracks();
+            assert_eq!(tracks.len(), 65_536);
+            tracks.iter().take(32_768).map(|t| t.id).collect()
+        };
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let make_body = |rev: u64, dry_run: bool| {
+            json!({"method":"engine.execute","params":{"command":engine::MERGE_TRACKS,"inspect":false,"params":{
+                "board":target.board,"tracks":selected,"dry_run":dry_run,"expected_revision":rev}}})
+        };
+        assert!(app.defer_copper(&make_body(revision, true)));
+
+        // Cancel mid-flight on envelope-v1.
+        let (req, cancelled, authority) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        app.poll_remote_copper(&ctx);
+        assert!(app.remote_copper.queue.busy());
+        authority.cancel();
+        app.poll_remote_copper(&ctx);
+        assert_eq!(cancelled.try_recv().unwrap()["code"], "cancelled");
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        // Stale revision mid-flight on envelope-v1.
+        let (req, stale, _) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        app.poll_remote_copper(&ctx);
+        assert!(app.remote_copper.queue.busy());
+        app.session.apply("project.rename", &json!({"name":"Stale envelope"})).unwrap();
+        app.poll_remote_copper(&ctx);
+        assert_eq!(stale.try_recv().unwrap()["code"], "stale_revision");
+        assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 65_536);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+
+        // Deferred preview completes cleanly on envelope-v1 without mutating revision.
+        let cur_rev = app.session.revision();
+        let cur_snapshot = app.session.snapshot().unwrap();
+        let (mut req, reply, _) = request(&app, make_body(cur_rev, true));
+        req.deadline = Instant::now() + Duration::from_secs(60);
+        let preview_started = Instant::now();
+        app.start_remote_copper(&ctx, req, false);
+        let mut preview_polls = 0usize;
+        let preview_response = loop {
+            app.poll_remote_copper(&ctx);
+            preview_polls += 1;
+            if let Ok(value) = reply.try_recv() {
+                break value;
+            }
+            assert!(preview_polls < 200_000, "deferred envelope-v1 merge preview did not finish");
+        };
+        let preview_elapsed = preview_started.elapsed();
+        assert!(preview_polls > 1);
+        assert_eq!(preview_response["result"]["revision"], json!(cur_rev));
+        assert_eq!(preview_response["result"]["merge_tracks"]["dry_run"], json!(true));
+        assert_eq!(preview_response["result"]["merge_tracks"]["changed"], json!(true));
+        assert!(Arc::ptr_eq(&cur_snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), cur_rev);
+        assert!(!app.remote_copper.queue.busy());
+
+        // Deferred apply completes on envelope-v1 with the full diff response and one undo step.
+        let (mut req, reply, _) = request(&app, make_body(cur_rev, false));
+        req.deadline = Instant::now() + Duration::from_secs(60);
+        let apply_started = Instant::now();
+        app.start_remote_copper(&ctx, req, false);
+        let mut apply_polls = 0usize;
+        let apply_response = loop {
+            app.poll_remote_copper(&ctx);
+            apply_polls += 1;
+            if let Ok(value) = reply.try_recv() {
+                break value;
+            }
+            assert!(apply_polls < 200_000, "deferred envelope-v1 merge apply did not finish");
+        };
+        let apply_elapsed = apply_started.elapsed();
+        assert!(apply_polls > 1);
+        let result = &apply_response["result"];
+        assert_eq!(result["revision"], json!(cur_rev + 1), "{apply_response}");
+        assert_eq!(result["merge_tracks"]["dry_run"], json!(false));
+        for key in ["before", "after", "removed", "reshaped", "locked", "changed"] {
+            assert_eq!(result["merge_tracks"][key], preview_response["result"]["merge_tracks"][key], "{key}");
+        }
+        let removed = result["merge_tracks"]["removed"].as_array().unwrap().len();
+        assert!(removed > 0);
+        assert_eq!(app.session.revision(), cur_rev + 1);
+        assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 65_536 - removed);
+        eprintln!(
+            "envelope-v1 deferred merge: preview={:?} ({preview_polls} polls), apply={:?} ({apply_polls} polls), removed={removed}",
+            preview_elapsed, apply_elapsed
+        );
+
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&cur_snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 65_536);
+        assert!(!app.remote_copper.queue.busy());
+    }
+
+    /// An effectful deferred `pcb.merge_tracks` apply must acquire `RequestAuthority::grant_commit`
+    /// after validation and immediately before publication; if cancellation wins at that boundary,
+    /// the board and undo history remain unchanged. A live apply transitions the authority to
+    /// `Committing` and publishes one undoable step, while a dry-run preview leaves it `Pending`.
+    #[test]
+    fn remote_merge_tracks_requires_commit_grant_before_publication() {
+        let (mut app, ctx, base) = fixture();
+        let mut route = base["params"]["params"].clone();
+        route["points"] = json!([
+            {"x_nm": 0, "y_nm": 0},
+            {"x_nm": 1_000_000, "y_nm": 0},
+            {"x_nm": 2_000_000, "y_nm": 0},
+            {"x_nm": 3_000_000, "y_nm": 0},
+        ]);
+        app.session.apply(pcbcraft_engine::ADD_TRACKS, &route).unwrap();
+        let target = app.session.project().unwrap().board_target().unwrap();
+        let tracks: Vec<_> = app.session.project().unwrap().board_view(target).unwrap().tracks().iter().map(|t| t.id).collect();
+        assert_eq!(tracks.len(), 3);
+        let before = app.session.snapshot().unwrap();
+        let before_bytes = pcbcraft_engine::persistence::encode_documents(before.clone()).unwrap();
+        let revision = app.session.revision();
+        let make_body = |expected_revision: u64, dry_run: bool| {
+            json!({"method":"engine.execute","params":{"command":pcbcraft_engine::MERGE_TRACKS,"inspect":false,"params":{
+                "board":target.board,"tracks":tracks,"dry_run":dry_run,"expected_revision":expected_revision}}})
+        };
+
+        // Dry-run preview does not consume the commit grant.
+        let (req, reply, preview_authority) = request(&app, make_body(revision, true));
+        app.start_remote_copper(&ctx, req, false);
+        let preview = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("preview completes");
+        assert_eq!(preview["result"]["merge_tracks"]["changed"], json!(true));
+        assert_eq!(*preview_authority.0.lock().unwrap(), RequestDecision::Pending);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        // If the commit grant is lost right before publication (while `request.expired()` is
+        // still false so `poll_remote_copper` reaches `grant_commit` after worker validation),
+        // publication is refused and board + undo history stay untouched.
+        let (req, reply, lost_authority) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        *lost_authority.0.lock().unwrap() = RequestDecision::Committing;
+        let refused = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("lost-grant apply returns cancellation");
+        assert_eq!(refused["code"], json!("cancelled"), "{refused}");
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 3);
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
+
+        // Undo still undoes the earlier `ADD_TRACKS` (no phantom merge history entry was pushed).
+        // `Session::revision` is monotonic, so undo + redo advances it by 2 while restoring `before_bytes`.
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 0);
+        app.session.apply("edit.redo", &Value::Null).unwrap();
+        assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 3);
+        assert_eq!(app.session.revision(), revision + 2);
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
+
+        // With a live grant, apply acquires `Committing`, publishes one undoable step, and undo restores `before`.
+        let cur_revision = app.session.revision();
+        let (req, reply, live_authority) = request(&app, make_body(cur_revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        let applied = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("live-grant apply completes");
+        assert_eq!(applied["result"]["revision"], json!(cur_revision + 1), "{applied}");
+        assert_eq!(*live_authority.0.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(app.session.revision(), cur_revision + 1);
+        assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 1);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
+    }
+
+    /// Measure editor-thread admission and completion separately for deferred `pcb.merge_tracks`
+    /// on `envelope-v1` (65,536 tracks, 32,768 selected) using the native desktop worker queue.
+    #[cfg(all(feature = "performance-harness", not(target_arch = "wasm32")))]
+    pub(super) fn measure_envelope_v1_native_merge() {
+        use pcbcraft_engine as engine;
+        let _worker_lock = crate::board_drc::jobs::native_test_lock();
+        let artifact_json = crate::performance::generate("envelope-v1", "test").unwrap();
+        let artifact: Value = serde_json::from_str(&artifact_json).unwrap();
+        let archive: Vec<u8> = serde_json::from_value(artifact["project"].clone()).unwrap();
+        let project = engine::persistence::decode_packed(&archive).unwrap().project;
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.remote_copper.queue.enable_native_worker();
+        app.session.open_snapshot(project);
+        app.live_control = Some(LiveControl::start(&ctx).unwrap());
+        let target = app.session.project().unwrap().board_target().unwrap();
+        let selected: Vec<_> = {
+            let tracks = app.session.project().unwrap().board_view(target).unwrap().tracks();
+            assert_eq!(tracks.len(), 65_536);
+            tracks.iter().take(32_768).map(|t| t.id).collect()
+        };
+        let cur_rev = app.session.revision();
+        let cur_snapshot = app.session.snapshot().unwrap();
+        let make_body = |rev: u64, dry_run: bool| {
+            json!({"method":"engine.execute","params":{"command":engine::MERGE_TRACKS,"inspect":false,"params":{
+                "board":target.board,"tracks":selected,"dry_run":dry_run,"expected_revision":rev}}})
+        };
+
+        // Preview on the native desktop worker: measure admission and completion separately.
+        let (mut req, reply, preview_authority) = request(&app, make_body(cur_rev, true));
+        req.deadline = Instant::now() + Duration::from_secs(60);
+        let preview_wall_start = Instant::now();
+        let t_admit = Instant::now();
+        app.start_remote_copper(&ctx, req, false);
+        let preview_admission_ms = t_admit.elapsed().as_secs_f64() * 1_000.0;
+        let (preview_response, preview_completion_ms) = loop {
+            let t_poll = Instant::now();
+            app.poll_remote_copper(&ctx);
+            let dt = t_poll.elapsed().as_secs_f64() * 1_000.0;
+            if let Ok(value) = reply.try_recv() {
+                break (value, dt);
+            }
+            assert!(preview_wall_start.elapsed() < Duration::from_secs(60), "native envelope-v1 merge preview timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let preview_wall_ms = preview_wall_start.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(preview_response["result"]["revision"], json!(cur_rev));
+        assert_eq!(preview_response["result"]["merge_tracks"]["dry_run"], json!(true));
+        assert_eq!(preview_response["result"]["merge_tracks"]["changed"], json!(true));
+        assert_eq!(*preview_authority.0.lock().unwrap(), RequestDecision::Pending);
+        assert!(Arc::ptr_eq(&cur_snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), cur_rev);
+
+        // Apply on the native desktop worker: measure admission and completion separately.
+        let (mut req, reply, apply_authority) = request(&app, make_body(cur_rev, false));
+        req.deadline = Instant::now() + Duration::from_secs(60);
+        let apply_wall_start = Instant::now();
+        let t_admit = Instant::now();
+        app.start_remote_copper(&ctx, req, false);
+        let apply_admission_ms = t_admit.elapsed().as_secs_f64() * 1_000.0;
+        let (apply_response, apply_completion_ms) = loop {
+            let t_poll = Instant::now();
+            app.poll_remote_copper(&ctx);
+            let dt = t_poll.elapsed().as_secs_f64() * 1_000.0;
+            if let Ok(value) = reply.try_recv() {
+                break (value, dt);
+            }
+            assert!(apply_wall_start.elapsed() < Duration::from_secs(60), "native envelope-v1 merge apply timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let apply_wall_ms = apply_wall_start.elapsed().as_secs_f64() * 1_000.0;
+        let result = &apply_response["result"];
+        assert_eq!(result["revision"], json!(cur_rev + 1), "{apply_response}");
+        assert_eq!(result["merge_tracks"]["dry_run"], json!(false));
+        assert_eq!(*apply_authority.0.lock().unwrap(), RequestDecision::Committing);
+        for key in ["before", "after", "removed", "reshaped", "locked", "changed"] {
+            assert_eq!(result["merge_tracks"][key], preview_response["result"]["merge_tracks"][key], "{key}");
+        }
+        let removed = result["merge_tracks"]["removed"].as_array().unwrap().len();
+        assert!(removed > 0);
+        assert_eq!(app.session.revision(), cur_rev + 1);
+        assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 65_536 - removed);
+
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&cur_snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 65_536);
+
+        eprintln!(
+            "NATIVE-TIMING preview_admission_ms={preview_admission_ms:.2} preview_completion_ms={preview_completion_ms:.2} preview_wall_ms={preview_wall_ms:.1} apply_admission_ms={apply_admission_ms:.2} apply_completion_ms={apply_completion_ms:.2} apply_wall_ms={apply_wall_ms:.1} removed={removed}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "performance-harness"))]
+pub(crate) fn verify_envelope_v1_deferred_merge() {
+    copper_tests::verify_envelope_v1_deferred_merge();
+}
+
+#[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
+pub(crate) fn measure_envelope_v1_native_merge() {
+    copper_tests::measure_envelope_v1_native_merge();
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod item_delete_tests {
+    use super::*;
+    /// Only the reviewed part-deletion command passes its own modal guard; other commands and
+    /// unrelated dialogs retain ordinary live-control refusal.
+    #[test]
+    fn deletion_confirmation_is_reachable_without_bypassing_other_dialogs() {
+        let (_temp, mut app, key) = crate::native_sources::items::tests::fixture();
+        let ctx = egui::Context::default();
+        app.begin_library_item_delete(&ctx, "deletable-item", &key).unwrap();
+        crate::native_sources::items::tests::finish(&mut app, &ctx);
+        let editor = LiveEditor { app: &mut app, ctx: &ctx };
+        assert!(editor.refusal("app.library_delete_part").is_none());
+        assert!(editor.refusal("app.part_edit").is_some());
+        editor.app.dialog = Dialog::About;
+        assert!(editor.refusal("app.library_delete_part").is_some());
+    }
+}
+
+#[cfg(test)]
+mod package_completion_tests {
+    use super::*;
+    use pcbcraft_engine::{COMPLETE_PACKAGES, PLACE_SYMBOL, library::sources};
+
+    fn fixture() -> (PcbApp, egui::Context) {
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({})).unwrap();
+        app.session
+            .execute(
+                sources::LOAD,
+                &json!({"source":"completion-test","documents":{
+                    "library.json":include_str!("../../../examples/native-parts/library.json"),
+                    "symbols/dual.json":include_str!("../../../examples/native-parts/symbols/dual-amplifier.json"),
+                }}),
+            )
+            .unwrap();
+        let definition = app.session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+        let digest = sources::symbol_digest(&definition).unwrap();
+        for (unit, x) in [("a", 0), ("b", 25_400_000)] {
+            app.session
+                .apply(
+                    PLACE_SYMBOL,
+                    &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
+                        "definition_digest":digest,"unit":unit,"x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}),
+                )
+                .unwrap();
+        }
+        app.live_control = Some(LiveControl::start(&ctx).unwrap());
+        (app, ctx)
+    }
+
+    fn request(app: &PcbApp, body: Value) -> (Request, Receiver<Value>, Arc<RequestAuthority>) {
+        let (reply, receive) = mpsc::sync_channel(1);
+        let authority = Arc::new(RequestAuthority::default());
+        (
+            Request {
+                body,
+                deadline: Instant::now() + Duration::from_secs(10),
+                reply,
+                generation: app.live_control.as_ref().unwrap().current(),
+                authority: authority.clone(),
+            },
+            receive,
+            authority,
+        )
+    }
+
+    fn poll_until_reply(app: &mut PcbApp, ctx: &egui::Context, reply: &Receiver<Value>) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_remote_package_completion(ctx);
+            if let Ok(value) = reply.try_recv() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for deferred package completion");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Live package completion prepares off the editor thread for both Preview and Apply,
+    /// while rechecking revision, endpoint lease, cancellation, deadline and modal policy
+    /// immediately before atomic publication.
+    #[test]
+    fn deferred_package_completion_runs_off_editor_thread_and_rechecks_before_commit() {
+        let (mut app, ctx) = fixture();
+        let revision = app.session.revision();
+        let before = app.session.snapshot().unwrap();
+        let preview_body = json!({"method":"engine.execute","params":{"command":COMPLETE_PACKAGES,"inspect":false,"params":{
+            "scope":"project","dry_run":true,"expected_revision":revision}}});
+        assert!(app.defer_package_completion(&preview_body));
+        let (req, reply, _) = request(&app, preview_body);
+        app.start_remote_package_completion(&ctx, req, false);
+        assert!(app.remote_package_completion.busy());
+        let preview = poll_until_reply(&mut app, &ctx, &reply);
+        assert_eq!(preview["result"]["revision"], revision);
+        assert_eq!(preview["result"]["changes"].as_array().unwrap().len(), 1);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert!(!app.remote_package_completion.busy());
+
+        for mode in 0..7 {
+            let (mut app, ctx) = fixture();
+            let revision = app.session.revision();
+            let before = app.session.snapshot().unwrap();
+            let body = json!({"method":"engine.execute","params":{"command":COMPLETE_PACKAGES,"inspect":false,"params":{
+                "scope":"project","dry_run":false,"expected_revision":revision}}});
+            let (req, reply, authority) = request(&app, body.clone());
+            app.start_remote_package_completion(&ctx, req, false);
+            assert!(app.remote_package_completion.busy());
+            assert_eq!(app.session.revision(), revision);
+            match mode {
+                1 => {
+                    app.session.apply("project.rename", &json!({"name":"Concurrent MCP edit"})).unwrap();
+                }
+                2 => authority.cancel(),
+                3 => app.remote_package_completion.pending.as_mut().unwrap().request.deadline = Instant::now(),
+                4 => app.live_control = None,
+                5 => app.dialog = Dialog::About,
+                6 => {
+                    let (second_req, second_reply, _) = request(&app, body);
+                    app.start_remote_package_completion(&ctx, second_req, false);
+                    let busy = second_reply.try_recv().unwrap();
+                    assert_eq!(busy["code"], "busy");
+                }
+                _ => {}
+            }
+            let result = poll_until_reply(&mut app, &ctx, &reply);
+            if mode == 0 || mode == 6 {
+                assert_eq!(result["result"]["revision"], revision + 1, "{mode}: {result}");
+                assert_eq!(result["result"]["changes"].as_array().unwrap().len(), 1);
+                assert_eq!(app.session.revision(), revision + 1);
+                app.session.apply("edit.undo", &Value::Null).unwrap();
+                assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            } else {
+                let code = match mode {
+                    1 => "stale_revision",
+                    5 => "unavailable",
+                    _ => "cancelled",
+                };
+                assert_eq!(result["code"], code, "{mode}: {result}");
+                if mode != 1 {
+                    assert_eq!(app.session.revision(), revision);
+                    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+                }
+            }
+            assert!(!app.remote_package_completion.busy());
+        }
+    }
+
+    /// An oversized live package completion returns `cap_exceeded` before publication on Apply
+    /// and on dry runs, leaving revision, snapshot and Undo history unchanged.
+    #[test]
+    fn deferred_package_completion_refuses_oversized_apply_and_dry_run_before_commit() {
+        let (mut app, ctx) = fixture();
+        let before_rename = app.session.snapshot().unwrap();
+        app.session.apply("project.rename", &json!({"name":"Prior edit"})).unwrap();
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        app.remote_package_completion.reply_limit = Some(128);
+
+        for dry_run in [true, false] {
+            let body = json!({"method":"engine.execute","params":{"command":COMPLETE_PACKAGES,"inspect":false,"params":{
+                "scope":"project","dry_run":dry_run,"expected_revision":revision}}});
+            let (req, reply, _) = request(&app, body);
+            app.start_remote_package_completion(&ctx, req, false);
+            let answer = poll_until_reply(&mut app, &ctx, &reply);
+            assert_eq!(answer["code"], "cap_exceeded", "dry_run={dry_run}: {answer}");
+            assert!(answer["error"].as_str().unwrap().contains("16 MiB"), "{answer}");
+            assert_eq!(app.session.revision(), revision);
+            assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            assert!(!app.remote_package_completion.busy());
+        }
+
+        // Undo reverts the prior rename rather than a refused package completion.
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before_rename, &app.session.snapshot().unwrap()));
+        app.session.apply("edit.redo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        let redo_revision = app.session.revision();
+
+        app.remote_package_completion.reply_limit = None;
+        let apply_body = json!({"method":"engine.execute","params":{"command":COMPLETE_PACKAGES,"inspect":false,"params":{
+            "scope":"project","dry_run":false,"expected_revision":redo_revision}}});
+        let (req, reply, _) = request(&app, apply_body);
+        app.start_remote_package_completion(&ctx, req, false);
+        let answer = poll_until_reply(&mut app, &ctx, &reply);
+        assert_eq!(answer["result"]["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(answer["result"]["revision"], redo_revision + 1);
+        assert_eq!(app.session.revision(), redo_revision + 1);
+    }
+}

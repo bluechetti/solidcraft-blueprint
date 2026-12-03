@@ -1,0 +1,857 @@
+//! Hierarchy presentation submits the same revision-checked commands as MCP.
+
+use crate::{
+    Dialog, PcbApp, ViewInput,
+    editor_view::DocumentTarget,
+    schematic_canvas::{Camera, Click, Tool},
+};
+use egui::{Align2, FontId, Key, Painter, Pos2, Rect, Response, Stroke, Ui, Vec2};
+use pcbcraft_chrome::{MenuItem, Tokens, canvas_text, shell, theme};
+use pcbcraft_engine::{
+    Project, SheetTarget,
+    hierarchy::{self as engine, Direction, PinEdge},
+    schematic::{GRID_NM, PinOrientation, Point},
+};
+use serde_json::json;
+
+/// Canvas objects that own hierarchy commands, independently of component selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Sheet,
+    Label,
+}
+
+impl Kind {
+    pub(super) fn allowed(self, filters: crate::selection_filters::Filters) -> bool {
+        match self {
+            Self::Sheet => filters.sheets,
+            Self::Label => filters.labels,
+        }
+    }
+
+    pub(super) fn object_id(self, id: u64) -> String {
+        match self {
+            Self::Sheet => format!("sheet-symbol-{id}"),
+            Self::Label => format!("label-{id}"),
+        }
+    }
+
+    pub(super) fn exists(self, project: &Project, id: u64) -> bool {
+        match self {
+            Self::Sheet => project.sheet_symbols().iter().any(|sheet| sheet.id == id),
+            Self::Label => project.hierarchical_labels().iter().any(|label| label.id == id),
+        }
+    }
+}
+
+/// Actions captured by the canvas and validated by its owning view before execution.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Action {
+    Enter,
+    Edit,
+    Move,
+    Delete,
+}
+
+/// A corner keeps the opposite edges fixed during a sheet resize.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Corner {
+    left: bool,
+    top: bool,
+}
+
+/// One complete authored rectangle, submitted atomically after a valid gesture ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Geometry {
+    pub at: Point,
+    pub size: Point,
+}
+
+/// View-local pickup state retains the original grab point and immutable document geometry.
+#[derive(Clone, Debug)]
+pub(super) struct Drag {
+    pub block: engine::SheetSymbol,
+    start: Point,
+    size: Point,
+    pub corner: Option<Corner>,
+}
+
+impl Drag {
+    /// Snap pointer travel while retaining the initial offset. Resizing clamps at interface
+    /// clearance instead of flipping the rectangle through its opposite edges.
+    pub fn geometry(&self, project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Geometry {
+        let point = camera.snap(pointer, rect);
+        let Some(corner) = self.corner else {
+            return Geometry {
+                at: Point { x_nm: self.block.at.x_nm + point.x_nm - self.start.x_nm, y_nm: self.block.at.y_nm + point.y_nm - self.start.y_nm },
+                size: self.size,
+            };
+        };
+        let min = project.sheet_symbol_min_size(&self.block);
+        let right = self.block.at.x_nm + self.size.x_nm;
+        let bottom = self.block.at.y_nm + self.size.y_nm;
+        let x = if corner.left { point.x_nm.min(right - min.x_nm) } else { self.block.at.x_nm };
+        let y = if corner.top { point.y_nm.min(bottom - min.y_nm) } else { self.block.at.y_nm };
+        let right = if corner.left { right } else { point.x_nm.max(x + min.x_nm) };
+        let bottom = if corner.top { bottom } else { point.y_nm.max(y + min.y_nm) };
+        Geometry { at: Point { x_nm: x, y_nm: y }, size: Point { x_nm: right - x, y_nm: bottom - y } }
+    }
+
+    /// Use the engine's validated geometry for preview, retaining electrical endpoint identity.
+    pub fn preview(&self, project: &Project, geometry: Geometry) -> Option<Project> {
+        let address = format!("sheet-symbol-{}", self.block.id);
+        if self.corner.is_some() {
+            project.resized_sheet_symbol(&address, geometry.at, geometry.size).ok()
+        } else {
+            project.moved_hierarchy(&address, geometry.at).ok()
+        }
+    }
+}
+
+/// A modal interface edit retains its originating document/revision across native hosts.
+#[derive(Debug)]
+pub(super) struct Edit {
+    source: ViewInput,
+    sheet: SheetTarget,
+    kind: Kind,
+    id: Option<u64>,
+    at: Point,
+    name: String,
+    direction: Direction,
+    child: Option<SheetTarget>,
+    error: Option<String>,
+    focused: bool,
+}
+
+/// Present directions as UI labels while commands retain their stable enum spellings.
+pub(super) fn direction_name(direction: Direction) -> &'static str {
+    match direction {
+        Direction::Input => "Input",
+        Direction::Output => "Output",
+        Direction::Bidirectional => "Bidirectional",
+        Direction::TriState => "Tri-state",
+        Direction::Passive => "Passive",
+    }
+}
+
+// Hierarchy annotations use the same schematic grid units as ordinary net labels.
+const TITLE_GAP: f32 = 0.3;
+const PIN_LENGTH: f32 = 0.65;
+const PIN_TEXT_GAP: f32 = 0.3;
+
+fn show_text(step: f32) -> bool {
+    step >= theme::SCHEMATIC_MIN_GRID_SPACING
+}
+
+/// Paint native hierarchy geometry with shared chrome colors, metrics and typography.
+pub(super) fn paint(
+    painter: &Painter,
+    rect: Rect,
+    camera: &Camera,
+    project: &Project,
+    tool: Option<&Tool>,
+    pointer: Option<Pos2>,
+    selected: Option<(Kind, u64)>,
+) {
+    let tokens = Tokens::get();
+    let step = camera.unit_step();
+    let moving = match tool {
+        Some(Tool::Hierarchy { kind, id, offset, .. }) => Some((*kind, *id, pointer.map(|p| camera.snap(p + *offset, rect)))),
+        _ => None,
+    };
+    for block in project.sheet_symbols() {
+        let at = moving.filter(|(kind, id, _)| *kind == Kind::Sheet && *id == Some(block.id)).and_then(|(_, _, at)| at).unwrap_or(block.at);
+        let size = project.sheet_symbol_size(block);
+        let bounds = Rect::from_min_max(camera.screen(at, rect), camera.screen(Point { x_nm: at.x_nm + size.x_nm, y_nm: at.y_nm + size.y_nm }, rect));
+        let color = if selected == Some((Kind::Sheet, block.id)) { tokens.accent } else { tokens.text };
+        let stroke = Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color);
+        painter.rect_stroke(bounds, 0, stroke, egui::StrokeKind::Middle);
+        paint_title(painter, bounds, project.child_name(block), step, color);
+        for pin in project.sheet_pins(block) {
+            let point = Point { x_nm: pin.at.x_nm + at.x_nm - block.at.x_nm, y_nm: pin.at.y_nm + at.y_nm - block.at.y_nm };
+            let pos = camera.screen(point, rect);
+            let (inward, align, width) = match pin.edge {
+                PinEdge::Left => (Vec2::X, Align2::LEFT_CENTER, bounds.width() / 2. - step),
+                PinEdge::Right => (-Vec2::X, Align2::RIGHT_CENTER, bounds.width() / 2. - step),
+                PinEdge::Top | PinEdge::Bottom => {
+                    let (inward, left, right) = if pin.edge == PinEdge::Top {
+                        (Vec2::Y, Align2::LEFT_TOP, Align2::RIGHT_TOP)
+                    } else {
+                        (-Vec2::Y, Align2::LEFT_BOTTOM, Align2::RIGHT_BOTTOM)
+                    };
+                    let to_left = pos.x - bounds.left();
+                    let to_right = bounds.right() - pos.x;
+                    let (align, width) = if to_left > to_right { (right, to_left) } else { (left, to_right) };
+                    (inward, align, width)
+                }
+            };
+            painter.line_segment([pos, pos + inward * (step * PIN_LENGTH)], stroke);
+            if show_text(step) {
+                paint_bounded_text(
+                    painter,
+                    pos + inward * (step * (PIN_LENGTH + PIN_TEXT_GAP)),
+                    &pin.label.name,
+                    FontId::proportional(step * 0.8),
+                    tokens.text,
+                    width,
+                    align,
+                );
+            }
+        }
+        if (selected == Some((Kind::Sheet, block.id)) || pointer.is_some_and(|p| bounds.expand(theme::SCHEMATIC_HANDLE_HIT_RADIUS).contains(p)))
+            && matches!(tool, None | Some(Tool::SheetGesture { .. }))
+        {
+            for (pos, _) in corners(bounds) {
+                painter.rect(
+                    Rect::from_center_size(pos, Vec2::splat(2. * theme::SCHEMATIC_HANDLE_HALF_SIZE)),
+                    0,
+                    tokens.panel,
+                    Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent),
+                    egui::StrokeKind::Middle,
+                );
+            }
+        }
+    }
+    for label in project.hierarchical_labels() {
+        let at = moving.filter(|(kind, id, _)| *kind == Kind::Label && *id == Some(label.id)).and_then(|(_, _, at)| at).unwrap_or(label.at);
+        let color = if selected == Some((Kind::Label, label.id)) { tokens.accent } else { tokens.schematic_wire };
+        paint_label(painter, camera.screen(at, rect), &label.name, label.direction, label.orientation(), step, color);
+    }
+    if let Some((kind, None, Some(at))) = moving {
+        let pos = camera.screen(at, rect);
+        if kind == Kind::Sheet {
+            let far = camera.screen(Point { x_nm: at.x_nm + 16 * GRID_NM, y_nm: at.y_nm + 10 * GRID_NM }, rect);
+            painter.rect_stroke(
+                Rect::from_two_pos(pos, far),
+                0,
+                Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent),
+                egui::StrokeKind::Middle,
+            );
+        } else {
+            paint_label(painter, pos, "Label", Direction::Input, PinOrientation::Left, step, tokens.accent);
+        }
+    }
+}
+
+fn title_layout(painter: &Painter, bounds: Rect, name: &str, step: f32, color: egui::Color32) -> (Rect, std::sync::Arc<egui::Galley>) {
+    let at = bounds.left_top() - Vec2::Y * (step * TITLE_GAP);
+    let galley = canvas_text::layout_bounded(painter, name.to_owned(), FontId::proportional(step), color, bounds.width());
+    (Align2::LEFT_BOTTOM.anchor_size(at, galley.size()), galley)
+}
+
+pub(super) fn paint_title(painter: &Painter, bounds: Rect, name: &str, step: f32, color: egui::Color32) {
+    if show_text(step) {
+        let (text, galley) = title_layout(painter, bounds, name, step, color);
+        painter.galley(text.min, galley, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_bounded_text(painter: &Painter, at: Pos2, text: &str, font: FontId, color: egui::Color32, width: f32, align: Align2) {
+    if width > 0. {
+        let galley = canvas_text::layout_bounded(painter, text.to_owned(), font, color, width);
+        painter.galley(align.anchor_size(at, galley.size()).min, galley, color);
+    }
+}
+
+/// The extent of a selected sheet symbol or hierarchical label with its text: the symbol's box
+/// and title, or the label's marker and name. Text is hidden below a zoom threshold, so it is
+/// measured where it is drawn and scaled back; the extent therefore grows with the zoom and a
+/// view framed on it holds the text it shows. Nothing when the object is no longer on this sheet.
+pub(super) fn bounds(painter: &Painter, project: &Project, camera: &Camera, rect: Rect, kind: Kind, id: u64) -> Rect {
+    let step = camera.unit_step();
+    let shown = step.max(theme::SCHEMATIC_MIN_GRID_SPACING);
+    let scaled = |bounds: Rect, about: Pos2, by: f32| Rect::from_min_max(about + (bounds.min - about) * by, about + (bounds.max - about) * by);
+    let color = egui::Color32::PLACEHOLDER;
+    match kind {
+        Kind::Sheet => project.sheet_symbols().iter().find(|block| block.id == id).map(|block| {
+            let outline = block_rect(project, block, camera, rect);
+            let corner = outline.left_top();
+            let title = title_layout(painter, scaled(outline, corner, shown / step), project.child_name(block), shown, color).0;
+            outline.union(scaled(title, corner, step / shown))
+        }),
+        Kind::Label => project.hierarchical_labels().iter().find(|label| label.id == id).map(|label| {
+            let pos = camera.screen(label.at, rect);
+            let ink = label_ink(painter, pos, &label.name, label.direction, label.orientation(), shown, color);
+            let drawn = ink.text.map_or(Rect::NOTHING, |text| text.visual_bounding_rect()).union(Rect::from_points(&ink.outline));
+            scaled(drawn, pos, step / shown)
+        }),
+    }
+    .unwrap_or(Rect::NOTHING)
+}
+
+/// Derive the same screen rectangle for outlines, selection, title hit tests and handles.
+fn block_rect(project: &Project, block: &engine::SheetSymbol, camera: &Camera, rect: Rect) -> Rect {
+    let size = project.sheet_symbol_size(block);
+    Rect::from_min_max(camera.screen(block.at, rect), camera.screen(Point { x_nm: block.at.x_nm + size.x_nm, y_nm: block.at.y_nm + size.y_nm }, rect))
+}
+
+/// The visible title is part of the selectable sheet symbol.
+fn hits_sheet(painter: &Painter, bounds: Rect, name: &str, step: f32, pointer: Pos2, color: egui::Color32) -> bool {
+    bounds.contains(pointer)
+        || (show_text(step)
+            && pointer.y <= bounds.top()
+            && (bounds.left()..=bounds.right()).contains(&pointer.x)
+            && title_layout(painter, bounds, name, step, color).0.contains(pointer))
+}
+
+/// All four corners use the same geometry for drawing and pointer hit testing.
+fn corners(rect: Rect) -> [(Pos2, Corner); 4] {
+    [
+        (rect.left_top(), Corner { left: true, top: true }),
+        (rect.right_top(), Corner { left: false, top: true }),
+        (rect.left_bottom(), Corner { left: true, top: false }),
+        (rect.right_bottom(), Corner { left: false, top: false }),
+    ]
+}
+
+struct LabelInk {
+    outline: Vec<Pos2>,
+    text: Option<egui::epaint::TextShape>,
+}
+
+fn label_ink(
+    painter: &Painter,
+    pos: Pos2,
+    name: &str,
+    direction: Direction,
+    orientation: PinOrientation,
+    step: f32,
+    color: egui::Color32,
+) -> LabelInk {
+    let profile: &[(f32, f32)] = match direction {
+        Direction::Input => &[(0., 0.), (0.5, -0.5), (1., -0.5), (1., 0.5), (0.5, 0.5)],
+        Direction::Output => &[(0., -0.5), (0.5, -0.5), (1., 0.), (0.5, 0.5), (0., 0.5)],
+        Direction::Bidirectional | Direction::TriState => &[(0., 0.), (0.5, -0.5), (1., 0.), (0.5, 0.5)],
+        Direction::Passive => &[(0., -0.5), (1., -0.5), (1., 0.5), (0., 0.5)],
+    };
+    let (axis, align, rotation) = match orientation {
+        PinOrientation::Right => (Vec2::X, Align2::LEFT_CENTER, 0.),
+        PinOrientation::Left => (-Vec2::X, Align2::RIGHT_CENTER, 0.),
+        PinOrientation::Up => (-Vec2::Y, Align2::LEFT_CENTER, -std::f32::consts::FRAC_PI_2),
+        PinOrientation::Down => (Vec2::Y, Align2::RIGHT_CENTER, -std::f32::consts::FRAC_PI_2),
+    };
+    let across = egui::vec2(-axis.y, axis.x);
+    let outline = profile.iter().map(|&(x, y)| pos + (axis * x + across * y) * step).collect();
+    let text = show_text(step).then(|| {
+        let anchor = pos + axis * (step * 1.15);
+        let galley = canvas_text::layout_no_wrap(painter, name.to_owned(), FontId::proportional(step), color);
+        let bounds = align.anchor_size(anchor, galley.size());
+        egui::epaint::TextShape::new(bounds.min, galley, color).with_angle_and_anchor(rotation, align)
+    });
+    LabelInk { outline, text }
+}
+
+/// Draw the port profile from its electrical anchor and the name just beyond it.
+pub(super) fn paint_label(
+    painter: &Painter,
+    pos: Pos2,
+    name: &str,
+    direction: Direction,
+    orientation: PinOrientation,
+    step: f32,
+    color: egui::Color32,
+) {
+    let ink = label_ink(painter, pos, name, direction, orientation, step, color);
+    painter.add(egui::Shape::closed_line(ink.outline, Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color)));
+    if let Some(text) = ink.text {
+        painter.add(egui::Shape::Text(text));
+    }
+}
+
+/// Resolve an editor-local hierarchy hover for clipboard keys, using current view geometry and
+/// filters. The caller separately checks canvas input ownership and explicit selection priority.
+pub(super) fn clipboard_hover(project: &Project, camera: &Camera, ctx: &egui::Context, filters: crate::selection_filters::Filters) -> Option<String> {
+    let rect = camera.schematic_rect()?;
+    let pointer = ctx.input(|i| i.pointer.hover_pos())?;
+    if !rect.contains(pointer) {
+        return None;
+    }
+    hit(project, camera, ctx, rect, pointer, filters).map(|(kind, id, _)| kind.object_id(id))
+}
+
+/// Hit label text before block interiors; pin anchors retain wire-target priority on plain clicks.
+fn hit(
+    project: &Project,
+    camera: &Camera,
+    ctx: &egui::Context,
+    rect: Rect,
+    pointer: Pos2,
+    filters: crate::selection_filters::Filters,
+) -> Option<(Kind, u64, Point)> {
+    let step = camera.unit_step();
+    let painter = ctx.debug_painter();
+    let tokens = Tokens::get();
+    for label in project.hierarchical_labels().iter().rev().filter(|_| filters.labels) {
+        let pos = camera.screen(label.at, rect);
+        let ink = label_ink(&painter, pos, &label.name, label.direction, label.orientation(), step, tokens.schematic_wire);
+        let marker = Rect::from_points(&ink.outline).expand(theme::SCHEMATIC_PIN_HIT_RADIUS);
+        if marker.contains(pointer) || ink.text.is_some_and(|text| text.visual_bounding_rect().contains(pointer)) {
+            return Some((Kind::Label, label.id, label.at));
+        }
+    }
+    for block in project.sheet_symbols().iter().rev().filter(|_| filters.sheets) {
+        if hits_sheet(&painter, block_rect(project, block, camera, rect), project.child_name(block), step, pointer, tokens.text) {
+            return Some((Kind::Sheet, block.id, block.at));
+        }
+    }
+    None
+}
+
+/// Let a hovered hierarchy object handle its edit/delete shortcuts before an older component
+/// selection. The canvas repeats the hit test against current layout before issuing an action.
+pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, pointer: Pos2, filters: crate::selection_filters::Filters) -> bool {
+    camera.schematic_rect().is_some_and(|rect| rect.contains(pointer) && hit(project, camera, ctx, rect, pointer, filters).is_some())
+}
+
+/// Consume hierarchy placement, body/corner drags, shortcuts and menus before component selection.
+/// A nested result distinguishes an owned menu with no action from unrelated canvas input.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn input(
+    ui: &mut Ui,
+    response: &Response,
+    view: crate::editor_view::ViewId,
+    project: &Project,
+    camera: &Camera,
+    rect: Rect,
+    tool: Option<&Tool>,
+    enabled: bool,
+    selected: Option<(Kind, u64)>,
+    filters: crate::selection_filters::Filters,
+) -> Option<Option<Click>> {
+    if let Some(Tool::SheetGesture { drag, .. }) = tool {
+        let lost = ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
+        if lost || response.secondary_clicked() {
+            return Some(Some(Click::FinishSheetGesture(None)));
+        }
+        if ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
+            let geometry = ui
+                .input(|i| i.pointer.hover_pos())
+                .filter(|p| enabled && rect.contains(*p))
+                .map(|p| drag.geometry(project, camera, rect, p))
+                .filter(|g| drag.preview(project, *g).is_some());
+            return Some(Some(Click::FinishSheetGesture(geometry)));
+        }
+        return Some(None);
+    }
+    if let Some(Tool::Hierarchy { offset, .. }) = tool {
+        if !enabled {
+            return Some(None);
+        }
+        let point = response.hover_pos().map(|p| camera.snap(p + *offset, rect));
+        response.clone().on_hover_cursor(egui::CursorIcon::Crosshair);
+        return Some(
+            point
+                .filter(|p| {
+                    (-pcbcraft_engine::schematic::MAX_CENTER_NM..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&p.x_nm)
+                        && (-pcbcraft_engine::schematic::MAX_CENTER_NM..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&p.y_nm)
+                })
+                .filter(|_| response.clicked())
+                .map(Click::HierarchyPlace),
+        );
+    }
+    if tool.is_some() {
+        return None;
+    }
+    if enabled
+        && filters.sheets
+        && response.drag_started_by(egui::PointerButton::Primary)
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+    {
+        for block in project.sheet_symbols().iter().rev() {
+            let bounds = block_rect(project, block, camera, rect);
+            let corner = corners(bounds)
+                .into_iter()
+                .find(|(pos, _)| pos.distance_sq(origin) <= theme::SCHEMATIC_HANDLE_HIT_RADIUS.powi(2))
+                .map(|(_, corner)| corner);
+            let pin = project.sheet_pins(block).any(|pin| camera.screen(pin.at, rect).distance_sq(origin) <= theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2));
+            if corner.is_some()
+                || (!pin && hits_sheet(ui.painter(), bounds, project.child_name(block), camera.unit_step(), origin, Tokens::get().text))
+            {
+                let drag = Drag { block: block.clone(), start: camera.snap(origin, rect), size: project.sheet_symbol_size(block), corner };
+                return Some(Some(Click::GrabSheetGesture(Box::new(drag))));
+            }
+        }
+    }
+    if enabled && let Some(pointer) = response.hover_pos() {
+        for block in project.sheet_symbols() {
+            for pin in project.sheet_pins(block) {
+                if camera.screen(pin.at, rect).distance_sq(pointer) <= theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2) {
+                    response.clone().on_hover_text(format!("{} · {}", pin.label.name, direction_name(pin.label.direction)));
+                }
+            }
+        }
+    }
+    let menu_id = response.id.with("hierarchy_target");
+    if response.secondary_clicked() {
+        let target = response.interact_pointer_pos().and_then(|p| hit(project, camera, ui.ctx(), rect, p, filters));
+        ui.data_mut(|data| match target {
+            Some(value) => {
+                data.insert_temp(menu_id, value);
+            }
+            None => data.remove::<(Kind, u64, Point)>(menu_id),
+        });
+    }
+    if (enabled || response.context_menu_opened())
+        && let Some((kind, id, _)) = ui.data(|data| data.get_temp::<(Kind, u64, Point)>(menu_id))
+        && kind.allowed(filters)
+        && let Some(menu) =
+            pcbcraft_chrome::menu::named_context(response, format!("canvas_menu:{}:schematic:hierarchy:{}", view.0, kind.object_id(id)), |ui| {
+                let rows = if kind == Kind::Sheet {
+                    vec![
+                        ("Enter Sheet", "", Action::Enter),
+                        ("Rename Sheet…", "E", Action::Edit),
+                        ("Move", "M", Action::Move),
+                        ("Remove Sheet Symbol", "Del", Action::Delete),
+                    ]
+                } else {
+                    vec![("Properties…", "E", Action::Edit), ("Move", "M", Action::Move), ("Delete Hierarchical Label", "Del", Action::Delete)]
+                };
+                if let Some(action) = rows
+                    .into_iter()
+                    .find_map(|(name, key, action)| MenuItem::new(name).shortcut(key).show(ui).then_some(Click::HierarchyAction(kind, id, action)))
+                {
+                    return Some(action);
+                }
+                pcbcraft_chrome::menu::separator(ui);
+                [
+                    ("Copy", "Ctrl+C", crate::schematic_canvas::ToolAction::Copy),
+                    ("Cut", "Ctrl+X", crate::schematic_canvas::ToolAction::Cut),
+                    ("Duplicate", "Ctrl+D", crate::schematic_canvas::ToolAction::Duplicate),
+                ]
+                .into_iter()
+                .find_map(|(label, key, action)| {
+                    MenuItem::new(label).shortcut(key).show(ui).then(|| Click::HierarchyClipboard(kind, id, action, ui.ctx().clone()))
+                })
+            })
+    {
+        return Some(menu.inner);
+    }
+    if !enabled || ui.ctx().egui_wants_keyboard_input() {
+        return None;
+    }
+    if let Some(pointer) = response.hover_pos().filter(|_| filters.sheets) {
+        let corner = project
+            .sheet_symbols()
+            .iter()
+            .rev()
+            .flat_map(|block| corners(block_rect(project, block, camera, rect)))
+            .find(|(pos, _)| pos.distance_sq(pointer) <= theme::SCHEMATIC_HANDLE_HIT_RADIUS.powi(2));
+        if let Some((_, corner)) = corner {
+            ui.ctx().set_cursor_icon(if corner.left == corner.top { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw });
+        }
+    }
+    let hovered = response.hover_pos().and_then(|p| hit(project, camera, ui.ctx(), rect, p, filters));
+    let (kind, id) =
+        hovered.map(|(kind, id, _)| (kind, id)).or_else(|| selected.filter(|(kind, id)| kind.allowed(filters) && kind.exists(project, *id)))?;
+    let action = if hovered.is_some() && kind == Kind::Sheet && response.double_clicked() {
+        Some(Action::Enter)
+    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::E)) {
+        Some(Action::Edit)
+    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::M)) {
+        Some(Action::Move)
+    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Delete) || i.consume_key(egui::Modifiers::NONE, Key::Backspace)) {
+        Some(Action::Delete)
+    } else {
+        None
+    };
+    if let Some(action) = action {
+        return Some(Some(Click::HierarchyAction(kind, id, action)));
+    }
+    if let Some((kind, id, _)) = hovered
+        && response.clicked()
+        && let Some(pointer) = response.hover_pos()
+    {
+        let hits_anchor = |at| camera.screen(at, rect).distance_sq(pointer) <= theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2);
+        let wiring_target = match kind {
+            Kind::Label => project.endpoint_position(pcbcraft_engine::schematic::WireEndpoint::Label(id)).is_some_and(hits_anchor),
+            Kind::Sheet => project
+                .sheet_symbols()
+                .iter()
+                .find(|block| block.id == id)
+                .is_some_and(|block| project.sheet_pins(block).any(|pin| hits_anchor(pin.at))),
+        };
+        if !wiring_target {
+            return Some(Some(Click::SelectHierarchy(kind, id)));
+        }
+    }
+    None
+}
+
+impl PcbApp {
+    /// Begin a revision-bound placement only for an available schematic document.
+    pub(super) fn begin_hierarchy(&mut self, kind: Kind) {
+        if self.views.active.snapshot(&self.session).is_none() {
+            return;
+        }
+        self.views.active.schematic.tool = Some(Tool::Hierarchy { kind, id: None, offset: Vec2::ZERO, revision: self.session.revision() });
+    }
+
+    /// Navigate the originating pane; each view keeps its own sheet and camera.
+    pub(super) fn leave_sheet(&mut self) {
+        let Some(project) = self.views.active.snapshot(&self.session) else {
+            return;
+        };
+        if let Some(parent) = project.parent_sheet(project.sheet_target()) {
+            self.views.open_document(self.views.active.id(), DocumentTarget::Sheet(parent), &self.session);
+        }
+    }
+
+    /// Handle a captured object action after the canvas owner has rejected stale input.
+    pub(super) fn hierarchy_action(&mut self, source: ViewInput, kind: Kind, id: u64, action: Action) {
+        let Some(project) = self.views.active.snapshot(&self.session) else {
+            return;
+        };
+        let at = match kind {
+            Kind::Sheet => project.sheet_symbols().iter().find(|s| s.id == id).map(|s| s.at),
+            Kind::Label => project.hierarchical_labels().iter().find(|l| l.id == id).map(|l| l.at),
+        };
+        let Some(at) = at else {
+            return;
+        };
+        match action {
+            Action::Enter => {
+                if let Some(child) = project.child_sheet(id) {
+                    self.views.open_document(source.view(), DocumentTarget::Sheet(child), &self.session);
+                }
+            }
+            Action::Edit => {
+                if kind == Kind::Sheet {
+                    if let Some(child) = project.child_sheet(id) {
+                        self.begin_sheet_edit(source.view(), pcbcraft_engine::sheets::RENAME_SHEET, Some(child));
+                    }
+                } else {
+                    self.begin_hierarchy_edit(source, kind, Some(id), at);
+                }
+            }
+            Action::Move => {
+                self.views.active.schematic.tool = Some(Tool::Hierarchy { kind, id: Some(id), offset: Vec2::ZERO, revision: source.revision });
+            }
+            Action::Delete => {
+                self.run(
+                    if kind == Kind::Sheet { engine::REMOVE_SHEET } else { engine::DELETE_LABEL },
+                    &json!({"id":format!("{}-{id}",if kind==Kind::Sheet{"sheet-symbol"}else{"label"}),"expected_revision":source.revision}),
+                );
+            }
+        }
+    }
+
+    /// Move uses explicit object identity; creation opens a form before any project mutation.
+    pub(super) fn hierarchy_place(&mut self, source: ViewInput, kind: Kind, id: Option<u64>, at: Point) {
+        self.views.active.schematic.tool = None;
+        let Some(id) = id else {
+            self.begin_hierarchy_edit(source, kind, None, at);
+            return;
+        };
+        let Some(project) = self.views.active.snapshot(&self.session) else {
+            return;
+        };
+        let mut params = json!({"id":format!("{}-{id}",if kind==Kind::Sheet{"sheet-symbol"}else{"label"}),"x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":source.revision});
+        if kind == Kind::Label {
+            let Some(label) = project.hierarchical_labels().iter().find(|l| l.id == id) else {
+                return;
+            };
+            params["name"] = json!(label.name);
+            params["direction"] = json!(label.direction);
+        }
+        self.run(if kind == Kind::Sheet { engine::MOVE_SHEET } else { engine::EDIT_LABEL }, &params);
+    }
+
+    /// Capture label properties or a new/existing child choice without mutating authored data.
+    /// New child names skip existing sheet names case-insensitively, including after deletion.
+    fn begin_hierarchy_edit(&mut self, source: ViewInput, kind: Kind, id: Option<u64>, at: Point) {
+        let Some(project) = self.views.active.snapshot(&self.session) else {
+            return;
+        };
+        let label = id.and_then(|id| project.hierarchical_labels().iter().find(|l| l.id == id));
+        let name = label.map_or_else(
+            || {
+                if kind != Kind::Sheet {
+                    return "SIGNAL".into();
+                }
+                let mut number = project.sheets().len() + 1;
+                while project.sheets().any(|sheet| sheet.name.eq_ignore_ascii_case(&format!("Sheet {number}"))) {
+                    number += 1;
+                }
+                format!("Sheet {number}")
+            },
+            |l| l.name.clone(),
+        );
+        self.dialog = Dialog::Hierarchy(Edit {
+            source,
+            sheet: project.sheet_target(),
+            kind,
+            id,
+            at,
+            name,
+            direction: label.map_or(Direction::Input, |l| l.direction),
+            child: None,
+            error: None,
+            focused: false,
+        });
+    }
+
+    /// Stale forms close without edits; validation errors remain editable. New child creation
+    /// and placement commit through one engine command and therefore one project undo step.
+    pub(super) fn hierarchy_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
+        use pcbcraft_chrome::{automation, controls};
+
+        let Some(project) = self.session.snapshot() else {
+            return;
+        };
+        let object = edit.id.map_or_else(|| "new".into(), |id| edit.kind.object_id(id));
+        let kind = if edit.kind == Kind::Sheet { "sheet" } else { "label" };
+        let scope = format!("hierarchy:{}:{}:{kind}:{object}", edit.source.view().0, edit.sheet.id());
+        let mut submit = false;
+        let mut cancel = false;
+        let closing =
+            shell::dialog(ctx, "hierarchy_dialog", if edit.kind == Kind::Sheet { "Hierarchical Sheet" } else { "Hierarchical Label" }, |ui| {
+                if edit.kind == Kind::Sheet {
+                    let response = controls::Choice::from_label("Child sheet")
+                        .selected_text(edit.child.and_then(|t| project.sheets().find(|s| s.target == t).map(|s| s.name)).unwrap_or("New sheet"))
+                        .show_ui(ui, |ui| {
+                            let response = ui.selectable_value(&mut edit.child, None, "New sheet");
+                            automation::publish(ui, &response, format!("{scope}:child:new"));
+                            for sheet in project.sheets().filter(|s| s.target != edit.sheet && project.parent_sheet(s.target).is_none()) {
+                                // Cycles are also checked by the engine when the form is submitted.
+                                let response = ui.selectable_value(&mut edit.child, Some(sheet.target), sheet.name);
+                                automation::publish(ui, &response, format!("{scope}:child:{}", sheet.target.id()));
+                            }
+                        });
+                    automation::publish(ui, &response.response, format!("{scope}:child"));
+                }
+                if edit.child.is_none() {
+                    let label = ui.label("Name");
+                    let field = ui.add(egui::TextEdit::singleline(&mut edit.name).desired_width(f32::INFINITY)).labelled_by(label.id);
+                    automation::publish(ui, &field, format!("{scope}:name"));
+                    if !edit.focused {
+                        field.request_focus();
+                        edit.focused = true;
+                    }
+                    submit = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                }
+                if edit.kind == Kind::Label {
+                    let response = controls::Choice::from_label("Direction").selected_text(direction_name(edit.direction)).show_ui(ui, |ui| {
+                        for direction in Direction::ALL {
+                            let response = ui.selectable_value(&mut edit.direction, direction, direction_name(direction));
+                            automation::publish(ui, &response, format!("{scope}:direction:{}", direction.as_str()));
+                        }
+                    });
+                    automation::publish(ui, &response.response, format!("{scope}:direction"));
+                }
+                if let Some(error) = &edit.error {
+                    ui.label(shell::error(error));
+                }
+                ui.horizontal(|ui| {
+                    submit |= controls::named_button(ui, true, "OK", format!("{scope}:ok")).clicked();
+                    cancel = controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked();
+                });
+            });
+        if submit {
+            if !self.views.view(edit.source.view()).is_some_and(|v| v.control_input(&self.session) == Some(edit.source)) {
+                self.message = Some("View or project changed; reopen the hierarchy action to continue.".into());
+                return;
+            }
+            let command = if edit.kind == Kind::Sheet {
+                if edit.child.is_some() { engine::PLACE_SHEET } else { engine::CREATE_CHILD }
+            } else if edit.id.is_some() {
+                engine::EDIT_LABEL
+            } else {
+                engine::ADD_LABEL
+            };
+            let mut params = json!({"sheet":edit.sheet.id(),"x_nm":edit.at.x_nm,"y_nm":edit.at.y_nm,"expected_revision":edit.source.revision});
+            if edit.kind == Kind::Label {
+                params["direction"] = json!(edit.direction);
+            }
+            if let Some(child) = edit.child {
+                params["child"] = json!(child.id());
+            } else {
+                params["name"] = json!(edit.name);
+            }
+            if let Some(id) = edit.id {
+                params["id"] = json!(format!("label-{id}"));
+            }
+            match self.session.apply(command, &params) {
+                Ok(_) => {
+                    self.views.sync(&self.session);
+                    self.message = None;
+                    self.file_notice = None;
+                    self.repaint_editors(ctx);
+                }
+                Err(error) => {
+                    edit.error = Some(error.to_string());
+                    self.dialog = Dialog::Hierarchy(edit);
+                }
+            }
+        } else if !(closing || cancel) {
+            self.dialog = Dialog::Hierarchy(edit);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directional_ports_keep_the_wire_anchor_and_point_beyond_it() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let at = Pos2::new(100., 100.);
+            let color = egui::Color32::WHITE;
+            let output = label_ink(ui.painter(), at, "Fan Power", Direction::Output, PinOrientation::Right, 10., color);
+            assert!(output.outline.contains(&(at + Vec2::X * 10.)));
+            assert_eq!(Rect::from_points(&output.outline).left(), at.x);
+            assert!(output.text.unwrap().visual_bounding_rect().left() > at.x + 10.);
+            let input = label_ink(ui.painter(), at, "Signal", Direction::Input, PinOrientation::Down, 10., color);
+            assert_eq!(input.outline[0], at);
+            assert!(input.outline.iter().skip(1).all(|point| point.y > at.y));
+            assert!(input.text.unwrap().visual_bounding_rect().top() > at.y + 10.);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn hierarchy_text_tracks_grid_scale_and_disappears_at_overview() {
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        let steps = [4., 8., 24.];
+        let views = steps.map(|step| {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let origin = Pos2::new(400., 200.);
+                let bounds = Rect::from_min_size(origin, egui::vec2(16., 10.) * step);
+                let color = egui::Color32::WHITE;
+                paint_title(ui.painter(), bounds, "Fan Control", step, color);
+                paint_label(ui.painter(), origin + Vec2::Y * (20. * step), "Fan Power Select", Direction::Input, PinOrientation::Left, step, color);
+                if show_text(step) {
+                    paint_bounded_text(
+                        ui.painter(),
+                        bounds.left_center(),
+                        "Fan Power Select",
+                        FontId::proportional(step * 0.8),
+                        color,
+                        bounds.width() / 2. - step,
+                        Align2::LEFT_CENTER,
+                    );
+                }
+                assert_eq!(hits_sheet(ui.painter(), bounds, "Fan Control", step, origin - Vec2::Y * step, color), show_text(step));
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => Some((text.galley.size() / step, text.galley.elided)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        assert!(views[0].is_empty());
+        assert_eq!(views[1].len(), 3);
+        assert_eq!(views[2].len(), 3);
+        for ((small, small_elided), (large, large_elided)) in views[1].iter().zip(&views[2]) {
+            assert!((*small - *large).length() < 0.001);
+            assert!(!small_elided && !large_elided);
+        }
+    }
+}
