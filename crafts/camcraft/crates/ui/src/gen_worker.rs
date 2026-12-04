@@ -144,6 +144,11 @@ impl State {
     /// Generate `name`: on the worker when background generation is on,
     /// else here and now.
     pub(crate) fn generate_now_or_queue(&mut self, name: String) {
+        // BluePrint Edition: a pick the design's update broke blocks its operation, named.
+        if let Some(why) = self.link_refusal(Some(&name)) {
+            self.refuse(ErrorScope::Operation, format!("{name} not generated - {why}"));
+            return;
+        }
         if self.gen_jobs.background {
             self.gen_jobs.queue.push_back(name);
             self.start_next_generation();

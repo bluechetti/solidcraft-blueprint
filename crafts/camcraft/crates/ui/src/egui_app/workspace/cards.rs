@@ -128,6 +128,61 @@ pub(super) fn show<B: PaneBody + ?Sized>(ui: &mut egui::Ui, dock: &mut DockState
     ui.painter().set(slot, egui::Shape::Vec(shapes));
 }
 
+/// The host's look ([`super::Workspace::show_host`]): the viewport under everything, the
+/// browser card on the left, the other open panes' cards stacked on the right.
+pub(super) fn show_host<B: PaneBody + ?Sized>(ui: &mut egui::Ui, dock: &DockState<Tab>, body: &mut B) {
+    use crate::egui_app::host_look::{self, Part};
+    let full = ui.max_rect();
+    let open: Vec<Tab> = [Tab::Browser, Tab::Properties, Tab::Machines, Tab::AiChat, Tab::DebugInfo]
+        .into_iter()
+        .filter(|t| dock::is_open(dock, t))
+        .collect();
+    let left = open.contains(&Tab::Browser).then(|| {
+        Rect::from_min_size(full.min + egui::vec2(host_look::EDGE, host_look::EDGE), egui::vec2(host_look::BROWSER_W, full.height() - 2.0 * host_look::EDGE))
+    });
+    let right_tabs: Vec<Tab> = open.iter().filter(|t| **t != Tab::Browser).cloned().collect();
+    let right = (!right_tabs.is_empty()).then(|| {
+        Rect::from_min_size(
+            egui::pos2(full.right() - host_look::EDGE - host_look::PROPERTIES_W, full.top() + host_look::EDGE),
+            egui::vec2(host_look::PROPERTIES_W, full.height() - 2.0 * host_look::EDGE),
+        )
+    });
+    let clear = Rect::from_min_max(
+        egui::pos2(left.map_or(full.left(), |r| r.right()), full.top()),
+        egui::pos2(right.map_or(full.right(), |r| r.left()), full.bottom()),
+    );
+    host_look::set_clear(Some(clear));
+    // The viewport first: the cards draw over it and take the pointer where they are.
+    let mut view = ui.new_child(egui::UiBuilder::new().id_salt("cam_host_viewport").max_rect(full));
+    body.draw(&mut view, &Tab::Viewport);
+    let card = |ui: &mut egui::Ui, max: Rect, tab: &Tab, body: &mut B| -> Rect {
+        let count = body.host_count(tab);
+        let menu = body.host_menu(None, tab);
+        let id = tab.title().to_lowercase();
+        host_look::card(ui, max, &id, tab.title(), &count, menu, &mut |ui, part| match part {
+            Part::Menu => {
+                body.host_menu(Some(ui), tab);
+            }
+            Part::Body => body.draw(ui, tab),
+        })
+    };
+    let mut rects = Vec::new();
+    if let Some(max) = left {
+        rects.push(card(ui, max, &Tab::Browser, body));
+    }
+    if let Some(mut max) = right {
+        for tab in &right_tabs {
+            let used = card(ui, max, tab, body);
+            rects.push(used);
+            max.min.y = used.bottom() + CARD_GAP;
+            if max.height() < 80.0 {
+                break;
+            }
+        }
+    }
+    host_look::set_cards(rects);
+}
+
 /// The tab bar height of the card style, for the fold chips.
 pub(super) fn tab_bar_height(ui: &egui::Ui, pal: &Tokens) -> f32 {
     card_style(ui.style().as_ref(), pal).tab_bar.height

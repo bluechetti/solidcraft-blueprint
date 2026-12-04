@@ -77,7 +77,7 @@ pub(crate) fn set_host_chrome(on: bool) {
     HOST_CHROME.with(|h| h.set(on));
 }
 
-fn host_chrome() -> bool {
+pub(crate) fn host_chrome() -> bool {
     HOST_CHROME.with(std::cell::Cell::get)
 }
 
@@ -102,8 +102,11 @@ pub(crate) fn shell_layout(
     // clone and an equality test; the parse and the style swap happen
     // only on the change edge, before `current()` is read below.
     state.sync_theme(ui.ctx());
-    // #5268: the kit's widget registry holds one frame (no growth).
-    super::layout::kit_frame_start();
+    // #5268: the kit's widget registry holds one frame (no growth). A host app starts the
+    // frame itself: clearing here would drop what it published before CamCraft drew.
+    if !host_chrome() {
+        super::layout::kit_frame_start();
+    }
     // Ephemeral hover clears every frame before anything recomputes it (the
     // imgui App::draw law); the viewport's update_hover and the property-page
     // chip hovers then own it until the pointer moves on.
@@ -174,14 +177,20 @@ pub(crate) fn shell_layout(
         if dock.hold_folds(&mut state.pane_folds) {
             ui.ctx().request_repaint();
         }
-        // #5228: the panes draw as cards over the view, through the seam.
-        dock.show(ui, &pal, &mut ShellTabs {
+        let mut tabs = ShellTabs {
             state: &mut *state,
             tex,
             icons,
             viewport_points,
             left_press,
-        });
+        };
+        if host_chrome() {
+            // BluePrint Edition: the host's own look (`host_look`).
+            dock.show_host(ui, &mut tabs);
+            return;
+        }
+        // #5228: the panes draw as cards over the view, through the seam.
+        dock.show(ui, &pal, &mut tabs);
         dock.chips(ui, state, &pal);
     });
     // A locate draft whose form the dock did not draw is dropped (#566).
@@ -296,6 +305,16 @@ impl PaneBody for ShellTabs<'_> {
             Tab::AiChat => super::ai_chat::draw(ui, self.state),
             Tab::DebugInfo => super::debug_info::draw(ui, self.state),
         }
+    }
+
+    fn host_menu(&mut self, ui: Option<&mut egui::Ui>, tab: &Tab) -> bool {
+        if *tab != Tab::Browser {
+            return false;
+        }
+        if let Some(ui) = ui {
+            panes::browser_menu(ui, self.state);
+        }
+        true
     }
 }
 
@@ -466,13 +485,16 @@ fn viewport_panel(
     // A press on it (Cancel) is the overlay's, never a viewport pick.
     let overlay = super::gen_overlay::paint(ui, resp.rect, state, &pal);
     let over_overlay = overlay.is_some_and(|r| ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p)));
-    let hot = resp.hovered() && !over_overlay;
+    let over_card = host_chrome() && ui.input(|i| i.pointer.hover_pos()).is_some_and(super::host_look::over_card);
+    let hot = resp.hovered() && !over_overlay && !over_card;
     state.viewport_hot = hot;
     let (rw, rh) = (rx1 - rx0, ry1 - ry0);
     // The M1.5 corner furniture, laid out from the pane rect alone: the
     // pointer law consults it before it arms any gesture, the overlay
     // pass draws it last, and both calls see the same rects.
-    let mut hud = viewcube::Hud::with_controls(resp.rect, state.move_handles || state.rotate_handles);
+    let host = host_chrome();
+    let mut hud = if host { None } else { viewcube::Hud::with_controls(resp.rect, state.move_handles || state.rotate_handles) };
+    let host_furniture = host.then(|| super::host_look::Furniture::of(resp.rect));
 
     // One wheel notch must dolly by one line in both shells: egui bakes
     // `line_scroll_speed` pixels into smooth_scroll_delta, so undo it here
@@ -511,7 +533,7 @@ fn viewport_panel(
     // no press to release and the motion pass sees nothing to promote -
     // the whole gesture is absorbed, exactly like a ribbon button's.
     if hot && let Some(p) = pos {
-        let over_hud = hud.as_ref().is_some_and(|h| h.contains(p));
+        let over_hud = hud.as_ref().is_some_and(|h| h.contains(p)) || host_furniture.is_some_and(|f| f.contains(p));
         if let Some(h) = &hud
             && over_hud
             && left_pressed
@@ -954,6 +976,10 @@ fn viewport_panel(
             }
             super::display_menu::draw(ui, state, h.nav_rect(viewcube::Nav::Display), resp.rect);
         }
+    }
+    if host {
+        let hp = if state.drag.is_none() { pos.filter(|_| hot) } else { None };
+        super::host_look::draw(ui, state, resp.rect, hp);
     }
     // The furniture asks for the pointer's hand, not the crosshair.
     if hot && hud.as_ref().is_some_and(|h| pos.is_some_and(|p| h.nav_or_cube_contains(p))) {

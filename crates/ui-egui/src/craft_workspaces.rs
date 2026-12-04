@@ -89,6 +89,9 @@ pub(crate) struct State {
     pub(crate) hosts: hosts::Hosts,
     /// The live link from Design to Simulate (`crate::craft_link`).
     pub(crate) link: crate::craft_link::State,
+    /// The live link from Design to Manufacture (`crate::cam_link`).
+    #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+    pub(crate) cam: crate::cam_link::State,
     /// Which design owns the Crafts' work, kept in its file (`crate::craft_keep`).
     pub(crate) keep: crate::craft_keep::State,
     /// SolidCraft's pages in place of the Crafts' start pages (`crate::craft_start`).
@@ -589,11 +592,17 @@ fn start_page(_app: &mut SolveApp, _ui: &mut egui::Ui, _craft: Craft) -> bool {
 /// at the top of `ui`. Returns the rest of the rect, for the Craft.
 #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
 fn link_strip(app: &mut SolveApp, ui: &mut egui::Ui, craft: Craft) -> Option<egui::Rect> {
-    if craft != Craft::Simulate {
-        return None;
+    match craft {
+        Craft::Simulate => {
+            crate::craft_link::tick(app);
+            Some(crate::craft_link::strip(app, ui))
+        }
+        Craft::Manufacture => {
+            crate::cam_link::tick(app);
+            Some(crate::cam_link::strip(app, ui))
+        }
+        Craft::Electronics => None,
     }
-    crate::craft_link::tick(app);
-    Some(crate::craft_link::strip(app, ui))
 }
 
 #[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
@@ -827,8 +836,8 @@ pub(crate) mod hosts {
         /// File menu rows, bar buttons, commands and modes picked for a Craft, run in order on
         /// its next frame.
         queued: Vec<(Craft, String)>,
-        /// A body for Manufacture to machine (its name and an STL meshed from its B-rep), handed
-        /// over on Manufacture's next frame.
+        /// A body for Manufacture to machine (its name, and its B-rep and face names as
+        /// `crate::cam_link` hands them over), handed over on Manufacture's next frame.
         machine: Option<(String, Vec<u8>)>,
         /// Work a design kept for each Craft (`crate::craft_keep`), opened on its next frame.
         restore: [Option<String>; 3],
@@ -940,9 +949,20 @@ pub(crate) mod hosts {
             Ok(())
         }
 
-        /// Machine body `name` (`stl`, meshed from its B-rep) on Manufacture's next frame.
-        pub(crate) fn machine(&mut self, name: &str, stl: Vec<u8>) {
-            self.machine = Some((name.to_owned(), stl));
+        /// Machine body `name` on Manufacture's next frame: `bytes` are its B-rep and face names
+        /// as `crate::cam_link` hands them over.
+        pub(crate) fn machine(&mut self, name: &str, bytes: Vec<u8>) {
+            self.machine = Some((name.to_owned(), bytes));
+        }
+
+        /// A body waits to be handed to Manufacture.
+        pub(crate) fn machine_pending(&self) -> bool {
+            self.machine.is_some()
+        }
+
+        /// CamCraft's shell, once Manufacture is made.
+        pub(crate) fn manufacture_shell(&mut self) -> Option<&mut blueprint_crafts::cam::egui_app::EmbeddedShell> {
+            self.manufacture.as_mut().map(|m| &mut m.shell)
         }
 
         /// The Crafts with work their file does not hold.
@@ -1161,9 +1181,9 @@ pub(crate) mod hosts {
                             log::info!("Manufacture: {}", manufacture.shell.status());
                             ui.ctx().request_repaint();
                         }
-                        if let Some((name, stl)) = self.machine.take() {
-                            match manufacture.shell.host_import_model(&format!("{name}.stl"), &stl) {
-                                Ok(()) => log::info!("Manufacture: machining {name}"),
+                        if let Some((name, bytes)) = self.machine.take() {
+                            match manufacture.shell.host_link_model(&name, &bytes) {
+                                Ok(status) => log::info!("Manufacture: machining {name}: {status}"),
                                 Err(why) => log::warn!("Manufacture: {name} not taken: {why}"),
                             }
                             ui.ctx().request_repaint();

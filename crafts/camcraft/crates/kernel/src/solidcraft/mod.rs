@@ -131,11 +131,78 @@ fn json(bytes: &[u8], what: &str) -> Result<Value, KernelError> {
     serde_json::from_slice(bytes).map_err(|e| refused(format!("{what} is not valid JSON ({e})")))
 }
 
+/// The start of a body handed over in memory by a SolidCraft host (BluePrint Edition's live link
+/// to Manufacture): `LINK_MAGIC`, the header's length (u32, little-endian), the header (JSON:
+/// `{"design", "body", "faces": [{"name", "verified", "former"}]}`, one face for each record face
+/// in record order) and the body's native record (`SCBREP05`, `encode_native_body`).
+pub const LINK_MAGIC: &[u8; 8] = b"SCLINK01";
+
+/// A body a SolidCraft host handed over in memory ([`LINK_MAGIC`]): the same checks and the same
+/// solid as a `.sc` design's final body, with its face names from the header.
+fn import_link(k: &mut SolidcoreKernel, bytes: &[u8], stop: &CancelToken) -> Result<SolidcraftImport, KernelError> {
+    let rest = &bytes[LINK_MAGIC.len()..];
+    let len = rest
+        .get(..4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        .ok_or_else(|| refused("linked body: no header"))?;
+    let header = rest.get(4..4 + len).ok_or_else(|| refused("linked body: the header runs past the end"))?;
+    let header = json(header, "the linked body's header")?;
+    let body = &rest[4 + len..];
+    if !body.starts_with(solidcore_record::native::MAGIC) {
+        return Err(refused("linked body: not a solidcore B-rep record (SCBREP05)"));
+    }
+    let saved = solidcore_record::native::decode(body).map_err(|e| refused(format!("the linked body does not decode: {e}")))?;
+    cache::check_vertices(&saved.solid)?;
+    if stop.is_cancelled() {
+        return Err(timed_out("decoding the linked body"));
+    }
+    let faces = header.get("faces").and_then(Value::as_array).cloned().unwrap_or_default();
+    let (names, names_note) = if faces.len() == saved.solid.faces.len() {
+        let names: Option<Vec<SourceName>> = faces
+            .iter()
+            .map(|f| {
+                let name = f.get("name")?.as_str()?;
+                (name.len() <= MAX_NAME_BYTES).then(|| SourceName {
+                    name: name.to_owned(),
+                    verified: f.get("verified").and_then(Value::as_bool).unwrap_or(false),
+                    former: f.get("former").and_then(Value::as_str).map(str::to_owned),
+                })
+            })
+            .collect();
+        match names {
+            Some(n) => (Some(n), None),
+            None => (None, Some("the linked body's face names do not read".to_owned())),
+        }
+    } else {
+        (None, Some(format!("the linked body has {} faces but {} names", saved.solid.faces.len(), faces.len())))
+    };
+    let text = |key: &str| header.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+    let solid = build_record(
+        k,
+        RecordSource::Solidcraft,
+        text("body"),
+        saved.solid,
+        Vec::new(),
+        crate::step_vertex_gap::VertexGapLimit::default(),
+    )
+    .map_err(|(stage, why)| {
+        if stop.is_cancelled() {
+            timed_out("building the linked body")
+        } else {
+            KernelError::InvalidResult { kernel: CACHE_KERNEL, op: OP, detail: format!("the linked body was refused at {stage}: {why}") }
+        }
+    })?;
+    Ok(SolidcraftImport { solid, design: text("design"), units: "mm".into(), app: "solidcraft".into(), names, names_note })
+}
+
 fn import_guarded(
     k: &mut SolidcoreKernel,
     bytes: &[u8],
     stop: &CancelToken,
 ) -> Result<SolidcraftImport, KernelError> {
+    if bytes.starts_with(LINK_MAGIC) {
+        return import_link(k, bytes, stop);
+    }
     let archive = zip::Archive::open(bytes).map_err(refused)?;
     let container = json(
         &archive

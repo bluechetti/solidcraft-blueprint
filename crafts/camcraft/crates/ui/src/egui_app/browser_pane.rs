@@ -22,47 +22,73 @@ use super::icons::IconSet;
 use super::painted;
 use super::theme::{Tokens, clamp};
 
+fn expand_all(state: &mut State) {
+    state.browser_expanded = [true; 3];
+    state.model_groups.expanded_model_groups = camcraft_app::model_group::groups(&state.world)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+}
+
+fn collapse_all(state: &mut State) {
+    state.browser_expanded = [false; 3];
+    state.model_groups.expanded_model_groups.clear();
+}
+
+/// The browser strip's gestures as a host card header's menu: the view switches, then
+/// Expand all and Collapse all.
+pub fn browser_menu(ui: &mut Ui, state: &mut State) {
+    view_menu(ui, state);
+    ui.separator();
+    if ui.button("Expand all").clicked() {
+        expand_all(state);
+        ui.close();
+    }
+    if ui.button("Collapse all").clicked() {
+        collapse_all(state);
+        ui.close();
+    }
+}
+
 /// The browser pane.
 pub fn browser(ui: &mut Ui, state: &mut State, pal: &Tokens, icons: Option<&IconSet>) {
     // One compact chrome row: the view
     // switches behind a door, and the two whole-tree gestures beside
     // it. The tree starts right under it instead of under five rows
-    // of checkboxes.
-    egui::Frame::NONE
-        .fill(pal.strip_fill())
-        .inner_margin(egui::Margin::symmetric(
-            clamp::range(pal.tree_pad_x, clamp::SPACING).round() as i8,
-            clamp::range(pal.tree_pad_y, clamp::SPACING).round() as i8,
-        ))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let _ = egui::containers::menu::MenuButton::new("View")
-                    .ui(ui, |ui| view_menu(ui, state));
-                ui.separator();
-                if ui
-                    .button("Expand all")
-                    .on_hover_text("Open the Setup, Models and Tools sections")
-                    .clicked()
-                {
-                    state.browser_expanded = [true; 3];
-                    state.model_groups.expanded_model_groups = camcraft_app::model_group::groups(&state.world)
-                        .into_iter()
-                        .map(|(key, _)| key)
-                        .collect();
-                }
-                if ui
-                    .button("Collapse all")
-                    .on_hover_text("Close the Setup, Models and Tools sections")
-                    .clicked()
-                {
-                    state.browser_expanded = [false; 3];
-                    state.model_groups.expanded_model_groups.clear();
-                }
+    // of checkboxes. A host's card has them in its header's menu
+    // (`browser_menu`) instead.
+    if !super::shell::host_chrome() {
+        egui::Frame::NONE
+            .fill(pal.strip_fill())
+            .inner_margin(egui::Margin::symmetric(
+                clamp::range(pal.tree_pad_x, clamp::SPACING).round() as i8,
+                clamp::range(pal.tree_pad_y, clamp::SPACING).round() as i8,
+            ))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let _ = egui::containers::menu::MenuButton::new("View")
+                        .ui(ui, |ui| view_menu(ui, state));
+                    ui.separator();
+                    if ui
+                        .button("Expand all")
+                        .on_hover_text("Open the Setup, Models and Tools sections")
+                        .clicked()
+                    {
+                        expand_all(state);
+                    }
+                    if ui
+                        .button("Collapse all")
+                        .on_hover_text("Close the Setup, Models and Tools sections")
+                        .clicked()
+                    {
+                        collapse_all(state);
+                    }
+                });
             });
-        });
-    ui.add_space(2.0);
-    ui.separator();
-    ui.add_space(2.0);
+        ui.add_space(2.0);
+        ui.separator();
+        ui.add_space(2.0);
+    }
     let (rows, leaves) = browser_rows(state);
     // The top button row can widen `ScrollArea`'s virtual width past the
     // visible pane; clamp to the clip edge so eye toggles stay unclipped and

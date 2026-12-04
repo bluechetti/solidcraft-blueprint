@@ -324,6 +324,7 @@ pub mod theme_files;
 // digest straight (the imgui panels' fold checks moved there at M-g), and
 // the view cube's pick law straight.
 pub(crate) mod viewcube;
+pub(crate) mod host_look;
 pub(crate) mod viewport_bar;
 pub(crate) mod display_menu;
 pub(crate) mod move_handles;

@@ -85,7 +85,7 @@ fn bodies(app: &SolveApp) -> Vec<String> {
 /// Hand body `name` to `craft`; a refusal is said in the status line.
 fn take(app: &mut SolveApp, craft: Craft, name: &str) {
     let result = match craft {
-        Craft::Manufacture => mesh(app, name).map(|bytes| app.craft_workspaces.hosts.machine(name, bytes)),
+        Craft::Manufacture => crate::cam_link::send(app, name).map(drop),
         Craft::Simulate => crate::craft_link::simulate(app, &json!({"body": name})).map(drop),
         Craft::Electronics => Ok(()),
     };
@@ -93,22 +93,6 @@ fn take(app: &mut SolveApp, craft: Craft, name: &str) {
         Ok(()) => crate::craft_keep::claim(app),
         Err(why) => app.set_status(why, true),
     }
-}
-
-/// Body `name` of the open design as a binary STL, meshed in memory from its B-rep.
-fn mesh(app: &SolveApp, name: &str) -> Result<Vec<u8>, String> {
-    let world = crate::open_meshing::session_world(&app.session);
-    let io = solidcraft_engine::io::export_with_parts_noted(
-        &world,
-        &[name.to_owned()],
-        &[],
-        solidcraft_engine::io::Format::StlBinary,
-        name,
-        &app.session.doc.metadata,
-        solidcraft_engine::io::MeshQuality::Fine,
-        None,
-    );
-    io.map(|(bytes, _)| bytes).map_err(|e| format!("{name}: {e}"))
 }
 
 /// The page: the Craft's icon, a title, what to do, a button for each body and each `runs`, and

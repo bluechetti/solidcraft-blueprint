@@ -236,7 +236,10 @@ pub fn tree(
             super::tree_disclosure::pick(ui, rr, row, ix, glyph_px, inset_x, indent, &mut hit);
         let painter = ui.painter();
         let is_header = row.depth == 0 && matches!(row.kind, Kind::Section | Kind::Parent(_));
-        if is_header && !row.selected {
+        // A host's browser (BluePrint Edition) has no banded section rows: its top rows are
+        // plain parents with a semibold title-case label, as SolidCraft's browser has them.
+        let host = super::shell::host_chrome();
+        if is_header && !row.selected && !host {
             painter.add(Shape::rect_filled(rr.shrink2(Vec2::new(0.0, 1.0)), 0.0, pal.ink_alt));
             if top > rect.top() + 0.5 {
                 painter.line_segment(
@@ -327,14 +330,20 @@ pub fn tree(
             wrap: TextWrapping::truncate_at_width(max_w),
             ..LayoutJob::default()
         };
-        job.append(
-            &row.label,
-            0.0,
-            TextFormat::simple(
-                FontId::proportional(font_row + if is_header { header_boost } else { 0.0 }),
-                label_ink,
-            ),
-        );
+        if host && is_header {
+            let mut chars = row.label.chars();
+            let title: String = chars.next().into_iter().chain(chars.flat_map(char::to_lowercase)).collect();
+            job.append(&title, 0.0, TextFormat::simple(solidcraft_ui_kit::type_face::semibold(font_row), label_ink));
+        } else {
+            job.append(
+                &row.label,
+                0.0,
+                TextFormat::simple(
+                    FontId::proportional(font_row + if is_header { header_boost } else { 0.0 }),
+                    label_ink,
+                ),
+            );
+        }
         if !row.suffix.is_empty() {
             job.append(
                 &row.suffix,

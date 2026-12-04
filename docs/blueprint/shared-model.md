@@ -1,7 +1,7 @@
-# The shared model: Design to Simulate (and next, Manufacture and Electronics)
+# The shared model: Design to Simulate and Manufacture (and next, Electronics)
 
-Status: built for Simulate (FieldCraft) in BluePrint Edition. Manufacture (CamCraft) and
-Electronics (PCBCraft) follow the same shape.
+Status: built for Simulate (FieldCraft) and Manufacture (CamCraft) in BluePrint Edition.
+Electronics (PCBCraft) follows the same shape.
 
 RFC 0001 (`docs/rfcs/0001-craft-bridge.md`) plans a bridge between separate apps through an
 exchange file. BluePrint Edition runs the Crafts in SolidCraft's own process, on the same kernel
@@ -120,10 +120,21 @@ The SolidCraft half is meant to be shared. Only the receiving end differs betwee
 - Each Craft implements the same contract: a `link_inbox` plus a `*.link` command that takes the
   bodies, re-resolves by the §4 table, stores `DesignLink`, reports outcomes and broken picks,
   and refuses its "run" step while picks are broken.
-- CamCraft (Manufacture): the run step is posting G-code. A broken pick keeps its old toolpath for
-  viewing and refuses to post (RFC §4). Toolpaths regenerate where FieldCraft re-meshes. CamCraft
-  has no embedded command layer yet (its UI doesn't build against ui-kit v0.54), so this waits on
-  that.
+- CamCraft (Manufacture), built (`crates/ui-egui/src/cam_link.rs`): taking a body to
+  Manufacture hands CamCraft the body's native record with each face's persistent name and
+  `exact` flag, in memory (`SCLINK01`, read by `camcraft_kernel::solidcraft`, the same path as a
+  `.sc` design's model cache). CamCraft meshes it with its machining mesher and keeps the names
+  beside the facets, so setup and operation face picks carry the SolidCraft name. The link (design
+  id, body name and feature, content hash, path hint) is held by the window. On a changed hash the
+  strip under Manufacture says **Design changed: update geometry** with **Update**, *Update
+  automatically*, and **Show in Design**; the browser badges the linked body. Update re-imports the
+  body onto the same model (one undo step, `UpdateModel::with_source_faces`): each pick follows
+  its face by name (`camcraft_geometry::source_follow`: exact, by geometry, split, merged), an
+  operation with a followed pick is marked for review before posting, and a pick that cannot
+  follow stays and is listed in the strip by operation and face name. Generate refuses that
+  operation (and Regenerate all), naming the picks, until the pick is made again. With nothing
+  broken, the stale toolpaths regenerate after the update. Not yet: the link isn't saved with
+  the CAM project, so a reopened design is linked again by taking the body once more.
 - PCBCraft (Electronics): two directions. The enclosure outline and mount points go Design to
   PCB the same way (sketch-level names instead of faces). The board comes back PCB to Design as a
   linked body, the way Insert Design links are made.

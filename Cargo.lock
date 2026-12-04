@@ -898,6 +898,7 @@ dependencies = [
 name = "blueprint-crafts"
 version = "0.54.0"
 dependencies = [
+ "camcraft-geometry",
  "camcraft-ui",
  "dutchman-solidcraft",
  "fieldcraft-engine",

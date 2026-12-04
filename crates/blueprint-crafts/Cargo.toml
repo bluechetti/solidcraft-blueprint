@@ -10,6 +10,9 @@ publish = false
 [dependencies]
 # CamCraft's interface (camcraft-ui), drawn in the Manufacture workspace by its embedded shell.
 camcraft-ui = { path = "../../crafts/camcraft/crates/ui" }
+# CamCraft's geometry: the live link from Design to Manufacture (crates/ui-egui/src/cam_link.rs)
+# hands it a body's B-rep and face names; its tests read them back as CamCraft does.
+camcraft-geometry = { path = "../../crafts/camcraft/crates/geometry" }
 pcbcraft-app = { path = "../../crafts/pcbcraft/crates/app" }
 fieldcraft-ui-egui = { path = "../../crafts/fieldcraft/crates/ui-egui" }
 # FieldCraft's engine, geometry, file and model crates: the live link from Design to Simulate

@@ -38,6 +38,14 @@ use super::theme::Tokens;
 /// pane that draws this frame, inside that pane's card.
 pub(crate) trait PaneBody {
     fn draw(&mut self, ui: &mut egui::Ui, tab: &Tab);
+    /// A host's card header for `tab`: its count ("2 setups"), empty for none.
+    fn host_count(&self, _tab: &Tab) -> String {
+        String::new()
+    }
+    /// A host's card header for `tab`: its "..." menu, when it has one (`None`: no menu).
+    fn host_menu(&mut self, _ui: Option<&mut egui::Ui>, _tab: &Tab) -> bool {
+        false
+    }
 }
 
 /// One pane of the main area as the last frame laid it out: its active
@@ -208,6 +216,13 @@ impl Workspace {
     /// `body`.
     pub(crate) fn show<B: PaneBody + ?Sized>(&mut self, ui: &mut egui::Ui, pal: &Tokens, body: &mut B) {
         cards::show(ui, &mut self.dock, pal, body);
+    }
+
+    /// Draw the workspace as a host app draws its own (BluePrint Edition): the viewport fills
+    /// `ui`, and the other open panes float over it as the host's panel cards, the browser on
+    /// the left and the rest on the right. No dock tabs, no dock seams.
+    pub(crate) fn show_host<B: PaneBody + ?Sized>(&mut self, ui: &mut egui::Ui, body: &mut B) {
+        cards::show_host(ui, &self.dock, body);
     }
 
     /// Draw the title chip of each folded side pane, after the panes drew.

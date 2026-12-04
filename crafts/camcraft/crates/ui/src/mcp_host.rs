@@ -41,6 +41,14 @@ pub fn pump(state: &mut State) {
 }
 
 fn answer_request(state: &mut State, request: camcraft_app::mcp::Request, track_ai_turn: bool) {
+    let reply = answer_line(state, request.line(), track_ai_turn);
+    request.answer(reply);
+}
+
+/// Answer one MCP line (JSON-RPC) on the window's own document and History, as an agent's
+/// call is: a host app's scripts reach CamCraft this way (BluePrint Edition's
+/// `manufacture.execute`). The wire answer; `None` for a notification.
+pub fn answer_line(state: &mut State, line: &str, track_ai_turn: bool) -> Option<String> {
     let before_entries = state.history.done_entry_ids();
     let before_groups = camcraft_app::model_group::groups(&state.world);
     let approved = if track_ai_turn {
@@ -62,7 +70,7 @@ fn answer_request(state: &mut State, request: camcraft_app::mcp::Request, track_
         &state.world,
         &mut state.history,
         state.project_path.as_deref(),
-        request.line(),
+        line,
         &options,
     );
     if track_ai_turn {
@@ -82,7 +90,7 @@ fn answer_request(state: &mut State, request: camcraft_app::mcp::Request, track_
     if let Some(stamp) = answer.doc_stamp.filter(|s| state.project_path.as_deref() == Some(s.path())) {
         state.save_guard.stamp = Some(stamp);
     }
-    request.answer(answer.reply);
+    answer.reply
 }
 
 /// The status strip's note while the server listens, so the user can

@@ -1,0 +1,7 @@
+{
+  "en": {
+    "ui.cam_link.broken_title": "Picks the design no longer has. Generate waits until each is picked again:",
+    "ui.cam_link.broken_row": "{operation}: {pick} ({why})",
+    "ui.cam_link.no_link": "Manufacture isn't linked to a design"
+  }
+}

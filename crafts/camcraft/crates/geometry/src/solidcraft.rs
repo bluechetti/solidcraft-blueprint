@@ -51,7 +51,7 @@ pub fn parse(data: &[u8], budget: usize, chord_cap: f64) -> Result<(Mesh, Vec<St
     let mut facets = Vec::new();
     crate::kernel_import::push_facets(&mesh, &mut facets).map_err(SolidcraftError::Refused)?;
     let mut notes: Vec<String> = mesh.report.notes.iter().map(|n| format!("Solidcraft: {n}")).collect();
-    if !design.design.is_empty() {
+    if !design.design.is_empty() && design.app != "solidcraft" {
         notes.insert(0, format!("Solidcraft design '{}': the cached final body only (no parameters or feature history)", design.design));
     }
     if let Some(note) = &design.names_note {

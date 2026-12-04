@@ -3909,7 +3909,7 @@ fn entry_row(
             status_tip: e.defect.as_ref(),
             // BluePrint Edition: a live study in Simulate takes this body.
             icon_badge: match &e.sel {
-                Some(Sel::Body { name }) if folder == "bodies" => crate::craft_link::badge(app, name),
+                Some(Sel::Body { name }) if folder == "bodies" => crate::craft_link::badge(app, name).or_else(|| cam_badge(app, name)),
                 _ => None,
             },
             ..Default::default()
@@ -4376,3 +4376,14 @@ mod section_browser_tests;
 #[cfg(test)]
 #[path = "browser_card_tests.rs"]
 mod card_tests;
+
+/// The badge of a body Manufacture is linked to (`crate::cam_link`).
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+fn cam_badge(app: &SolveApp, body: &str) -> Option<crate::ui_kit::IconBadge<'static>> {
+    crate::cam_link::badge(app, body)
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+fn cam_badge(_app: &SolveApp, _body: &str) -> Option<crate::ui_kit::IconBadge<'static>> {
+    None
+}

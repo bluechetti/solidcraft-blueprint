@@ -94,4 +94,4 @@ pub fn shortcuts(ui: &mut Ui, state: &mut State) {
 pub(crate) use super::browser_tree::kind_name;
 #[cfg(test)]
 pub(crate) use super::browser_tree::{Leaf, browser_rows, model_row_marks};
-pub use super::browser_pane::browser;
+pub use super::browser_pane::{browser, browser_menu};

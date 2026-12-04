@@ -1818,6 +1818,11 @@ pub struct State {
     /// the mouse button (#1198's tool-mode buttons). View state like
     /// `drag` - not undoable, never saved.
     pub nav_tool: Option<DragMode>,
+    /// BluePrint Edition's live link: the picks the host's last update could not follow by
+    /// SolidCraft name, each with its operation as the update left it. A pick stays broken
+    /// until its operation changes (picked again, edited) or goes; while any is broken,
+    /// Generate refuses and names them. Not saved.
+    pub host_link_broken: Vec<(camcraft_app::commands::update_model_follow::PickNote, OperationDef)>,
     /// #979: the live box-select rubber band (press point, current point),
     /// logical px. View state like `drag` - its release queues one command.
     pub pick_box: Option<[[f32; 2]; 2]>,
@@ -2482,6 +2487,7 @@ impl State {
             viewport_rect: ([0.0, 0.0], [0.0, 0.0]),
             drag: None,
             nav_tool: None,
+            host_link_broken: Vec::new(),
             pick_box: None,
             hover: None,
             hover_mesh: None,
@@ -2930,6 +2936,27 @@ impl State {
         }
         self.pending
             .push_back(CommandKind::GenerateOperation(name.to_string()));
+    }
+
+    /// The picks a host's update left broken that still are (`host_link_broken`): their
+    /// operations as the update left them.
+    pub fn link_broken(&mut self) -> Vec<camcraft_app::commands::update_model_follow::PickNote> {
+        let world = &self.world;
+        self.host_link_broken.retain(|(note, op)| {
+            model::find_by_name(world, &note.operation).and_then(|e| model::operation_of(world, &e)).is_some_and(|now| now == *op)
+        });
+        self.host_link_broken.iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    /// Why generating `op` (every operation: `None`) is refused while the link has broken
+    /// picks: each one named. `None` when nothing in the way is broken.
+    pub fn link_refusal(&mut self, op: Option<&str>) -> Option<String> {
+        let broken: Vec<_> = self.link_broken().into_iter().filter(|n| op.is_none_or(|o| n.operation == o)).collect();
+        if broken.is_empty() {
+            return None;
+        }
+        let each: Vec<String> = broken.iter().map(|n| format!("{} '{}' in {}", n.kind, n.names.join(", "), n.label)).collect();
+        Some(format!("the design changed and these picks are gone: {} - pick them again", each.join("; ")))
     }
 
     /// Arm the Drill page's "Detect holes" click: recognize against the
@@ -4109,6 +4136,10 @@ impl State {
                     self.refuse(ErrorScope::Operation, format!("toolpath not cleared: {err}"))
                 }
             },
+            CommandKind::RegenerateAll if self.link_refusal(None).is_some() => {
+                let why = self.link_refusal(None).unwrap_or_default();
+                self.refuse(ErrorScope::Operation, format!("nothing regenerated - {why}"));
+            }
             CommandKind::RegenerateAll => {
                 // Construction decides everything (validate early: each
                 // stale op's generator runs before anything is written),
@@ -4683,7 +4714,14 @@ impl State {
                         Ok(upd) => {
                             // #3915: with the picks that followed SolidCraft names.
                             let summary = upd.summary();
+                            let lost = upd.follow_report().lost.clone();
                             self.history.execute(&self.world, upd);
+                            self.host_link_broken.retain(|(n, _)| !lost.iter().any(|l| l.operation == n.operation && l.names == n.names));
+                            for note in lost {
+                                if let Some(op) = model::find_by_name(&self.world, &note.operation).and_then(|e| model::operation_of(&self.world, &e)) {
+                                    self.host_link_broken.push((note, op));
+                                }
+                            }
                             self.doc_version += 1;
                             self.note_recent_model(file.as_deref());
                             self.status = format!("{}{changed}", timed("updated", &format!(" ({summary})")));

@@ -92,7 +92,7 @@ pub(crate) fn badge(_app: &SolveApp, _body: &str) -> Option<crate::ui_kit::IconB
 }
 
 #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
-pub(crate) use live::{State, badge, execute, send, strip, tick};
+pub(crate) use live::{State, badge, ensure_id, execute, send, strip, tick};
 #[cfg(all(test, feature = "crafts", not(target_arch = "wasm32")))]
 pub(crate) use live::{answer_replace, remove_first, repick_first, update_now};
 
@@ -352,7 +352,7 @@ mod live {
     }
 
     /// The design's permanent id, made (one undo step) the first time a body of it is sent.
-    fn ensure_id(app: &mut SolveApp) -> Result<String, String> {
+    pub(crate) fn ensure_id(app: &mut SolveApp) -> Result<String, String> {
         if let Some(id) = design_id(&app.session) {
             return Ok(id);
         }

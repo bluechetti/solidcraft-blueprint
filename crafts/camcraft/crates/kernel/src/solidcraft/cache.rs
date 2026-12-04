@@ -54,7 +54,7 @@ fn list<'a>(v: &'a Value, key: &str, cap: usize) -> Result<&'a Vec<Value>, Kerne
 /// numbers, coordinates past 1e12 and tolerances outside (0, 1e3] itself;
 /// this is the reader's own, tighter coordinate bound (#1467), checked
 /// before the kernel builds anything.
-fn check_vertices(b: &solidcore_record::brep::Brep) -> Result<(), KernelError> {
+pub(crate) fn check_vertices(b: &solidcore_record::brep::Brep) -> Result<(), KernelError> {
     for (i, v) in b.vertices.iter().enumerate() {
         if let Some(x) = v.point.iter().find(|x| !x.is_finite()) {
             return Err(refused(format!(

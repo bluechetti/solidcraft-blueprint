@@ -149,6 +149,69 @@ impl EmbeddedShell {
         Ok(())
     }
 
+    /// Machine a body a SolidCraft host links (BluePrint Edition's live link): `bytes` are the
+    /// body's B-rep with its persistent face names (`camcraft_kernel::solidcraft::LINK_MAGIC`).
+    /// A model named `name` already here is updated: its picks follow their faces by SolidCraft
+    /// name, its toolpaths go stale, and a pick that cannot follow is kept broken
+    /// ([`Self::host_link_broken`]) and blocks Generate. One history step. The status line.
+    pub fn host_link_model(&mut self, name: &str, bytes: &[u8]) -> Result<String, String> {
+        let update = self.model_names().iter().any(|n| n == name);
+        home::close(&mut self.state);
+        self.state.host_import(&format!("{name}.sc"), bytes)?;
+        if !update {
+            self.run_host("inspect.frame");
+        }
+        Ok(self.state.status.clone())
+    }
+
+    /// The picks the last update could not follow and that are still broken: (operation,
+    /// what the pick was, why), named for the host's strip.
+    pub fn host_link_broken(&mut self) -> Vec<(String, String, String)> {
+        self.state
+            .link_broken()
+            .into_iter()
+            .map(|n| (n.label.clone(), format!("{} {}", n.kind, n.names.join(", ")), n.why.clone().unwrap_or_default()))
+            .collect()
+    }
+
+    /// Why generating `op` (every operation: `None`) is refused while a pick the design's update
+    /// broke is still broken; `None` when it is not.
+    pub fn host_link_refusal(&mut self, op: Option<&str>) -> Option<String> {
+        self.state.link_refusal(op)
+    }
+
+    /// Generate every stale operation (refused, named, while a pick is broken).
+    pub fn host_regenerate(&mut self) {
+        self.state.pending.push_back(crate::state::CommandKind::RegenerateAll);
+    }
+
+    /// Whether an operation's toolpath is stale (the design changed under it).
+    #[must_use]
+    pub fn host_stale(&self) -> usize {
+        camcraft_app::setup::operation_order(&self.state.world)
+            .iter()
+            .filter(|(_, e)| camcraft_app::operation::status_of(&self.state.world, e) == camcraft_app::operation::OpStatus::Stale)
+            .count()
+    }
+
+    /// Show every operation's toolpath (`true`) or only the selected one's.
+    pub fn host_show_all_paths(&mut self, on: bool) {
+        if self.state.show_all_paths != on {
+            self.state.toggle_all_toolpaths();
+        }
+    }
+
+    /// The status line.
+    #[must_use]
+    pub fn host_status(&self) -> String {
+        self.state.status.clone()
+    }
+
+    /// Answer one MCP line on this document (`crate::mcp_host::answer_line`).
+    pub fn host_mcp(&mut self, line: &str) -> Option<String> {
+        crate::mcp_host::answer_line(&mut self.state, line, false)
+    }
+
     /// The whole CamCraft document as project text, for a host to keep inside its own file.
     pub fn host_project_text(&self) -> Result<String, String> {
         camcraft_app::project::save_text(&self.state.world).map_err(|e| e.to_string())

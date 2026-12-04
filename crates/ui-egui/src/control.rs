@@ -936,6 +936,8 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) ->
         "ui.workspace" => with(p, |q| ui_workspace(app, q)),
         // BluePrint Edition: a FieldCraft command on Simulate's study (`craft_link::execute`).
         "simulate.execute" => wrap(crate::craft_link::execute(app, p)),
+        #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+        "manufacture.execute" => wrap(crate::cam_link::execute(app, p)),
         "ui.library" => match crate::parts_library::control(app, p) {
             Ok(v) => ok(v),
             Err(e) => err(e),

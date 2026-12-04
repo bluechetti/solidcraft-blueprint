@@ -4,6 +4,7 @@
 //! workspaces (Manufacture, Electronics, Simulate, Import) have one place to depend on.
 
 pub use camcraft_ui as cam;
+pub use camcraft_geometry as cam_geometry;
 pub use dutchman_solidcraft as import;
 pub use fieldcraft_ui_egui as sim;
 /// FieldCraft below its interface, for the live link from Design to Simulate.
