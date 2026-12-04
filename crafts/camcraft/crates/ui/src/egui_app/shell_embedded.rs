@@ -322,6 +322,19 @@ impl EmbeddedShell {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         ui_scale::set_host_owned(true);
+        // Embedded, the host's light or dark look is the only one: a built-in table follows it
+        // (the host's kit theme, as it is on entry to this frame). A theme file stays as loaded.
+        let host = if solidcraft_theme::is_dark() { theme::Tokens::DARK } else { theme::Tokens::LIGHT };
+        let current = theme::current();
+        if current.is_built_in() && current != host {
+            theme::set_current(&host);
+            if let Some([dark, light]) = self.styles.clone() {
+                ctx.set_style_of(egui::Theme::Dark, dark);
+                ctx.set_style_of(egui::Theme::Light, light);
+            }
+            theme::apply_to(&ctx, &host);
+            self.styles = Some([ctx.style_of(egui::Theme::Dark), ctx.style_of(egui::Theme::Light)]);
+        }
         if let Some([dark, light]) = self.styles.clone() {
             ctx.set_style_of(egui::Theme::Dark, dark);
             ctx.set_style_of(egui::Theme::Light, light);

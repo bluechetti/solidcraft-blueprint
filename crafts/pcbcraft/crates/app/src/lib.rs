@@ -2921,14 +2921,18 @@ impl PcbApp {
 
     fn sync_style(&mut self, ctx: &egui::Context) {
         self.preferences.panel_style.publish(ctx);
-        let dark = self.preferences.is_dark(ctx.system_theme());
-        let zoom = self.preferences.zoom();
+        // Embedded, the host's theme and interface scale are the only ones: PCBcraft follows the
+        // light or dark look the host is drawing this frame and leaves the zoom to it.
+        let dark = if self.embedded { pcbcraft_chrome::theme::host_is_dark() } else { self.preferences.is_dark(ctx.system_theme()) };
+        let zoom = if self.embedded { 1.0 } else { self.preferences.zoom() };
         if self.applied.is_none() {
             pcbcraft_chrome::install(ctx);
         }
         if self.applied != Some((dark, zoom)) {
             theme::apply(ctx, dark);
-            ctx.set_zoom_factor(zoom);
+            if !self.embedded {
+                ctx.set_zoom_factor(zoom);
+            }
             self.applied = Some((dark, zoom));
         }
     }

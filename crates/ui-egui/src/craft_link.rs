@@ -70,6 +70,37 @@ pub(crate) fn menu_item(app: &SolveApp, params: Value) -> Option<crate::ui_kit::
     Some(crate::context_menu::cmd(app, "craft.simulate", "Simulate").with(params))
 }
 
+/// A link strip under a Craft's workspace (Simulate, Manufacture, Electronics): the same floating
+/// card, place and chrome as Design's History strip (`ui_kit::Panel::bottom_strip`), as tall as
+/// its content was the frame before. Returns the strip's rect and the rest of `ui`'s rect, for the
+/// Craft.
+pub(crate) fn link_strip(ui: &mut egui::Ui, id: &'static str, add: impl FnOnce(&mut egui::Ui)) -> (egui::Rect, egui::Rect) {
+    let full = ui.max_rect();
+    let t = solidcraft_theme::Tokens::get();
+    let kept = egui::Id::unique(id).with("height");
+    let height = ui.ctx().data(|d| d.get_temp::<f32>(kept)).unwrap_or(t.control_height + 2.0 * t.space_8).clamp(t.control_height, full.height().max(t.control_height));
+    let shown = crate::ui_kit::Panel::bottom_strip(ui, id, full, height, |ui| {
+        let room = ui.max_rect().height();
+        let used = ui
+            .vertical(|ui| {
+                ui.add_space(t.space_2);
+                add(ui);
+            })
+            .response
+            .rect
+            .height();
+        height - room + used + t.space_2
+    });
+    let Some(shown) = shown else { return (egui::Rect::NOTHING, full) };
+    if (shown.inner - height).abs() > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(kept, shown.inner));
+        ui.ctx().request_repaint();
+    }
+    let strip = shown.response.rect;
+    let rest = egui::Rect::from_min_max(full.min, egui::pos2(full.right(), strip.top().max(full.top())));
+    (strip, rest)
+}
+
 /// The Crafts are in this build.
 const fn available() -> bool {
     cfg!(all(feature = "crafts", not(target_arch = "wasm32")))
@@ -547,16 +578,8 @@ mod live {
         let state = &app.craft_workspaces.link;
         let t = solidcraft_theme::Tokens::get();
         let mut action = None;
-        // At the bottom of the workspace, as a status strip, so the ribbon stays at the top: its
-        // height is the one it had the frame before.
-        let kept = egui::Id::unique("craft_link_strip_height");
-        let before = ui.ctx().data(|d| d.get_temp::<f32>(kept)).unwrap_or(0.0).clamp(0.0, full.height());
-        let place = egui::Rect::from_min_max(egui::pos2(full.left(), full.bottom() - before), egui::pos2(full.right(), full.bottom() + full.height()));
-        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("craft_link_strip").max_rect(place));
-        child.set_clip_rect(ui.clip_rect().intersect(full));
-        let frame = egui::Frame::new().fill(t.panel).inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_6 as i8));
-        let shown = frame.show(&mut child, |ui| {
-            ui.set_width(full.width() - 2.0 * t.space_12);
+        // At the bottom of the workspace, as Design's History strip.
+        let (strip_rect, rest) = super::link_strip(ui, "craft_link_strip", |ui| {
             if let Some((bodies, design)) = &asking {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(tr!("ui.craft_link.replace_ask", bodies = bodies, design = design)).color(t.text));
@@ -629,16 +652,11 @@ mod live {
                 ui.label(egui::RichText::new(text).color(t.warning));
             }
         });
-        let used = shown.response.rect;
-        if (used.height() - before).abs() > 0.5 {
-            ui.ctx().data_mut(|d| d.insert_temp(kept, used.height()));
-            ui.ctx().request_repaint();
-        }
-        crate::scenario::publish_rect("craft_link:strip", used.intersect(full));
+        crate::scenario::publish_rect("craft_link:strip", strip_rect);
         if let Some(action) = action {
             run(app, action, &broken);
         }
-        egui::Rect::from_min_max(full.min, egui::pos2(full.right(), (full.bottom() - used.height()).max(full.top())))
+        rest
     }
 
     /// `response`, its rect published as `craft_link:<name>` for scripts and agents to click.

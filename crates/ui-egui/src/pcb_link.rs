@@ -781,14 +781,8 @@ pub(crate) fn strip(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Rect {
     let state = &app.craft_workspaces.pcb;
     let t = solidcraft_theme::Tokens::get();
     let mut action = None;
-    let kept = egui::Id::unique("pcb_link_strip_height");
-    let before = ui.ctx().data(|d| d.get_temp::<f32>(kept)).unwrap_or(0.0).clamp(0.0, full.height());
-    let place = egui::Rect::from_min_max(egui::pos2(full.left(), full.bottom() - before), egui::pos2(full.right(), full.bottom() + full.height()));
-    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("pcb_link_strip").max_rect(place));
-    child.set_clip_rect(ui.clip_rect().intersect(full));
-    let frame = egui::Frame::new().fill(t.panel).inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_6 as i8));
-    let shown = frame.show(&mut child, |ui| {
-        ui.set_width(full.width() - 2.0 * t.space_12);
+    // At the bottom of the workspace, as Design's History strip.
+    let (strip_rect, rest) = crate::craft_link::link_strip(ui, "pcb_link_strip", |ui| {
         ui.horizontal(|ui| {
             let (icon, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
             crate::icons::paint_icon(ui.painter(), icon, "link", 1.0);
@@ -849,12 +843,7 @@ pub(crate) fn strip(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Rect {
             ui.label(egui::RichText::new(text).color(if *error { t.error } else { t.text_dim }));
         }
     });
-    let used = shown.response.rect;
-    if (used.height() - before).abs() > 0.5 {
-        ui.ctx().data_mut(|d| d.insert_temp(kept, used.height()));
-        ui.ctx().request_repaint();
-    }
-    crate::scenario::publish_rect("pcb_link:strip", used.intersect(full));
+    crate::scenario::publish_rect("pcb_link:strip", strip_rect);
     if let Some(action) = action {
         let result = match action {
             Action::Update => update(app),
@@ -875,7 +864,7 @@ pub(crate) fn strip(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Rect {
             app.craft_workspaces.pcb.last = Some((why, true));
         }
     }
-    egui::Rect::from_min_max(full.min, egui::pos2(full.right(), (full.bottom() - used.height()).max(full.top())))
+    rest
 }
 
 /// `response`, its rect published as `pcb_link:<name>` for scripts and agents to click.

@@ -285,11 +285,20 @@ pub fn tree(
             ground,
         );
         let mut shapes = Vec::new();
-        if !painted {
-            super::tree_glyphs::glyph(&mut shapes, Pos2::new(gx, rr.center().y), row.kind, pal);
+        // In a host (BluePrint Edition) every fold is SolidCraft's one disclosure chevron.
+        match row.kind {
+            Kind::Parent(open) if host && !painted => {
+                solidcraft_ui_kit::disclosure(painter, Pos2::new(gx, rr.center().y), open, pal.text_dim);
+            }
+            _ if !painted => super::tree_glyphs::glyph(&mut shapes, Pos2::new(gx, rr.center().y), row.kind, pal),
+            _ => {}
         }
         if let Some((rect, expanded)) = disclosure {
-            super::tree_disclosure::paint(&mut shapes, rect, expanded, pal);
+            if host {
+                solidcraft_ui_kit::disclosure(painter, rect.center(), expanded, pal.text_dim);
+            } else {
+                super::tree_disclosure::paint(&mut shapes, rect, expanded, pal);
+            }
         }
         if let Some(er) = eye_rect {
             let eye_tex = icons

@@ -1633,3 +1633,83 @@ fn message_id_list_guard_finds_a_bare_label_among_ids_but_skips_tests() {
     "#;
     assert_eq!(mixed_id_lists_in(source, &ids, &labels), ["Bends"]);
 }
+
+/// BluePrint Edition: the Crafts SolidCraft draws in its own window (Simulate, Manufacture,
+/// Electronics) are held to the kit's rules from where they are now, so they only come closer:
+/// raw egui controls, literal colours and egui's own tooltips in each Craft's interface crates
+/// may only go down. Lower a number when a Craft moves onto the kit; never raise one.
+const CRAFT_UI: &[(&str, usize, usize, usize)] = &[
+    // (crate source folder, raw egui controls, literal colours, raw tooltips)
+    ("crafts/camcraft/crates/ui/src", 617, 32, 400),
+    ("crafts/camcraft/crates/ui-kit/src", 6, 116, 0),
+    ("crafts/fieldcraft/crates/ui-egui/src", 24, 83, 0),
+    ("crafts/pcbcraft/crates/app/src", 117, 18, 55),
+    ("crafts/pcbcraft/crates/chrome/src", 22, 79, 38),
+];
+
+/// Raw egui controls, literal colours and raw tooltip calls in one Craft folder, outside tests.
+fn craft_counts(dir: &Path) -> (usize, usize, usize) {
+    fn files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned();
+            if path.is_dir() {
+                if !matches!(name.as_str(), "tests" | "test" | "testdata" | "fixtures") {
+                    files(&path, out);
+                }
+            } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") && name != "tests.rs" {
+                out.push(path);
+            }
+        }
+    }
+    let mut list = Vec::new();
+    files(dir, &mut list);
+    let colour = ["Color32::from_rgb(", "Color32::from_rgba_unmultiplied(", "Color32::from_rgba_premultiplied(", "Color32::from_gray("];
+    let tooltip = [".on_hover_text(", ".on_hover_ui(", ".on_disabled_hover_text(", "show_tooltip_text(", "show_tooltip_at("];
+    let (mut controls, mut colours, mut tooltips) = (0, 0, 0);
+    for path in list {
+        let source = std::fs::read_to_string(&path).unwrap_or_default();
+        // Code after a file's `#[cfg(test)]` module is its tests.
+        let code = source.split("#[cfg(test)]\nmod ").next().unwrap_or_default();
+        if syn::parse_file(&source).is_ok() {
+            controls += violations_in(&source, false).len();
+        }
+        colours += colour.iter().map(|c| code.matches(c).count()).sum::<usize>();
+        tooltips += tooltip.iter().map(|c| code.matches(c).count()).sum::<usize>();
+    }
+    (controls, colours, tooltips)
+}
+
+#[test]
+fn embedded_crafts_only_come_closer_to_the_kit() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut failures = Vec::new();
+    for (dir, controls, colours, tooltips) in CRAFT_UI {
+        let path = root.join(dir);
+        if !path.is_dir() {
+            continue;
+        }
+        let found = craft_counts(&path);
+        if found.0 > *controls || found.1 > *colours || found.2 > *tooltips {
+            failures.push(format!(
+                "{dir}: {} raw egui controls (at most {controls}), {} literal colours (at most {colours}), {} raw tooltips (at most {tooltips}); use the kit's controls, theme tokens and BackingTooltipExt",
+                found.0, found.1, found.2
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn craft_guard_counts_controls_colours_and_tooltips_but_skips_tests() {
+    let dir = std::env::temp_dir().join(format!("craft-guard-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(
+        dir.join("ui.rs"),
+        "fn f(ui: &mut egui::Ui) { ui.add(egui::Button::new(\"x\")).on_hover_text(\"y\"); let _ = egui::Color32::from_rgb(1, 2, 3); }\n#[cfg(test)]\nmod tests { fn g() { let _ = egui::Color32::from_gray(1); } }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("tests/more.rs"), "fn h(ui: &mut egui::Ui) { ui.add(egui::Button::new(\"x\")); }").unwrap();
+    assert_eq!(craft_counts(&dir), (1, 1, 1));
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -424,6 +424,12 @@ pub fn is_dark() -> bool {
     DARK.get()
 }
 
+/// Whether the host that draws PCBcraft in its own window is light or dark now (SolidCraft's
+/// kit theme), for PCBcraft to follow it there.
+pub fn host_is_dark() -> bool {
+    solidcraft_theme::is_dark()
+}
+
 /// Apply shared surfaces and control corners consistently across resting and interactive states.
 fn visuals(t: Tokens, dark: bool) -> egui::Visuals {
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };

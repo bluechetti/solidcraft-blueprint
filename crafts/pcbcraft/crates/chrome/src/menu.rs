@@ -42,7 +42,7 @@ fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::Inn
 pub fn quick_action(ui: &mut Ui, icon: MenuIcon, label: &str, shortcut: &str, enabled: bool) -> Response {
     let t = Tokens::get();
     let (_, rect) = ui.allocate_space(vec2(t.space_24, t.control_height));
-    let tooltip = if shortcut.is_empty() { label.to_owned() } else { format!("{label} ({shortcut})") };
+    let tooltip = if shortcut.is_empty() { label.to_owned() } else { format!("{label} ({})", solidcraft_ui_kit::chord_label(shortcut)) };
     let response = crate::controls::glyph_target_with_hover(ui, ui.scope_id().with(("quick_action", label)), rect, label, &tooltip, enabled, false);
     let mut painter = ui.painter().clone();
     if !enabled {
@@ -250,7 +250,9 @@ impl<'a> MenuItem<'a> {
     fn row(&self, ui: &mut Ui, submenu: bool) -> Response {
         let mut item = solidcraft_ui_kit::MenuItem::new(self.handle.unwrap_or(self.label), self.label, "");
         item.enabled = self.enabled && ui.is_enabled();
-        item.shortcut = self.shortcut;
+        // The shortcut as the platform names it, as SolidCraft's menus do (Cmd on macOS).
+        let shortcut = solidcraft_ui_kit::chord_label(self.shortcut);
+        item.shortcut = &shortcut;
         item.checked = self.checked.map(|(_, checked)| checked);
         item.submenu = submenu;
         let response = item.show(ui);

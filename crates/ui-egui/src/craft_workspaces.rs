@@ -1731,6 +1731,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// BluePrint Edition: Electronics draws in SolidCraft's light or dark look, whatever PCBCraft's
+    /// own preference says, and leaves the window's interface scale alone.
+    #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+    #[test]
+    fn electronics_follows_the_windows_theme_and_scale() {
+        let mut h = crate::scenario::Harness::new();
+        for (theme, dark) in [("light", false), ("dark", true)] {
+            let set = h.call("ui.prefs", serde_json::json!({"theme": theme, "button": "ok"}));
+            assert_eq!(set["ok"], true, "{set}");
+            h.frames(2);
+            let zoom = h.ctx.zoom_factor();
+            h.call("ui.workspace", serde_json::json!({"workspace": "electronics"}));
+            h.frames(2);
+            if let Some(new_board) = h.widget(tr!("ui.craft_start.new_schematic")) {
+                h.call("ui.click", serde_json::json!({"x": new_board[0], "y": new_board[1]}));
+                h.frames(3);
+            }
+            let pcb = app_hosts(&mut h.app).electronics_app().expect("Electronics is made");
+            assert_eq!(pcb.host_look_dark(), dark, "PCBCraft draws the {theme} look");
+            assert_eq!(solidcraft_theme::is_dark(), dark, "the window stays {theme}");
+            assert_eq!(h.ctx.zoom_factor(), zoom, "the window's scale is the window's");
+            h.call("ui.workspace", serde_json::json!({"workspace": "design"}));
+            h.frames(1);
+        }
+    }
+
     /// BluePrint Edition, one app: SolidCraft's command search finds the Crafts' commands from
     /// Design and picking one shows its workspace; a Craft's modes are the switcher menu's
     /// sub-rows and its caption; its work is a row under the design in the browser; no Craft's

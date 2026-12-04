@@ -242,6 +242,11 @@ impl PcbApp {
         self.outline_drawings().into_iter().map(|(id, _, _)| id).collect()
     }
 
+    /// Whether PCBcraft draws its light or dark look now (embedded, the host's).
+    pub fn host_look_dark(&self) -> bool {
+        pcbcraft_chrome::theme::is_dark()
+    }
+
     /// The project's revision: it moves with every edit.
     pub fn host_revision(&self) -> u64 {
         self.session.revision()
