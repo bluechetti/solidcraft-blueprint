@@ -53,6 +53,83 @@ pub struct HostBoard {
     pub parts: Vec<HostPart>,
 }
 
+/// A round hole through the board, its centre and diameter in mm (the host's frame): a circular
+/// Board Outline cutout (`id` its drawing's id) or a mounting-hole footprint's non-plated hole
+/// (`id` "footprint:<footprint id>", `reference` its reference).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostMount {
+    pub id: String,
+    pub reference: Option<String>,
+    pub center: [f64; 2],
+    pub diameter: f64,
+}
+
+/// A part's 3D model as its footprint names it: the path as written (a KiCad-style
+/// `${KICAD9_3DMODEL_DIR}/…` path, a library-relative or an absolute one), and where the model
+/// sits in the footprint as KiCad places it: offset in mm (z up), rotation in degrees about X, Y
+/// and Z, and scale.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostModel {
+    pub path: String,
+    pub offset_mm: [f64; 3],
+    pub rotation_deg: [f64; 3],
+    pub scale: [f64; 3],
+}
+
+/// The KiCad 3D package (kicad-packages3D) that fits a basic-components footprint, with the turn
+/// and offset that put its pins on the footprint's lands (the basic footprints are centred; a
+/// KiCad pin header has pin 1 at its origin and runs along −Y).
+pub fn basic_model(definition: &str) -> Option<HostModel> {
+    let (path, offset, turn) = match definition {
+        "resistor-0402" => ("Resistor_SMD.3dshapes/R_0402_1005Metric", [0.0, 0.0], 0.0),
+        "resistor-0603" => ("Resistor_SMD.3dshapes/R_0603_1608Metric", [0.0, 0.0], 0.0),
+        "resistor-0805" => ("Resistor_SMD.3dshapes/R_0805_2012Metric", [0.0, 0.0], 0.0),
+        "resistor-1206" => ("Resistor_SMD.3dshapes/R_1206_3216Metric", [0.0, 0.0], 0.0),
+        "capacitor-0402" => ("Capacitor_SMD.3dshapes/C_0402_1005Metric", [0.0, 0.0], 0.0),
+        "capacitor-0603" => ("Capacitor_SMD.3dshapes/C_0603_1608Metric", [0.0, 0.0], 0.0),
+        "led-0402" => ("LED_SMD.3dshapes/LED_0402_1005Metric", [0.0, 0.0], 0.0),
+        "sod123" => ("Diode_SMD.3dshapes/D_SOD-123", [0.0, 0.0], 0.0),
+        "soic8" => ("Package_SO.3dshapes/SOIC-8_3.9x4.9mm_P1.27mm", [0.0, 0.0], 0.0),
+        // Pins along X, pin 1 at −1.27: the header's −Y run turned a quarter turn.
+        "header-1x02-254" => ("Connector_PinHeader_2.54mm.3dshapes/PinHeader_1x02_P2.54mm_Vertical", [-1.27, 0.0], -90.0),
+        // Pins along Y, pin 1 at the top (board Y down): the header's own run, moved up.
+        "header-1x03-254" => ("Connector_PinHeader_2.54mm.3dshapes/PinHeader_1x03_P2.54mm_Vertical", [0.0, 2.54], 0.0),
+        "header-1x04-254" => ("Connector_PinHeader_2.54mm.3dshapes/PinHeader_1x04_P2.54mm_Vertical", [0.0, 3.81], 0.0),
+        "header-1x06-254" => ("Connector_PinHeader_2.54mm.3dshapes/PinHeader_1x06_P2.54mm_Vertical", [0.0, 6.35], 0.0),
+        "header-1x08-254" => ("Connector_PinHeader_2.54mm.3dshapes/PinHeader_1x08_P2.54mm_Vertical", [0.0, 8.89], 0.0),
+        _ => return None,
+    };
+    Some(HostModel {
+        path: format!("${{KICAD9_3DMODEL_DIR}}/{path}.wrl"),
+        offset_mm: [offset[0], offset[1], 0.0],
+        rotation_deg: [0.0, 0.0, turn],
+        scale: [1.0, 1.0, 1.0],
+    })
+}
+
+/// `points` as a circle (centre, diameter) when they lie on one, within 2% of its radius.
+fn as_circle(points: &[[f64; 2]]) -> Option<([f64; 2], f64)> {
+    if points.len() < 8 {
+        return None;
+    }
+    let n = points.len() as f64;
+    let c = [points.iter().map(|p| p[0]).sum::<f64>() / n, points.iter().map(|p| p[1]).sum::<f64>() / n];
+    let radii: Vec<f64> = points.iter().map(|p| (p[0] - c[0]).hypot(p[1] - c[1])).collect();
+    let r = radii.iter().sum::<f64>() / n;
+    (r > 1e-3 && radii.iter().all(|q| (q - r).abs() <= 0.02 * r + 1e-3)).then_some((c, 2.0 * r))
+}
+
+/// A closed polygon of 48 points on a circle, in board nanometres (board Y down).
+fn circle_points(center: [f64; 2], diameter: f64) -> Vec<Value> {
+    (0..48)
+        .map(|i| {
+            let a = std::f64::consts::TAU * f64::from(i) / 48.0;
+            let (x, y) = (center[0] + diameter / 2.0 * a.cos(), center[1] + diameter / 2.0 * a.sin());
+            serde_json::json!({"x_nm": (x * NM).round() as i64, "y_nm": (-y * NM).round() as i64})
+        })
+        .collect()
+}
+
 /// One placed part as a box: its reference, the box's corners on the board, its height above
 /// the board's face and whether it sits on the bottom.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +140,12 @@ pub struct HostPart {
     pub max: [f64; 2],
     pub height_mm: f64,
     pub bottom: bool,
+    /// The footprint's origin on the board, mm (the host's frame), and its turn, degrees
+    /// counterclockwise seen from the top.
+    pub position: [f64; 2],
+    pub rotation_deg: f64,
+    /// Its 3D model: the footprint's own, else the KiCad package a basic footprint fits.
+    pub model: Option<HostModel>,
 }
 
 /// A part's height above the board by its footprint, mm: PCBcraft's footprints carry no 3D
@@ -93,7 +176,7 @@ impl PcbApp {
     /// Make the board's outline `loops` (mm, the outer loop first, in the host's frame: x right,
     /// y up): a new board project when none is open, then every Board Outline drawing replaced
     /// by one closed drawing per loop, as one edit each. The board is shown, fitted.
-    pub fn host_board_outline(&mut self, ctx: &egui::Context, loops: &[Vec<[f64; 2]>]) -> Result<String, String> {
+    pub fn host_board_outline(&mut self, ctx: &egui::Context, loops: &[Vec<[f64; 2]>], replace: Option<&[String]>) -> Result<Vec<String>, String> {
         if loops.is_empty() || loops.iter().any(|l| l.len() < 3) {
             return Err("the outline needs a closed loop of at least three points".into());
         }
@@ -111,12 +194,20 @@ impl PcbApp {
             let layers = view.layers();
             let outline: Vec<_> = layers.iter().filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).map(|l| l.id).collect();
             let layer = *outline.first().ok_or("the board has no outline layer")?;
-            let old: Vec<_> = view.drawings().into_iter().filter(|d| outline.contains(&d.layer)).map(|d| d.id).collect();
+            // The drawings the last outline made (all of them, the first time): holes drawn on
+            // the board since, its mounts, stay.
+            let old: Vec<_> = view
+                .drawings()
+                .into_iter()
+                .filter(|d| outline.contains(&d.layer) && replace.is_none_or(|r| r.contains(&d.id.to_string())))
+                .map(|d| d.id)
+                .collect();
             (target, layer, old)
         };
         for id in old {
             self.host_apply(pcbcraft_engine::DELETE_DRAWING, serde_json::json!({"board": target.board, "drawing": id}))?;
         }
+        let before = self.outline_ids();
         for each in loops {
             let points: Vec<Value> =
                 each.iter().map(|[x, y]| serde_json::json!({"x_nm": (x * NM).round() as i64, "y_nm": (-y * NM).round() as i64})).collect();
@@ -125,13 +216,103 @@ impl PcbApp {
                 serde_json::json!({"board": target.board, "layer": outline_layer, "points": points, "closed": true}),
             )?;
         }
+        let made: Vec<String> = self.outline_ids().into_iter().filter(|id| !before.contains(id)).collect();
         if !matches!(self.views.active.target(), Some(crate::editor_view::DocumentTarget::Board(_))) {
             self.views.active.open_document(crate::editor_view::DocumentTarget::Board(target), &self.session);
         }
         self.views.active.camera.request_fit();
         self.repaint_editors(ctx);
         ctx.request_repaint();
-        Ok(format!("board outline: {} loop(s)", loops.len()))
+        Ok(made)
+    }
+
+    /// The Board Outline drawings: id, closed, and points in mm (the host's frame).
+    fn outline_drawings(&self) -> Vec<(String, bool, Vec<[f64; 2]>)> {
+        let Some(project) = self.session.project() else { return Vec::new() };
+        let Some(view) = project.board_target().and_then(|t| project.board_view(t)) else { return Vec::new() };
+        let layers = view.layers();
+        view.drawings()
+            .into_iter()
+            .filter(|d| layers.iter().any(|l| l.id == d.layer && l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline))
+            .map(|d| (d.id.to_string(), d.closed, d.points.iter().map(|p| [p.x_nm as f64 / NM, -(p.y_nm as f64) / NM]).collect()))
+            .collect()
+    }
+
+    fn outline_ids(&self) -> Vec<String> {
+        self.outline_drawings().into_iter().map(|(id, _, _)| id).collect()
+    }
+
+    /// The project's revision: it moves with every edit.
+    pub fn host_revision(&self) -> u64 {
+        self.session.revision()
+    }
+
+    /// The board's round holes ([`HostMount`]) but those in `skip` (the outline's own loops):
+    /// every circular closed outline drawing that isn't the board's edge.
+    pub fn host_board_mounts(&self, skip: &[String]) -> Vec<HostMount> {
+        let drawings = self.outline_drawings();
+        let area = |p: &[[f64; 2]]| (0..p.len()).map(|i| p[i][0] * p[(i + 1) % p.len()][1] - p[(i + 1) % p.len()][0] * p[i][1]).sum::<f64>().abs() / 2.0;
+        let edge = drawings.iter().filter(|(_, closed, _)| *closed).max_by(|a, b| area(&a.2).total_cmp(&area(&b.2))).map(|(id, _, _)| id.clone());
+        let mut mounts: Vec<HostMount> = drawings
+            .into_iter()
+            .filter(|(id, closed, _)| *closed && Some(id) != edge.as_ref() && !skip.contains(id))
+            .filter_map(|(id, _, points)| as_circle(&points).map(|(center, diameter)| HostMount { id, reference: None, center, diameter }))
+            .collect();
+        // Mounting-hole footprints: one non-plated hole each, and no pads with copper.
+        if let Some(view) = self.session.project().and_then(|p| p.board_target().and_then(|t| p.board_view(t))) {
+            for footprint in view.footprints() {
+                if let [hole] = footprint.non_plated_holes.as_slice()
+                    && footprint.pads.iter().all(|pad| pad.copper.is_none())
+                {
+                    mounts.push(HostMount {
+                        id: format!("footprint:{}", footprint.id),
+                        reference: Some(footprint.reference.to_string()),
+                        center: [hole.center.x_nm as f64 / NM, -(hole.center.y_nm as f64) / NM],
+                        diameter: hole.diameter_nm as f64 / NM,
+                    });
+                }
+            }
+        }
+        mounts
+    }
+
+    /// Put mount `id` (a round outline cutout) at `center` with `diameter`, mm.
+    pub fn host_set_mount(&mut self, id: &str, center: [f64; 2], diameter: f64) -> Result<(), String> {
+        let board = self.session.project().and_then(|p| p.board_target()).ok_or("the project has no board")?.board;
+        if let Some(footprint) = id.strip_prefix("footprint:") {
+            // A mounting-hole footprint moves by as much as its hole is to move.
+            let hole = self.host_board_mounts(&[]).into_iter().find(|m| m.id == id).ok_or("the mounting hole's footprint is gone")?;
+            let view_at = {
+                let project = self.session.project().ok_or("no project is open")?;
+                let view = project.board_target().and_then(|t| project.board_view(t)).ok_or("the board is unavailable")?;
+                let f = view.footprints().into_iter().find(|f| f.id == footprint).ok_or("the mounting hole's footprint is gone")?;
+                (f.position.x_nm, f.position.y_nm, f.rotation)
+            };
+            let (dx, dy) = (center[0] - hole.center[0], center[1] - hole.center[1]);
+            return self.host_apply(
+                pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+                serde_json::json!({"board": board, "footprint": footprint, "x_nm": view_at.0 + (dx * NM).round() as i64, "y_nm": view_at.1 - (dy * NM).round() as i64, "rotation": view_at.2}),
+            );
+        }
+        self.host_apply(pcbcraft_engine::SET_DRAWING, serde_json::json!({"board": board, "drawing": id, "points": circle_points(center, diameter), "closed": true}))
+    }
+
+    /// Drill a round mounting hole through the board at `center`, `diameter` mm: a circular Board
+    /// Outline cutout. Returns its id.
+    pub fn host_add_mount(&mut self, center: [f64; 2], diameter: f64) -> Result<String, String> {
+        let (board, layer) = {
+            let project = self.session.project().ok_or("no project is open")?;
+            let target = project.board_target().ok_or("the project has no board")?;
+            let view = project.board_view(target).ok_or("the board is unavailable")?;
+            let layer = view.layers().into_iter().find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).ok_or("the board has no outline layer")?.id;
+            (target.board, layer)
+        };
+        let before = self.outline_ids();
+        self.host_apply(
+            pcbcraft_engine::ADD_DRAWING,
+            serde_json::json!({"board": board, "layer": layer, "points": circle_points(center, diameter), "closed": true}),
+        )?;
+        self.outline_ids().into_iter().find(|id| !before.contains(id)).ok_or_else(|| "the hole was not drawn".to_owned())
     }
 
     /// Run project command `id` with `params` (its `expected_revision` filled in) as a menu would;
@@ -210,6 +391,22 @@ impl PcbApp {
             if max[0] - min[0] < 1e-3 || max[1] - min[1] < 1e-3 {
                 continue;
             }
+            // The footprint's own model (the first shown one), else the package a basic one fits.
+            let own = view.footprint_definition(&footprint.id).and_then(|definition| {
+                let model = definition.imported_body_models.iter().find(|m| m.visible != Some(false))?;
+                let path = match (&model.asset, &model.source_path) {
+                    (Some(asset), _) => definition.assets.iter().find(|a| &a.id == asset).map(|a| a.path.clone()),
+                    (None, Some(path)) => Some(path.clone()),
+                    (None, None) => None,
+                }?;
+                let mdeg = |v: u32| { let d = f64::from(v) / 1000.0; if d > 180.0 { d - 360.0 } else { d } };
+                Some(HostModel {
+                    path,
+                    offset_mm: model.offset.map_or([0.0; 3], |o| [o.x_nm as f64 / NM, o.y_nm as f64 / NM, o.z_nm as f64 / NM]),
+                    rotation_deg: model.rotation_mdeg.map_or([0.0; 3], |r| [mdeg(r.x), mdeg(r.y), mdeg(r.z)]),
+                    scale: model.scale_ppm.map_or([1.0; 3], |s| [f64::from(s.x) / 1e6, f64::from(s.y) / 1e6, f64::from(s.z) / 1e6]),
+                })
+            });
             parts.push(HostPart {
                 reference: footprint.reference.to_string(),
                 definition: footprint.definition.to_string(),
@@ -217,6 +414,9 @@ impl PcbApp {
                 max,
                 height_mm: typical_height_mm(&footprint.definition),
                 bottom: footprint.bottom,
+                position: mm(&footprint.position),
+                rotation_deg: f64::from(footprint.rotation),
+                model: own.or_else(|| basic_model(&footprint.definition)),
             });
         }
         Ok(HostBoard { thickness_mm, outline, parts })

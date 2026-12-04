@@ -37,10 +37,40 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, craft: Craft) {
             }
         });
     }
+    if craft == Craft::Electronics {
+        models_section(app, ui);
+    }
     let render = app.plugin_shaders.render_state().cloned();
     if let Err(why) = app.craft_workspaces.hosts.settings(craft, ui, render.as_ref()) {
         ui_kit::text(ui, &why, ui_kit::Text::Note("craft_settings_unavailable"));
     }
+}
+
+/// Electronics' 3D model library: the folder Send Board to Design finds the parts' models in.
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+fn models_section(app: &mut SolveApp, ui: &mut egui::Ui) {
+    ui_kit::settings_section(ui, "pcb_models", tr!("ui.pcb_models.section"), |ui| {
+        let set = crate::pcb_models::library(app).unwrap_or_default();
+        let mut draft = app.craft_workspaces.pcb_models.draft.clone().unwrap_or_else(|| set.clone());
+        let (enter, changed) = ui_kit::text_field(ui, &mut draft, tr!("ui.pcb_models.library_hint"));
+        crate::scenario::publish_target("prefs:craft:pcb_models_library", ui.min_rect());
+        if changed {
+            app.craft_workspaces.pcb_models.draft = Some(draft.clone());
+        }
+        if enter || (draft != set && !ui.ctx().memory(|m| m.focused().is_some())) {
+            crate::pcb_models::set_library(app, &draft);
+            app.craft_workspaces.pcb_models.draft = None;
+        }
+        let state = if draft.trim().is_empty() {
+            tr!("ui.pcb_models.library_none").to_owned()
+        } else if std::path::Path::new(draft.trim()).is_dir() {
+            tr!("ui.pcb_models.library_found").to_owned()
+        } else {
+            tr!("ui.pcb_models.library_missing").to_owned()
+        };
+        ui_kit::text(ui, &state, ui_kit::Text::Note("pcb_models_state"));
+        ui_kit::text(ui, tr!("ui.pcb_models.library_help"), ui_kit::Text::Note("pcb_models_help"));
+    });
 }
 
 #[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]

@@ -64,6 +64,8 @@ pub(crate) mod craft_link;
 pub(crate) mod cam_link;
 #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
 pub(crate) mod pcb_link;
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+pub(crate) mod pcb_models;
 pub(crate) mod craft_settings;
 #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
 pub(crate) mod craft_start;

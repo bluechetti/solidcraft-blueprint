@@ -1,0 +1,31 @@
+{
+  "en": {
+    "ui.pcb_link.outline_sent": "The board's outline follows the face: {loops} loop(s)",
+    "ui.pcb_link.sent_models": "The board is in the design as {body}: {models} part(s) from 3D models, {estimated} estimated.",
+    "ui.pcb_link.estimated_why": "{reference} is estimated: {why}.",
+    "ui.pcb_link.estimated_part": "Part {reference} (estimated)",
+    "ui.pcb_link.mounts_made": "Standoffs under {count} mounting hole(s).",
+    "ui.pcb_link.make_standoffs": "Make Standoffs",
+    "ui.pcb_link.remake_standoffs": "Remake Standoffs",
+    "ui.pcb_link.make_standoffs_tip": "Make standoffs on the face at the board's mounting holes, linked both ways, and stand the board on them",
+    "ui.pcb_link.no_mounts": "The board has no round mounting holes: draw a round cutout on Board Outline or place a mounting-hole footprint",
+    "ui.pcb_link.mount_hole_gone": "{mount}'s hole is gone from the board",
+    "ui.pcb_link.mount_new": "a new hole at {x}, {y}",
+    "ui.pcb_link.mount_sketch_gone": "The design's Board mounts sketch is gone",
+    "ui.pcb_link.mount_circle_gone": "{mount}'s standoff circle is gone from the design",
+    "ui.pcb_link.mounts_broken_title": "A mount is broken",
+    "ui.pcb_link.mounts_blocked": "{why}. Update and Send Board to Design wait until the standoffs are made again.",
+    "ui.pcb_link.mounts_moved_board": "Mounting holes moved on the board",
+    "ui.pcb_link.mounts_moved_design": "Mounts moved in the design",
+    "ui.pcb_models.section": "3D models",
+    "ui.pcb_models.library_hint": "3D model library folder",
+    "ui.pcb_models.library_none": "No library: parts are sent to Design as estimated boxes.",
+    "ui.pcb_models.library_found": "Parts are sent to Design as their 3D models from this folder.",
+    "ui.pcb_models.library_missing": "This folder doesn't exist.",
+    "ui.pcb_models.library_help": "Send Board to Design places each part's STEP model. Use a copy of KiCad's 3D packages (gitlab.com/kicad/libraries/kicad-packages3D, CC-BY-SA 4.0 with an exception for models used in designs), or any folder laid out the same way: Resistor_SMD.3dshapes/R_0805_2012Metric.step and so on. Only the .step files are needed. A model path starting with a KiCad 3D-model variable (such as KICAD9_3DMODEL_DIR) is looked up here, and a .wrl model by the .step beside it.",
+    "ui.pcb_models.no_library": "no 3D model library is set (Settings › Electronics)",
+    "ui.pcb_models.not_found": "{file} isn't in the 3D model library",
+    "ui.pcb_models.scaled": "its model is scaled, and Insert STEP places models unscaled",
+    "ui.pcb_models.none": "its footprint has no 3D model"
+  }
+}

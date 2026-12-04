@@ -95,6 +95,9 @@ pub(crate) struct State {
     /// The live link between Design and Electronics (`crate::pcb_link`).
     #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
     pub(crate) pcb: crate::pcb_link::State,
+    /// The parts' 3D model library setting (`crate::pcb_models`).
+    #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+    pub(crate) pcb_models: crate::pcb_models::State,
     /// Which design owns the Crafts' work, kept in its file (`crate::craft_keep`).
     pub(crate) keep: crate::craft_keep::State,
     /// SolidCraft's pages in place of the Crafts' start pages (`crate::craft_start`).

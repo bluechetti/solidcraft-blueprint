@@ -144,13 +144,35 @@ The SolidCraft half is meant to be shared. Only the receiving end differs betwee
   the face by its persistent name; a changed outline shows **Design changed** on the strip under
   Electronics with **Update** and *Update automatically*. **Send Board to Design** builds the
   board back as a body `Board` on the face: a sketch of the outline extruded by the board's
-  thickness away from the face, and a box per placed part (its fabrication outline, else its
-  courtyard, else its lands) at its package's typical height, on its side (PCBCraft's footprints
-  carry no 3D height yet). Sent again, or after an update once it was sent, the board's sketches
-  are deleted and it is rebuilt in place, one undo step each time. A face that is gone or no
-  longer flat is named on the strip and blocks Update and Send. The link is saved with the
-  design beside the board (`electronics_link`). Not yet: mount points as named sketch points, and
-  the board as a linked component (it is an ordinary body the link rebuilds).
+  thickness away from the face. Each placed part comes in as its 3D model
+  (`crates/ui-egui/src/pcb_models.rs`): the footprint's own model (KiCad-style
+  `${KICAD9_3DMODEL_DIR}/…` path, offset, rotation and scale from the KiCad import), else the
+  KiCad package a basic-components footprint fits (`pcbcraft_app::basic_model`). The path is
+  looked up in the 3D model library set in Settings › Electronics (kept in
+  `crafts/electronics/models.json`), a `.wrl` by the `.step` beside it, and inserted with Insert
+  STEP (unlinked, rigid matrix: footprint pose × KiCad's model placement, a bottom part turned
+  over, never mirrored). SolidCraft's import cache makes a re-send read nothing again. No library
+  ships with SolidCraft: KiCad's `kicad-packages3D` (CC-BY-SA 4.0 with an exception for designs),
+  only its `.step` files, is the library to point at. A part with no model, no library, a file
+  missing or a scaled model is a box (its fabrication outline, else courtyard, else lands) at
+  its package's typical height, the feature named `Part R1 (estimated)`, and Send says which
+  and why. Sent again, or after an update once it was sent, the board's sketches and model
+  components are deleted and it is rebuilt in place, one undo step each time. A face that is
+  gone or no longer flat is named on the strip and blocks Update and Send. Update replaces only
+  the outline drawings the face made, so holes drawn on the board stay.
+  **Mounts.** The board's round holes (circular Board Outline cutouts, and mounting-hole
+  footprints: one non-plated hole, no copper) link with standoffs on the face: **Make
+  Standoffs** (strip, or `electronics.execute {command: "mounts", height}`) draws a `Board
+  mounts` sketch on the face, a ring per hole (hole + 3.2 mm outside, the hole's diameter
+  through) named M1…, extrudes them as `Board standoffs` bodies, and stands the board on them.
+  A hole moved on the board, or a ring's centre moved in the design, shows **Mounting holes
+  moved on the board** / **Mounts moved in the design** with Update (or updates automatically):
+  a design move moves the hole on the board (a footprint's by moving the footprint), then the
+  board is sent again. A hole gone from the board, or a ring or the sketch gone from the design,
+  is named on the strip and blocks Update and Send until Remake Standoffs. The link, with its
+  face drawings, mounts and model components, is saved with the design beside the board
+  (`electronics_link`). Not yet: standoffs joined to the enclosure body (they are separate
+  bodies so the linked face keeps its outline), and the board as a linked component.
 - `DesignLink.app` names the source app, so a link from another app can be added later.
 
 ## Decisions
