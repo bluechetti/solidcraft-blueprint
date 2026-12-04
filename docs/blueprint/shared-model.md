@@ -1,7 +1,7 @@
-# The shared model: Design to Simulate and Manufacture (and next, Electronics)
+# The shared model: Design to Simulate, Manufacture and Electronics
 
-Status: built for Simulate (FieldCraft) and Manufacture (CamCraft) in BluePrint Edition.
-Electronics (PCBCraft) follows the same shape.
+Status: built for Simulate (FieldCraft), Manufacture (CamCraft) and Electronics (PCBCraft) in
+BluePrint Edition.
 
 RFC 0001 (`docs/rfcs/0001-craft-bridge.md`) plans a bridge between separate apps through an
 exchange file. BluePrint Edition runs the Crafts in SolidCraft's own process, on the same kernel
@@ -133,11 +133,24 @@ The SolidCraft half is meant to be shared. Only the receiving end differs betwee
   operation with a followed pick is marked for review before posting, and a pick that cannot
   follow stays and is listed in the strip by operation and face name. Generate refuses that
   operation (and Regenerate all), naming the picks, until the pick is made again. With nothing
-  broken, the stale toolpaths regenerate after the update. Not yet: the link isn't saved with
-  the CAM project, so a reopened design is linked again by taking the body once more.
-- PCBCraft (Electronics): two directions. The enclosure outline and mount points go Design to
-  PCB the same way (sketch-level names instead of faces). The board comes back PCB to Design as a
-  linked body, the way Insert Design links are made.
+  broken, the stale toolpaths regenerate after the update. The link is saved with the design,
+  beside the CAM project (`manufacture_link` under the Crafts' work, decision 12), so a reopened
+  design is linked again. CamCraft's status bar is hidden while it is embedded: what it says shows
+  as SolidCraft's status, except a broken pick, which only the strip names.
+- PCBCraft (Electronics), built (`crates/ui-egui/src/pcb_link.rs`): two directions.
+  **Make Board from Face** (a flat face's menu, or `electronics.execute {command:
+  "board_from_face"}`) hands the face's loops, in the face's own plane, to PCBCraft as the Board
+  Outline (a new board when none is open; the outline drawings replaced otherwise). The link keeps
+  the face by its persistent name; a changed outline shows **Design changed** on the strip under
+  Electronics with **Update** and *Update automatically*. **Send Board to Design** builds the
+  board back as a body `Board` on the face: a sketch of the outline extruded by the board's
+  thickness away from the face, and a box per placed part (its fabrication outline, else its
+  courtyard, else its lands) at its package's typical height, on its side (PCBCraft's footprints
+  carry no 3D height yet). Sent again, or after an update once it was sent, the board's sketches
+  are deleted and it is rebuilt in place, one undo step each time. A face that is gone or no
+  longer flat is named on the strip and blocks Update and Send. The link is saved with the
+  design beside the board (`electronics_link`). Not yet: mount points as named sketch points, and
+  the board as a linked component (it is an ordinary body the link rebuilds).
 - `DesignLink.app` names the source app, so a link from another app can be added later.
 
 ## Decisions

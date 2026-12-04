@@ -92,6 +92,9 @@ pub(crate) struct State {
     /// The live link from Design to Manufacture (`crate::cam_link`).
     #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
     pub(crate) cam: crate::cam_link::State,
+    /// The live link between Design and Electronics (`crate::pcb_link`).
+    #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+    pub(crate) pcb: crate::pcb_link::State,
     /// Which design owns the Crafts' work, kept in its file (`crate::craft_keep`).
     pub(crate) keep: crate::craft_keep::State,
     /// SolidCraft's pages in place of the Crafts' start pages (`crate::craft_start`).
@@ -601,7 +604,10 @@ fn link_strip(app: &mut SolveApp, ui: &mut egui::Ui, craft: Craft) -> Option<egu
             crate::cam_link::tick(app);
             Some(crate::cam_link::strip(app, ui))
         }
-        Craft::Electronics => None,
+        Craft::Electronics => {
+            crate::pcb_link::tick(app, ui.ctx());
+            Some(crate::pcb_link::strip(app, ui))
+        }
     }
 }
 
@@ -963,6 +969,11 @@ pub(crate) mod hosts {
         /// CamCraft's shell, once Manufacture is made.
         pub(crate) fn manufacture_shell(&mut self) -> Option<&mut blueprint_crafts::cam::egui_app::EmbeddedShell> {
             self.manufacture.as_mut().map(|m| &mut m.shell)
+        }
+
+        /// PCBCraft, once Electronics is made.
+        pub(crate) fn electronics_app(&mut self) -> Option<&mut blueprint_crafts::pcb::PcbApp> {
+            self.electronics.as_mut().map(|e| &mut e.app)
         }
 
         /// The Crafts with work their file does not hold.

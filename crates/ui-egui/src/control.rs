@@ -938,6 +938,8 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) ->
         "simulate.execute" => wrap(crate::craft_link::execute(app, p)),
         #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
         "manufacture.execute" => wrap(crate::cam_link::execute(app, p)),
+        #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+        "electronics.execute" => wrap(crate::pcb_link::execute(app, p)),
         "ui.library" => match crate::parts_library::control(app, p) {
             Ok(v) => ok(v),
             Err(e) => err(e),

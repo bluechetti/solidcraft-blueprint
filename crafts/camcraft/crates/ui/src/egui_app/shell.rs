@@ -142,13 +142,17 @@ pub(crate) fn shell_layout(
             });
     }
     dock.settle(state);
-    egui::Panel::bottom("status")
-        .frame(egui::Frame::NONE)
-        .exact_size(theme::status_h(&pal))
-        .show(ui, |ui| {
-            let _s = crate::frame_cost::span("ui/status");
-            panes::status(ui, &mut *state, &pal, icons);
-        });
+    // A host shows the status in its own notifications (`EmbeddedShell::host_take_status`) and
+    // offers Regenerate all on its own link strip, so the bar is CamCraft's own window's.
+    if !host_chrome() {
+        egui::Panel::bottom("status")
+            .frame(egui::Frame::NONE)
+            .exact_size(theme::status_h(&pal))
+            .show(ui, |ui| {
+                let _s = crate::frame_cost::span("ui/status");
+                panes::status(ui, &mut *state, &pal, icons);
+            });
+    }
     // #667: the Setups page pick sweep runs here, once a frame, whatever
     // the dock shows. Viewport clicks route inside the dock (egui_dock
     // draws leaves breadth-first, so in the default layout the viewport

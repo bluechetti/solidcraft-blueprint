@@ -122,7 +122,7 @@ use serde_json::{Value, json};
 
 pub use editor_windows::{APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
 pub use pcbcraft_chrome::i18n::LanguageChoice;
-pub use embedded::{HostMenuRow, HostWorkspace};
+pub use embedded::{HostBoard, HostMenuRow, HostPart, HostWorkspace, typical_height_mm};
 pub use pcbcraft_chrome::icon_set;
 pub use preferences::{Navigation, Preferences, ScrollAction, ThemeChoice, ZoomAround};
 use project_files::SaveFormat;

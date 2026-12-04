@@ -2458,6 +2458,9 @@ impl UiTarget {
     }
 }
 
+/// How a refusal names the picks a design's update broke ([`State::link_refusal`]).
+pub(crate) const LINK_GONE: &str = "the design changed and these picks are gone";
+
 impl State {
     #[must_use]
     pub fn new() -> Self {
@@ -2956,7 +2959,7 @@ impl State {
             return None;
         }
         let each: Vec<String> = broken.iter().map(|n| format!("{} '{}' in {}", n.kind, n.names.join(", "), n.label)).collect();
-        Some(format!("the design changed and these picks are gone: {} - pick them again", each.join("; ")))
+        Some(format!("{LINK_GONE}: {} - pick them again", each.join("; ")))
     }
 
     /// Arm the Drill page's "Detect holes" click: recognize against the

@@ -1277,6 +1277,13 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.lookAt", "Look At", "lookat").on(sel.iter().any(|s| planar(&s))));
         let marked = matches!(sel, [Sel::Face { body, index, .. }] if crate::print_face_ui::is_print_face(app, body, *index));
         v.push(cmd(app, "body.print_face", if marked { "Clear Print Face" } else { "Print Face" }).on(one_flat));
+        // BluePrint Edition: the face's outline becomes a board in Electronics, linked.
+        #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+        if one_flat
+            && let [Sel::Face { body, index, .. }] = sel
+        {
+            v.push(crate::pcb_link::menu_item(body, *index));
+        }
         // The face right-clicked (else the last planar one selected) starts a section on its
         // plane, or its plane joins the one on show.
         let same_face =
@@ -2910,6 +2917,8 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.clear" => drop(app.run("select.clear", json!({}))),
         "ui.unsection" => drop(app.run("inspect.section", json!({"clear": true}))),
         "ui.analysisVisible" => crate::browser::set_analysis_shown(app, app.session.section_folder.is_some()),
+        #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+        "ui.boardFromFace" => crate::pcb_link::board_from_face_interactive(app, &p),
         "ui.sectionView" => {
             if let Some(face) = p.get("face").and_then(|f| serde_json::from_value::<Sel>(f.clone()).ok()) {
                 section_view(app, face);

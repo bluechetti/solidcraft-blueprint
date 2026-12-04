@@ -43,7 +43,185 @@ pub struct HostWorkspace {
     pub planned: bool,
 }
 
+/// The board as a host builds it as a body (SolidCraft's Electronics link): its outline loops
+/// (the outer one first) and its parts' boxes, in mm in the board's own frame (x right, y up, as
+/// the outline was handed over: board Y is turned over), and its thickness.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostBoard {
+    pub thickness_mm: f64,
+    pub outline: Vec<Vec<[f64; 2]>>,
+    pub parts: Vec<HostPart>,
+}
+
+/// One placed part as a box: its reference, the box's corners on the board, its height above
+/// the board's face and whether it sits on the bottom.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostPart {
+    pub reference: String,
+    pub definition: String,
+    pub min: [f64; 2],
+    pub max: [f64; 2],
+    pub height_mm: f64,
+    pub bottom: bool,
+}
+
+/// A part's height above the board by its footprint, mm: PCBcraft's footprints carry no 3D
+/// height, so each package family has a typical one (a header's plastic and pins, a chip's
+/// body); anything unknown stands 1 mm.
+pub fn typical_height_mm(definition: &str) -> f64 {
+    let d = definition.to_ascii_lowercase();
+    let table: [(&str, f64); 12] = [
+        ("header", 8.5),
+        ("soic", 1.75),
+        ("sot563", 0.6),
+        ("sot323", 1.0),
+        ("sot23", 1.1),
+        ("sod123", 1.35),
+        ("1206", 0.65),
+        ("0805", 0.6),
+        ("0603", 0.45),
+        ("0402", 0.35),
+        ("led", 0.6),
+        ("bga", 1.2),
+    ];
+    table.iter().find(|(key, _)| d.contains(key)).map_or(1.0, |(_, h)| *h)
+}
+
+const NM: f64 = 1_000_000.0;
+
 impl PcbApp {
+    /// Make the board's outline `loops` (mm, the outer loop first, in the host's frame: x right,
+    /// y up): a new board project when none is open, then every Board Outline drawing replaced
+    /// by one closed drawing per loop, as one edit each. The board is shown, fitted.
+    pub fn host_board_outline(&mut self, ctx: &egui::Context, loops: &[Vec<[f64; 2]>]) -> Result<String, String> {
+        if loops.is_empty() || loops.iter().any(|l| l.len() < 3) {
+            return Err("the outline needs a closed loop of at least three points".into());
+        }
+        let has_board = self.session.project().is_some_and(|p| p.board_target().is_some());
+        if self.home || !has_board {
+            self.start_new_project_in(crate::editor_view::Workspace::Board);
+            if let Some(why) = self.message.take() {
+                return Err(why);
+            }
+        }
+        let (target, outline_layer, old) = {
+            let project = self.session.project().ok_or("no project is open")?;
+            let target = project.board_target().ok_or("the project has no board")?;
+            let view = project.board_view(target).ok_or("the board is unavailable")?;
+            let layers = view.layers();
+            let outline: Vec<_> = layers.iter().filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).map(|l| l.id).collect();
+            let layer = *outline.first().ok_or("the board has no outline layer")?;
+            let old: Vec<_> = view.drawings().into_iter().filter(|d| outline.contains(&d.layer)).map(|d| d.id).collect();
+            (target, layer, old)
+        };
+        for id in old {
+            self.host_apply(pcbcraft_engine::DELETE_DRAWING, serde_json::json!({"board": target.board, "drawing": id}))?;
+        }
+        for each in loops {
+            let points: Vec<Value> =
+                each.iter().map(|[x, y]| serde_json::json!({"x_nm": (x * NM).round() as i64, "y_nm": (-y * NM).round() as i64})).collect();
+            self.host_apply(
+                pcbcraft_engine::ADD_DRAWING,
+                serde_json::json!({"board": target.board, "layer": outline_layer, "points": points, "closed": true}),
+            )?;
+        }
+        if !matches!(self.views.active.target(), Some(crate::editor_view::DocumentTarget::Board(_))) {
+            self.views.active.open_document(crate::editor_view::DocumentTarget::Board(target), &self.session);
+        }
+        self.views.active.camera.request_fit();
+        self.repaint_editors(ctx);
+        ctx.request_repaint();
+        Ok(format!("board outline: {} loop(s)", loops.len()))
+    }
+
+    /// Run project command `id` with `params` (its `expected_revision` filled in) as a menu would;
+    /// why it was refused otherwise.
+    pub fn host_apply(&mut self, id: &str, mut params: Value) -> Result<(), String> {
+        if let Some(object) = params.as_object_mut() {
+            object.entry("expected_revision").or_insert(serde_json::json!(self.session.revision()));
+        }
+        self.run(id, &params);
+        match self.message.take() {
+            Some(why) => Err(format!("{id}: {why}")),
+            None => Ok(()),
+        }
+    }
+
+    /// Place a two-pin part on the board at `at` (mm, the host's frame): the starter library's
+    /// resistor symbol on the schematic, given footprint `footprint` (revision `revision`) of
+    /// the basic components, pin 1 to pad 1. For a host's scripts; returns its reference.
+    pub fn host_place_part(&mut self, footprint: &str, revision: u64, at: [f64; 2]) -> Result<String, String> {
+        let before = self.session.project().map_or(0, |p| p.symbols().len());
+        self.host_apply(pcbcraft_engine::PLACE_RESISTOR, serde_json::json!({"x_nm": 0, "y_nm": (before as i64) * 10_000_000}))?;
+        let component = {
+            let project = self.session.project().ok_or("no project is open")?;
+            project.symbols().get(before).ok_or("the part was not placed")?.component_id()
+        };
+        self.host_apply(
+            "pcb.assign_footprint",
+            serde_json::json!({"component": component, "library": "basic-components", "definition": footprint,
+                "definition_revision": revision, "mapping": {"1": "1", "2": "2"}}),
+        )?;
+        self.host_apply(
+            "pcb.place_assigned_footprint",
+            serde_json::json!({"component": component, "x_nm": (at[0] * NM).round() as i64, "y_nm": (-at[1] * NM).round() as i64}),
+        )?;
+        let project = self.session.project().ok_or("no project is open")?;
+        let target = project.board_target().ok_or("the project has no board")?;
+        let view = project.board_view(target).ok_or("the board is unavailable")?;
+        Ok(view.footprints().last().map(|f| f.reference.to_string()).unwrap_or(component))
+    }
+
+    /// The open board as a host builds it ([`HostBoard`]); why not when there is none.
+    pub fn host_board(&self) -> Result<HostBoard, String> {
+        use pcbcraft_engine::board::{definition::GraphicPurpose, setup::LayerPurpose};
+        let project = self.session.project().ok_or("no board is open in Electronics")?;
+        let target = project.board_target().ok_or("the Electronics project has no board")?;
+        let view = project.board_view(target).ok_or("the board is unavailable")?;
+        let layers = view.layers();
+        let mm = |p: &pcbcraft_engine::schematic::Point| [p.x_nm as f64 / NM, -(p.y_nm as f64) / NM];
+        let outline: Vec<Vec<[f64; 2]>> = view
+            .drawings()
+            .into_iter()
+            .filter(|d| d.closed && d.points.len() >= 3 && layers.iter().any(|l| l.id == d.layer && l.purpose == LayerPurpose::Outline))
+            .map(|d| d.points.iter().map(mm).collect())
+            .collect();
+        if outline.is_empty() {
+            return Err("the board has no closed outline".into());
+        }
+        let thickness_mm = pcbcraft_board_solid::BoardSolid::build(view)
+            .map_or(pcbcraft_board_solid::NOMINAL_THICKNESS_NM, |solid| solid.thickness.nm()) as f64
+            / NM;
+        let mut parts = Vec::new();
+        for footprint in view.footprints() {
+            // The body's outline drawn for fabrication, else its courtyard, else its lands.
+            let pick = |purpose: GraphicPurpose| -> Vec<pcbcraft_engine::schematic::Point> {
+                footprint.graphics.iter().filter(|g| g.purpose == purpose).flat_map(|g| g.points.iter().copied()).collect()
+            };
+            let mut points = pick(GraphicPurpose::Fabrication);
+            if points.len() < 2 {
+                points = pick(GraphicPurpose::Courtyard);
+            }
+            if points.len() < 2 {
+                points = footprint.pads.iter().flat_map(|pad| pad.copper.map(|c| c.to_vec()).unwrap_or_else(|| vec![pad.center])).collect();
+            }
+            let Some(first) = points.first().map(mm) else { continue };
+            let (min, max) = points.iter().map(mm).fold((first, first), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
+            if max[0] - min[0] < 1e-3 || max[1] - min[1] < 1e-3 {
+                continue;
+            }
+            parts.push(HostPart {
+                reference: footprint.reference.to_string(),
+                definition: footprint.definition.to_string(),
+                min,
+                max,
+                height_mm: typical_height_mm(&footprint.definition),
+                bottom: footprint.bottom,
+            });
+        }
+        Ok(HostBoard { thickness_mm, outline, parts })
+    }
+
     /// Draw without the app bar, for a host that shows its own bar above (see the module).
     pub fn set_embedded(&mut self, embedded: bool) {
         self.embedded = embedded;

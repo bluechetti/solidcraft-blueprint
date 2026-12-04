@@ -4380,7 +4380,7 @@ mod card_tests;
 /// The badge of a body Manufacture is linked to (`crate::cam_link`).
 #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
 fn cam_badge(app: &SolveApp, body: &str) -> Option<crate::ui_kit::IconBadge<'static>> {
-    crate::cam_link::badge(app, body)
+    crate::cam_link::badge(app, body).or_else(|| crate::pcb_link::badge(app, body))
 }
 
 #[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]

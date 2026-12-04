@@ -26,7 +26,8 @@ enum Pick {
 /// Draw the page in place of `craft` when it has nothing to work on. Returns whether it did.
 pub(crate) fn page(app: &mut SolveApp, ui: &mut egui::Ui, craft: Craft) -> bool {
     let i = craft.index();
-    let linking = craft == Craft::Simulate && app.craft_workspaces.link.pending();
+    let linking = (craft == Craft::Simulate && app.craft_workspaces.link.pending())
+        || (craft == Craft::Electronics && crate::pcb_link::pending(app));
     if linking || app.craft_workspaces.start.passed[i] || app.craft_workspaces.hosts.has_work(craft) {
         return false;
     }

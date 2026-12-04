@@ -1,0 +1,14 @@
+{
+  "en": {
+    "ui.pcb_link.linked": "Board outline from a face of {body} in {design}",
+    "ui.pcb_link.body_gone": "The design has no body `{body}` any more",
+    "ui.pcb_link.face_gone": "The face `{face}` of {body} is gone from the design",
+    "ui.pcb_link.face_not_flat": "The face `{face}` of {body} isn't flat any more",
+    "ui.pcb_link.broken_title": "The board's face is gone",
+    "ui.pcb_link.blocked": "{why}. Update and Send Board to Design wait until the board is made from a face again.",
+    "ui.pcb_link.send": "Send Board to Design",
+    "ui.pcb_link.sent": "The board is in the design as {body}, with {parts} part(s)",
+    "ui.pcb_link.no_link": "Electronics isn't linked to a design",
+    "Make Board from Face": "Make Board from Face"
+  }
+}

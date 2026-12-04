@@ -6,8 +6,14 @@
 
 use crate::SolveApp;
 
-/// The design property that holds the Crafts' work: `{manufacture?, simulate?, electronics?}`.
+/// The design property that holds the Crafts' work: `{manufacture?, simulate?, electronics?,
+/// manufacture_link?, electronics_link?}`.
 pub(crate) const KEY: &str = "org.solidcraft.blueprint.crafts";
+
+/// Beside the work under [`KEY`]: Manufacture's link to the design's body.
+const CAM_LINK: &str = "manufacture_link";
+/// Beside the work under [`KEY`]: Electronics' link to the design's face (its board outline).
+const PCB_LINK: &str = "electronics_link";
 
 /// Which design of the window owns the Crafts' work, and the designs looked at for kept work.
 #[derive(Default)]
@@ -75,8 +81,23 @@ pub(crate) fn stamp(app: &mut SolveApp) {
     if kept.is_empty() && app.session.doc.metadata.get(KEY).is_none() {
         return;
     }
-    let value: serde_json::Map<String, serde_json::Value> =
+    let mut value: serde_json::Map<String, serde_json::Value> =
         kept.into_iter().map(|(craft, text)| (craft.id().to_owned(), serde_json::Value::String(text))).collect();
+    // The live links to Manufacture and Electronics (`crate::cam_link`, `crate::pcb_link`): the
+    // work above was made from this design's bodies, so it is linked again when it is opened.
+    // A link not taken up again in this window (its Craft not shown since the design opened)
+    // is kept as the design had it.
+    let before = |key: &str| app.session.doc.metadata.get(KEY).and_then(|v| v.get(key)).cloned();
+    if value.contains_key("manufacture")
+        && let Some(link) = crate::cam_link::kept(app).or_else(|| before(CAM_LINK))
+    {
+        value.insert(CAM_LINK.to_owned(), link);
+    }
+    if value.contains_key("electronics")
+        && let Some(link) = crate::pcb_link::kept(app).or_else(|| before(PCB_LINK))
+    {
+        value.insert(PCB_LINK.to_owned(), link);
+    }
     let value = serde_json::Value::Object(value);
     if app.session.doc.metadata.get(KEY) != Some(&value) {
         app.session.doc_mut().metadata.0.insert(KEY.to_owned(), value);
@@ -113,8 +134,11 @@ pub(crate) fn restore(app: &mut SolveApp) {
         return;
     }
     for (id, text) in kept {
-        if let (Some(craft), serde_json::Value::String(text)) = (crate::craft_workspaces::Craft::from_id(&id), text) {
-            app.craft_workspaces.hosts.restore(craft, text);
+        match (crate::craft_workspaces::Craft::from_id(&id), text) {
+            (Some(craft), serde_json::Value::String(text)) => app.craft_workspaces.hosts.restore(craft, text),
+            (None, link) if id == CAM_LINK => crate::cam_link::restore(app, &link),
+            (None, link) if id == PCB_LINK => crate::pcb_link::restore(app, &link),
+            _ => {}
         }
     }
     app.craft_workspaces.keep.owner = Some(uid);

@@ -40,6 +40,8 @@ use super::{gpu, home, icons, theme, ui_scale, view_pass, world};
 /// every frame the host shows it; dropping it ends the document (the host
 /// asks first with [`EmbeddedShell::has_unsaved_changes`]).
 pub struct EmbeddedShell {
+    /// The status line as [`Self::host_take_status`] last handed it over.
+    status_seen: String,
     render: egui_wgpu::RenderState,
     dock_state: Workspace,
     view: View3D,
@@ -104,6 +106,7 @@ impl EmbeddedShell {
         };
 
         Ok(Self {
+            status_seen: String::new(),
             render: rs.clone(),
             dock_state,
             view,
@@ -205,6 +208,25 @@ impl EmbeddedShell {
     #[must_use]
     pub fn host_status(&self) -> String {
         self.state.status.clone()
+    }
+
+    /// The status line when it changed since the last call, and whether it is a refusal: a host
+    /// that hides CamCraft's status bar shows it in its own notifications. A refusal that only
+    /// repeats a broken pick the host shows already ([`Self::host_link_broken`]) is not handed
+    /// over again.
+    pub fn host_take_status(&mut self) -> Option<(String, bool)> {
+        let text = self.state.status.clone();
+        if text == self.status_seen {
+            return None;
+        }
+        self.status_seen.clone_from(&text);
+        if text.is_empty() || text == "ready" {
+            return None;
+        }
+        if text.contains(crate::state::LINK_GONE) && !self.state.link_broken().is_empty() {
+            return None;
+        }
+        Some((text.clone(), super::status_alert::is_alert(&self.state)))
     }
 
     /// Answer one MCP line on this document (`crate::mcp_host::answer_line`).

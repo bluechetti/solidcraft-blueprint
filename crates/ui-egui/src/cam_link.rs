@@ -25,7 +25,7 @@ use crate::SolveApp;
 
 /// The link: the design (its permanent id, its name and path when taken), the body (its name,
 /// and the feature that made it, to find it renamed) and the content hash taken.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Link {
     source_id: String,
     design: String,
@@ -57,7 +57,7 @@ pub(crate) struct State {
 
 /// The body of `world` the link names: by name when its feature agrees, else the one body its
 /// feature made (renamed since), else by name.
-fn find<'a>(world: &'a solidcraft_engine::doc::ModelState, name: &str, feature: Option<u64>) -> Option<&'a ModelBody> {
+pub(crate) fn find<'a>(world: &'a solidcraft_engine::doc::ModelState, name: &str, feature: Option<u64>) -> Option<&'a ModelBody> {
     let named = world.body(name);
     if let (Some(b), Some(f)) = (named, feature)
         && b.feature == f
@@ -105,7 +105,7 @@ fn payload(session: &solidcraft_engine::Session, design: &str, name: &str, featu
 }
 
 /// The open tab (as `documents::open_sessions` counts them) whose design has id `id`.
-fn source(app: &SolveApp, id: &str) -> Option<usize> {
+pub(crate) fn source(app: &SolveApp, id: &str) -> Option<usize> {
     crate::documents::open_sessions(app).iter().position(|s| crate::craft_link::design_id(s).as_deref() == Some(id))
 }
 
@@ -126,6 +126,25 @@ pub(crate) fn send(app: &mut SolveApp, name: &str) -> Result<Value, String> {
     state.changed = false;
     state.last = None;
     Ok(json!({"body": name, "design_id": id}))
+}
+
+/// The link as the design keeps it in its file (`crate::craft_keep`, key `manufacture_link`);
+/// `None` without one.
+pub(crate) fn kept(app: &SolveApp) -> Option<Value> {
+    serde_json::to_value(app.craft_workspaces.cam.link.as_ref()?).ok()
+}
+
+/// The link a design kept, linked again: the body is compared with the design on Manufacture's
+/// next frame, as after any edit.
+pub(crate) fn restore(app: &mut SolveApp, value: &Value) {
+    match serde_json::from_value::<Link>(value.clone()) {
+        Ok(link) => {
+            let state = &mut app.craft_workspaces.cam;
+            state.link = Some(link);
+            state.checked = None;
+        }
+        Err(e) => log::warn!("the design's Manufacture link does not read: {e}"),
+    }
 }
 
 /// Hand the linked body over again from the design, as it is now.
@@ -149,6 +168,11 @@ fn update(app: &mut SolveApp) -> Result<(), String> {
 /// Each Manufacture frame, before CamCraft draws: compare the linked body with the design, update
 /// automatically, and generate the stale toolpaths after an update.
 pub(crate) fn tick(app: &mut SolveApp) {
+    // CamCraft's status bar is hidden here: what it would say shows as SolidCraft's own status
+    // (a broken pick only on the strip, not twice).
+    if let Some((text, alert)) = app.craft_workspaces.hosts.manufacture_shell().and_then(|shell| shell.host_take_status()) {
+        app.set_localized_status(format!("{}: {text}", app.tr_label("Manufacture")), alert);
+    }
     if app.craft_workspaces.cam.regenerate && !app.craft_workspaces.hosts.machine_pending() {
         app.craft_workspaces.cam.regenerate = false;
         if let Some(shell) = app.craft_workspaces.hosts.manufacture_shell() {
@@ -165,6 +189,8 @@ pub(crate) fn tick(app: &mut SolveApp) {
     app.craft_workspaces.cam.source_open = tab.is_some();
     let Some(tab) = tab else { return };
     let session = crate::documents::open_sessions(app)[tab];
+    // The design's name as its tab shows it now (it was saved under a name since, or renamed).
+    let named = crate::documents::tab_name(app, session);
     let key = (session.document_id.clone(), session.revision);
     if app.craft_workspaces.cam.checked.as_ref() != Some(&key) {
         let (changed, gone) = match payload(session, &link.design, &link.body, link.feature) {
@@ -173,6 +199,9 @@ pub(crate) fn tick(app: &mut SolveApp) {
         };
         let state = &mut app.craft_workspaces.cam;
         (state.changed, state.gone, state.checked) = (changed, gone, Some(key));
+        if let Some(l) = state.link.as_mut() {
+            l.design = named;
+        }
     }
     let state = &app.craft_workspaces.cam;
     if state.changed
