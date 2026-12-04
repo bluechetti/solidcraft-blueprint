@@ -356,3 +356,44 @@ mod tests {
         assert_eq!(samples_line(&[]), "None");
     }
 }
+
+/// CamCraft's settings inside a host app's Settings (SolidCraft: BluePrint Edition's Manufacture
+/// page), drawn with the host's settings kit: Graphics, Tools and import, AI. Appearance and
+/// Updates are the host's. Each change applies and is kept at once, as in the window.
+pub(crate) fn host_settings(ui: &mut Ui, state: &mut State) {
+    use solidcraft_ui_kit as kit;
+    kit::settings_section(ui, "cam_graphics", "Graphics", |ui| {
+        let widths: Vec<LineWidth> = LineWidth::ALL.into_iter().collect();
+        let labels: Vec<String> = widths.iter().map(|w| line_label(*w)).collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let mut at = widths.iter().position(|w| *w == state.line_width).unwrap_or(0);
+        kit::row(ui, LINE_WIDTH, |ui| kit::dropdown(ui, "cam_host_line_width", &mut at, &labels));
+        if let Some(w) = widths.get(at).copied().filter(|w| *w != state.line_width) {
+            state.select_line_width(w);
+        }
+        let offered: Vec<Antialias> = Antialias::ALL.into_iter().filter(|a| antialias_refusal(state, *a).is_none()).collect();
+        let words: Vec<&str> = offered.iter().map(|a| a.word()).collect();
+        let mut at = offered.iter().position(|a| *a == state.antialias).unwrap_or(0);
+        kit::row(ui, ANTIALIAS, |ui| kit::dropdown(ui, "cam_host_antialias", &mut at, &words));
+        if let Some(a) = offered.get(at).copied().filter(|a| *a != state.antialias) {
+            state.select_antialias(a);
+        }
+        let mut on = state.show_gizmo_names;
+        if kit::checkbox(ui, super::settings_moved::SHOW_ORIGIN_NAMES, &mut on).changed() {
+            state.set_gizmo_names(on);
+        }
+    });
+    kit::settings_section(ui, "cam_tools", "Tools and import", |ui| {
+        let mut on = state.import_tool_holders;
+        if kit::checkbox(ui, super::settings_moved::IMPORT_HOLDERS, &mut on).changed() {
+            state.set_import_tool_holders(on);
+        }
+    });
+    kit::settings_section(ui, "cam_ai", "AI", |ui| {
+        let mut on = state.ai_chat.offline_only;
+        if kit::checkbox(ui, super::settings_moved::OFFLINE_ONLY, &mut on).changed() {
+            state.ai_chat.offline_only = on;
+            state.persist_prefs();
+        }
+    });
+}

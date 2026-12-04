@@ -126,6 +126,10 @@ fn command_dialogs_shrink_to_their_content_within_limits() {
     // The frame border and shadow add a little to the content limits.
     let slack = 4.0;
     for spec in solidcraft_engine::command_specs() {
+        // A Craft's command shows its workspace (Simulate takes the box), not a dialog.
+        if spec.id.starts_with("craft.") {
+            continue;
+        }
         h.call("ui.start", json!({"command": spec.id}));
         h.frames(4);
         for (layer, w) in window_widths(&h) {

@@ -68,7 +68,7 @@ impl Craft {
         }
     }
 
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self as usize
     }
 }
@@ -89,6 +89,11 @@ pub(crate) struct State {
     pub(crate) hosts: hosts::Hosts,
     /// The live link from Design to Simulate (`crate::craft_link`).
     pub(crate) link: crate::craft_link::State,
+    /// Which design owns the Crafts' work, kept in its file (`crate::craft_keep`).
+    pub(crate) keep: crate::craft_keep::State,
+    /// SolidCraft's pages in place of the Crafts' start pages (`crate::craft_start`).
+    #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+    pub(crate) start: crate::craft_start::State,
 }
 
 /// The Craft's workspace shown, if one is.
@@ -532,6 +537,7 @@ pub(crate) fn documents(_app: &SolveApp) -> Vec<(Craft, String, &'static str)> {
 fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let Some(craft) = active(app) else { return };
     crate::scenario::publish_rect(&format!("craft_workspace:{}", craft.id()), ui.max_rect());
+    crate::craft_keep::restore(app);
     if let Some(reason) = app.craft_workspaces.stopped[craft.index()].clone() {
         let title = tr!("ui.craft_workspace.stopped_title", craft = app.tr_label(craft.label()));
         let body = tr!("ui.craft_workspace.stopped", reason = &reason);
@@ -554,6 +560,7 @@ fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     retry(app, craft);
                 }
             }
+            None if start_page(app, ui, craft) => {}
             None => match link_strip(app, ui, craft) {
                 // Simulate under the live link's strip (`crate::craft_link`).
                 Some(rest) if rest != ui.max_rect() => {
@@ -565,6 +572,17 @@ fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             },
         },
     }
+}
+
+/// SolidCraft's page in place of `craft`'s start page, while it has nothing to work on.
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+fn start_page(app: &mut SolveApp, ui: &mut egui::Ui, craft: Craft) -> bool {
+    crate::craft_start::page(app, ui, craft)
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+fn start_page(_app: &mut SolveApp, _ui: &mut egui::Ui, _craft: Craft) -> bool {
+    false
 }
 
 /// Simulate's live link to the design: hand bodies over, follow the design, and draw its strip
@@ -809,6 +827,21 @@ pub(crate) mod hosts {
         /// File menu rows, bar buttons, commands and modes picked for a Craft, run in order on
         /// its next frame.
         queued: Vec<(Craft, String)>,
+        /// A body for Manufacture to machine (its name and an STL meshed from its B-rep), handed
+        /// over on Manufacture's next frame.
+        machine: Option<(String, Vec<u8>)>,
+        /// Work a design kept for each Craft (`crate::craft_keep`), opened on its next frame.
+        restore: [Option<String>; 3],
+    }
+
+    /// A Craft document's row: its kind ("Study") and its name, translated; the Crafts' own
+    /// placeholder for a document never saved ("Untitled") is left out.
+    fn named(kind: &str, name: Option<&str>) -> String {
+        let kind = solidcraft_ui_text::tr_label(kind);
+        match name.map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("untitled")) {
+            Some(name) => format!("{kind} · {name}"),
+            None => kind.to_owned(),
+        }
     }
 
     impl Hosts {
@@ -864,7 +897,140 @@ pub(crate) mod hosts {
             }
         }
 
-        pub(super) fn queue(&mut self, craft: Craft, id: &str) {
+        /// FieldCraft's app, made now if Simulate was not shown yet (Settings reads it).
+        pub(crate) fn simulate_made(
+            &mut self,
+            ctx: &egui::Context,
+            render: Option<&egui_wgpu::RenderState>,
+        ) -> Option<&mut blueprint_crafts::sim::ModelApp> {
+            if self.simulate.is_none() {
+                self.error_handler = render.is_some();
+                self.simulate = Some(Box::new(Simulate::new(ctx, render)));
+            }
+            self.simulate_app()
+        }
+
+        /// Draw `craft`'s settings in SolidCraft's Settings, making the Craft first if it was not
+        /// shown yet. Why it cannot be made, when it cannot.
+        pub(crate) fn settings(&mut self, craft: Craft, ui: &mut egui::Ui, render: Option<&egui_wgpu::RenderState>) -> Result<(), String> {
+            let ctx = ui.ctx().clone();
+            match craft {
+                Craft::Manufacture => {
+                    if self.manufacture.is_none() {
+                        if let Some(why) = &self.manufacture_failed {
+                            return Err(why.clone());
+                        }
+                        self.manufacture = Some(Box::new(Manufacture::new(&ctx, render)?));
+                    }
+                    if let Some(m) = self.manufacture.as_mut() {
+                        m.shell.host_settings(ui);
+                    }
+                }
+                Craft::Simulate => {
+                    if let Some(sim) = self.simulate_made(&ctx, render) {
+                        sim.host_settings(ui);
+                    }
+                }
+                Craft::Electronics => {
+                    let e = self.electronics.get_or_insert_with(|| Box::new(Electronics::new(&ctx, render)));
+                    e.app.host_settings(ui);
+                    e.keep_settings();
+                }
+            }
+            Ok(())
+        }
+
+        /// Machine body `name` (`stl`, meshed from its B-rep) on Manufacture's next frame.
+        pub(crate) fn machine(&mut self, name: &str, stl: Vec<u8>) {
+            self.machine = Some((name.to_owned(), stl));
+        }
+
+        /// The Crafts with work their file does not hold.
+        pub(crate) fn unsaved(&self) -> Vec<Craft> {
+            let mut out = Vec::new();
+            if self.manufacture.as_ref().is_some_and(|m| m.shell.has_unsaved_changes()) {
+                out.push(Craft::Manufacture);
+            }
+            if self.simulate.as_ref().is_some_and(|s| s.app.session.is_dirty()) {
+                out.push(Craft::Simulate);
+            }
+            if self.electronics.as_ref().is_some_and(|e| e.app.host_unsaved()) {
+                out.push(Craft::Electronics);
+            }
+            out
+        }
+
+        /// Each Craft's work as text a design keeps (`crate::craft_keep`): CamCraft's project,
+        /// FieldCraft's study and PCBCraft's packed project, the binary ones in base64. A Craft
+        /// with nothing open is left out.
+        pub(crate) fn kept(&self) -> Result<Vec<(Craft, String)>, String> {
+            let b64 = solidcraft_engine::doc::canvas::base64_encode;
+            let mut out = Vec::new();
+            if let Some(m) = self.manufacture.as_ref().filter(|m| !m.shell.model_names().is_empty()) {
+                out.push((Craft::Manufacture, m.shell.host_project_text()?));
+            } else if let Some(text) = self.restore[Craft::Manufacture.index()].clone() {
+                out.push((Craft::Manufacture, text));
+            }
+            if let Some(s) = self.simulate.as_ref().filter(|_| self.has_work(Craft::Simulate)) {
+                out.push((Craft::Simulate, b64(&s.app.session.host_bytes().map_err(|e| e.to_string())?)));
+            } else if let Some(text) = self.restore[Craft::Simulate.index()].clone() {
+                out.push((Craft::Simulate, text));
+            }
+            match self.electronics.as_ref().and_then(|e| e.app.host_project_bytes()) {
+                Some(bytes) => out.push((Craft::Electronics, b64(&bytes?))),
+                None => {
+                    if let Some(text) = self.restore[Craft::Electronics.index()].clone() {
+                        out.push((Craft::Electronics, text));
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        /// The design kept the Crafts' work ([`Hosts::kept`]): nothing of it is unsaved.
+        pub(crate) fn mark_kept(&mut self) {
+            if let Some(m) = self.manufacture.as_mut() {
+                m.shell.host_mark_saved();
+            }
+            if let Some(s) = self.simulate.as_mut() {
+                s.app.session.mark_kept();
+            }
+            if let Some(e) = self.electronics.as_mut() {
+                e.app.host_mark_kept();
+            }
+        }
+
+        /// Open `text` (as [`Hosts::kept`] gave it) in `craft` on its next frame.
+        pub(crate) fn restore(&mut self, craft: Craft, text: String) {
+            self.restore[craft.index()] = Some(text);
+            if craft == Craft::Manufacture {
+                self.machine = None;
+            }
+        }
+
+        /// `craft` has work open, or work on its way: SolidCraft's page stands in for its start
+        /// page otherwise.
+        pub(crate) fn has_work(&self, craft: Craft) -> bool {
+            if self.queued.iter().any(|(c, _)| *c == craft) || self.restore[craft.index()].is_some() {
+                return true;
+            }
+            match craft {
+                Craft::Manufacture => {
+                    self.machine.is_some() || self.manufacture.as_ref().is_some_and(|m| !m.shell.model_names().is_empty())
+                }
+                Craft::Electronics => self.electronics.as_ref().is_some_and(|e| !e.app.host_at_home()),
+                Craft::Simulate => self.simulate.as_ref().is_some_and(|s| {
+                    let session = &s.app.session;
+                    session.design.is_some()
+                        || !session.surfaces.is_empty()
+                        || !session.model.nodes().is_empty()
+                        || !session.model.sets().is_empty()
+                        || session.sources.link.is_some()
+                }),
+            }
+        }
+
+        pub(crate) fn queue(&mut self, craft: Craft, id: &str) {
             self.queued.push((craft, id.to_owned()));
         }
 
@@ -917,26 +1083,29 @@ pub(crate) mod hosts {
         }
 
         /// The Crafts' open work, for the design's browser.
-        pub(super) fn documents(&self) -> Vec<(Craft, String, &'static str)> {
+        pub(crate) fn documents(&self) -> Vec<(Craft, String, &'static str)> {
             let mut out = Vec::new();
             if let Some(m) = self.manufacture.as_ref() {
                 out.push((Craft::Manufacture, {
-                    let kind = solidcraft_ui_text::tr_label("CAM setup");
-                    m.shell.document_name().map_or_else(|| kind.to_owned(), |n| format!("{kind} · {n}"))
+                    let name = m.shell.document_name();
+                    named("CAM setup", name.as_deref())
                 }, "cam"));
             }
             if let Some(e) = self.electronics.as_ref().filter(|e| !e.app.host_at_home()) {
-                out.push((Craft::Electronics, {
-                    let kind = solidcraft_ui_text::tr_label("Board");
-                    e.app.host_document_name().map_or_else(|| kind.to_owned(), |n| format!("{kind} · {n}"))
-                }, "settings_plug"));
+                out.push((Craft::Electronics, named("Board", e.app.host_document_name().as_deref()), "settings_plug"));
             }
-            if let Some(s) = self.simulate.as_ref() {
+            // A Craft made only for its settings has no study to list.
+            if let Some(s) = self.simulate.as_ref().filter(|_| self.has_work(Craft::Simulate)) {
                 let name = s.app.model_name();
-                let kind = solidcraft_ui_text::tr_label("Study");
-                out.push((Craft::Simulate, if name.is_empty() { kind.to_owned() } else { format!("{kind} · {name}") }, "curvature_map"));
+                out.push((Craft::Simulate, named("Study", Some(name.as_str())), "curvature_map"));
             }
             out
+        }
+
+        /// The models in Manufacture's document, once CamCraft is made.
+        #[cfg(test)]
+        pub(super) fn manufacture_models(&self) -> Vec<String> {
+            self.manufacture.as_ref().map(|m| m.shell.model_names()).unwrap_or_default()
         }
 
         /// Whether `craft` is drawn without its own app bar, once it is made.
@@ -987,6 +1156,18 @@ pub(crate) mod hosts {
                         }
                     }
                     if let Some(manufacture) = self.manufacture.as_mut() {
+                        if let Some(text) = self.restore[Craft::Manufacture.index()].take() {
+                            manufacture.shell.host_open_project_text("CAM setup", &text);
+                            log::info!("Manufacture: {}", manufacture.shell.status());
+                            ui.ctx().request_repaint();
+                        }
+                        if let Some((name, stl)) = self.machine.take() {
+                            match manufacture.shell.host_import_model(&format!("{name}.stl"), &stl) {
+                                Ok(()) => log::info!("Manufacture: machining {name}"),
+                                Err(why) => log::warn!("Manufacture: {name} not taken: {why}"),
+                            }
+                            ui.ctx().request_repaint();
+                        }
                         for id in &queued {
                             manufacture.run(id);
                         }
@@ -998,6 +1179,15 @@ pub(crate) mod hosts {
                 }
                 Craft::Electronics => {
                     let electronics = self.electronics.get_or_insert_with(|| Box::new(Electronics::new(ui.ctx(), render)));
+                    if let Some(text) = self.restore[Craft::Electronics.index()].take() {
+                        let opened = solidcraft_engine::doc::canvas::base64_decode(&text)
+                            .ok_or_else(|| "not base64".to_owned())
+                            .and_then(|bytes| electronics.app.host_open_project_bytes(&bytes));
+                        if let Err(why) = opened {
+                            log::warn!("Electronics: the design's board did not open: {why}");
+                        }
+                        ui.ctx().request_repaint();
+                    }
                     for id in &queued {
                         if let Some(mode) = id.strip_prefix("mode:") {
                             electronics.app.enter_host_workspace(ui.ctx(), mode);
@@ -1015,6 +1205,15 @@ pub(crate) mod hosts {
                         Box::new(Simulate::new(ui.ctx(), render))
                     });
                     simulate.app.host.document = Some(document.to_owned());
+                    if let Some(text) = self.restore[Craft::Simulate.index()].take() {
+                        let opened = solidcraft_engine::doc::canvas::base64_decode(&text)
+                            .ok_or_else(|| "not base64".to_owned())
+                            .and_then(|bytes| simulate.app.session.host_load(&bytes).map_err(|e| e.to_string()));
+                        if let Err(why) = opened {
+                            log::warn!("Simulate: the design's study did not open: {why}");
+                        }
+                        ui.ctx().request_repaint();
+                    }
                     for id in &queued {
                         simulate.run(id);
                         ui.ctx().request_repaint();
@@ -1037,6 +1236,10 @@ pub(crate) mod hosts {
             let mut shell = blueprint_crafts::cam::egui_app::EmbeddedShell::new(render, ctx)?;
             // Its menu bar and ribbon are SolidCraft's File menu and ribbon row.
             shell.set_host_chrome(true);
+            // Its settings and recent files are kept in SolidCraft's settings folder.
+            if let Some(dir) = crate::craft_settings::dir(Craft::Manufacture) {
+                shell.host_settings_dir(&dir);
+            }
             log::info!("Manufacture: CamCraft made");
             Ok(Manufacture { shell })
         }
@@ -1085,6 +1288,9 @@ pub(crate) mod hosts {
     struct Electronics {
         app: blueprint_crafts::pcb::PcbApp,
         frame: eframe::Frame,
+        /// The file its settings are kept in, and their text as last written.
+        settings: Option<std::path::PathBuf>,
+        kept: String,
     }
 
     impl Electronics {
@@ -1098,8 +1304,26 @@ pub(crate) mod hosts {
             solidcraft_ui_kit::icons::add_fallback(blueprint_crafts::pcb::icon_set());
             let mut frame = eframe::Frame::_new_kittest();
             frame.wgpu_render_state = render.cloned();
+            // Its settings are kept in SolidCraft's settings folder, written when they change.
+            let settings = crate::craft_settings::dir(Craft::Electronics).map(|dir| dir.join("preferences.json"));
+            if let Some(text) = settings.as_ref().and_then(|file| std::fs::read_to_string(file).ok()) {
+                app.set_host_preferences_json(&text);
+            }
+            let kept = app.host_preferences_json();
             log::info!("Electronics: PCBCraft made");
-            Electronics { app, frame }
+            Electronics { app, frame, settings, kept }
+        }
+
+        /// Write the settings to SolidCraft's settings folder when they changed.
+        fn keep_settings(&mut self) {
+            let Some(file) = self.settings.as_ref() else { return };
+            let now = self.app.host_preferences_json();
+            if now != self.kept {
+                if let Err(e) = std::fs::write(file, &now) {
+                    log::warn!("{}: {e}", file.display());
+                }
+                self.kept = now;
+            }
         }
 
         /// PCBCraft's File menu, Home, Preferences and Help, as SolidCraft's File menu rows.
@@ -1119,6 +1343,7 @@ pub(crate) mod hosts {
 
         fn ui(&mut self, ui: &mut egui::Ui) {
             eframe::App::ui(&mut self.app, ui, &mut self.frame);
+            self.keep_settings();
         }
     }
 
@@ -1134,7 +1359,13 @@ pub(crate) mod hosts {
             // FieldCraft's words and icons beside SolidCraft's, which the window installed first.
             solidcraft_ui_text::add_fallback(blueprint_crafts::sim::theme::catalogs());
             solidcraft_ui_kit::icons::add_fallback(&blueprint_crafts::sim::icons::SET);
-            let mut app = blueprint_crafts::sim::ModelApp::new(Default::default());
+            // Its settings are kept in SolidCraft's settings folder (`crate::craft_settings`).
+            let services = blueprint_crafts::sim::files::Services {
+                prefs: crate::craft_settings::dir(Craft::Simulate)
+                    .map(|dir| blueprint_crafts::sim::files::PrefsStore::file(dir.join("prefs.json"))),
+                ..Default::default()
+            };
+            let mut app = blueprint_crafts::sim::ModelApp::new(Default::default()).with_services(services);
             // SolidCraft's bar is the window's: FieldCraft's File menu and buttons are in it.
             app.embedded = true;
             // Its workspace switcher and search box are SolidCraft's.
@@ -1150,15 +1381,13 @@ pub(crate) mod hosts {
             Simulate { app, chooser }
         }
 
-        /// FieldCraft's File menu, Start page, Settings and Help, as SolidCraft's File menu
+        /// FieldCraft's File menu, Settings and Help, as SolidCraft's File menu
         /// rows: what its app bar offered.
         fn file_rows(&self) -> Vec<crate::ui_kit::Item> {
             use crate::ui_kit::Item;
             let row = super::menu_row;
             let app = &self.app;
             let mut rows = vec![
-                row("start", "Simulate Start Page", "", "home", true),
-                Item::sep(),
                 row("file.new", "New", "Ctrl+N", "new", true),
                 row("file.open", "Open…", "Ctrl+O", "open", true),
                 row("file.sample", "Samples…", "", "open", true),
@@ -1255,6 +1484,8 @@ pub(crate) mod hosts {
         fn ui(&mut self, ui: &mut egui::Ui) {
             // FieldCrafts light or dark theme follows the windows: its own switch was on its bar.
             self.app.ui.dark = solidcraft_theme::is_dark();
+            // No History bar: the title bar's Undo and Redo step through the study.
+            self.app.ui.show_timeline = false;
             self.app.logic(ui.ctx());
             self.app.ui(ui);
         }
@@ -1364,8 +1595,20 @@ mod tests {
     fn simulate_has_one_app_bar_and_fieldcrafts_words_and_icons() {
         use serde_json::json;
         let mut h = crate::scenario::Harness::new();
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        h.app.services.pick_file = Some(Box::new(move |label: &str, extensions: &[&str]| {
+            seen.borrow_mut().push((label.to_owned(), extensions.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>()));
+            Box::pin(std::future::ready(None))
+        }));
         h.call("ui.workspace", json!({"workspace": "simulate"}));
         h.frames(2);
+        // No body and no study: SolidCraft's page, not FieldCraft's start page.
+        assert!(h.widget(tr!("ui.craft_start.simulate_none")).is_some(), "SolidCraft's page");
+        let open = h.widget(tr!("ui.craft_start.open_study")).expect("Open Study on the page");
+        h.call("ui.click", json!({"x": open[0], "y": open[1]}));
+        h.frames(3);
+        assert_eq!(asked.borrow().len(), 1, "the page's Open Study opened SolidCraft's chooser");
         assert_eq!(app_hosts(&mut h.app).embedded(Craft::Simulate), Some(true));
         // Every message FieldCraft names reads as its text, in SolidCraft's window.
         let english = blueprint_crafts::sim::theme::catalogs().iter().find(|c| c.id == "en").expect("FieldCraft's English");
@@ -1380,22 +1623,17 @@ mod tests {
         // The File menu: FieldCraft's rows, then the window's Preferences and Quit.
         let menu = crate::toolbar::file_rows(&h.app);
         let ids: Vec<_> = menu.iter().map(|row| row.id.as_str()).collect();
-        for id in ["craft:start", "craft:file.new", "craft:file.open", "craft:file.save", "craft:file.save_as", "craft:settings", "craft:help", "settings", "quit"]
+        for id in ["craft:file.new", "craft:file.open", "craft:file.save", "craft:file.save_as", "craft:settings", "craft:help", "settings", "quit"]
         {
             assert!(ids.contains(&id), "{id} in {ids:?}");
         }
+        assert!(!ids.contains(&"craft:start"), "no Craft start page: {ids:?}");
         assert!(!ids.contains(&"new_drawing"), "the design's rows give way: {ids:?}");
         // Open asks SolidCraft's chooser, as the design's Open does.
-        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let seen = asked.clone();
-        h.app.services.pick_file = Some(Box::new(move |label: &str, extensions: &[&str]| {
-            seen.borrow_mut().push((label.to_owned(), extensions.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>()));
-            Box::pin(std::future::ready(None))
-        }));
         crate::toolbar::run_file_row(&mut h.app, "craft:file.open");
         h.frames(3);
-        assert_eq!(asked.borrow().len(), 1, "FieldCraft's Open opened SolidCraft's chooser once");
-        assert!(!asked.borrow()[0].1.is_empty(), "with FieldCraft's file types");
+        assert_eq!(asked.borrow().len(), 2, "FieldCraft's Open opened SolidCraft's chooser once more");
+        assert!(!asked.borrow()[1].1.is_empty(), "with FieldCraft's file types");
         // Undo and Redo on SolidCraft's bar act on FieldCraft's model.
         assert_eq!(bar_action(&h.app, "undo"), Some(false), "nothing to undo yet");
         app_hosts(&mut h.app).simulate().unwrap().run("mesh.node.add", json!({"label": 99, "xyz": [0, 0, 0]})).unwrap();
@@ -1419,20 +1657,44 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.call("ui.workspace", serde_json::json!({"workspace": "electronics"}));
         h.frames(2);
+        // No board yet: SolidCraft's page, not PCBCraft's start page.
+        assert!(h.widget(tr!("ui.craft_start.board")).is_some(), "SolidCraft's page");
+        assert!(h.widget("Recent projects").is_none(), "not PCBCraft's start page");
+        let new_board = h.widget(tr!("ui.craft_start.new_schematic")).expect("New Schematic on the page");
+        h.call("ui.click", serde_json::json!({"x": new_board[0], "y": new_board[1]}));
+        h.frames(3);
         assert_eq!(app_hosts(&mut h.app).embedded(Craft::Electronics), Some(true));
+        assert!(h.widget(tr!("ui.craft_start.board")).is_none(), "the schematic, past the page");
         let ids: Vec<_> = crate::toolbar::file_rows(&h.app).into_iter().map(|row| row.id).collect();
-        for id in ["craft:home", "craft:project.new", "craft:open", "craft:save", "craft:save_as", "craft:preferences", "craft:help", "quit"] {
+        for id in ["craft:project.new", "craft:open", "craft:save", "craft:save_as", "craft:preferences", "craft:help", "quit"] {
             assert!(ids.iter().any(|each| each == id), "{id} in {ids:?}");
         }
+        assert!(!ids.iter().any(|each| each == "craft:home"), "no Craft start page: {ids:?}");
         for icon in ["zoom_in", "zoom_out", "zoom_selection"] {
             assert!(!solidcraft_ui_kit::icons::resolve(icon).placeholder, "PCBCraft's {icon} has artwork");
         }
-        assert_eq!(bar_action(&h.app, "save"), Some(false), "no project to save");
-        assert_eq!(bar_action(&h.app, "undo"), Some(false));
-        // Start a project from the menu: then it can be saved.
-        crate::toolbar::run_file_row(&mut h.app, "craft:project.new");
-        h.frames(3);
         assert_eq!(bar_action(&h.app, "save"), Some(true), "the new project can be saved");
+        // Its unsaved work is the design's: Quit and Close ask about it by name.
+        let unsaved = crate::craft_keep::unsaved_for(&h.app, &h.app.session);
+        assert!(unsaved.iter().any(|line| line.starts_with("Electronics")), "{unsaved:?}");
+        // Saved, the board is in the design's file and nothing is unsaved; opened again in
+        // another window, the board comes back in Electronics.
+        let dir = std::env::temp_dir().join(format!("solidcraft-craft-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("board.sc").to_string_lossy().into_owned();
+        h.call("ui.workspace", serde_json::json!({"workspace": "design"}));
+        let saved = h.call("engine.execute", serde_json::json!({"command": "file.save", "params": {"path": path}}));
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert!(h.app.session.doc.metadata.get(crate::craft_keep::KEY).is_some_and(|v| v.get("electronics").is_some()));
+        assert!(crate::craft_keep::unsaved_for(&h.app, &h.app.session).is_empty(), "kept with the design");
+        let mut again = crate::scenario::Harness::new();
+        again.app.run("doc.open", serde_json::json!({"path": path})).unwrap();
+        again.call("ui.workspace", serde_json::json!({"workspace": "electronics"}));
+        again.frames(3);
+        assert!(again.widget(tr!("ui.craft_start.board")).is_none(), "the design's board, not the page");
+        assert!(app_hosts(&mut again.app).has_work(Craft::Electronics));
+        assert!(crate::craft_keep::unsaved_for(&again.app, &again.app.session).is_empty(), "as it was saved");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// BluePrint Edition, one app: SolidCraft's command search finds the Crafts' commands from
@@ -1443,6 +1705,8 @@ mod tests {
     #[test]
     fn crafts_share_the_search_the_switcher_and_the_tree() {
         let mut h = crate::scenario::Harness::new();
+        // A body for Simulate to take, so there is a study to list under the design.
+        h.app.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10})).unwrap();
         h.frames(2);
         assert!(command_rows().iter().any(|r| r.0.starts_with("sim.")), "Simulate's commands");
         assert!(command_rows().iter().any(|r| r.0.starts_with("cam.")), "Manufacture's commands");
@@ -1489,10 +1753,16 @@ mod tests {
         };
         let mut h = crate::scenario::Harness::new();
         h.app.plugin_shaders.install(&render);
+        h.app.run("solid.box", serde_json::json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"})).unwrap();
         h.frames(2);
         assert!(!built(&h.app, Craft::Manufacture), "not made at startup");
         h.call("ui.workspace", serde_json::json!({"workspace": "manufacture"}));
         h.frames(3);
+        // The design's only body went straight in, with a setup round it: no page to pick from.
+        h.frames(3);
+        let names = app_hosts(&mut h.app).manufacture_models();
+        assert_eq!(names, ["Block"], "the body is CamCraft's model");
+        assert!(h.widget(tr!("ui.craft_start.machine")).is_none());
         let hosts = app_hosts(&mut h.app);
         assert_eq!(hosts.failed(Craft::Manufacture), None);
         assert!(built(&h.app, Craft::Manufacture), "made on first entry");
@@ -1515,6 +1785,26 @@ mod tests {
         assert_eq!(h.app.craft_workspaces.stopped[Craft::Manufacture.index()], None);
     }
 
+    /// No Craft start page: Manufacture with no body says so in SolidCraft's words; with more
+    /// than one it offers each body by name, without making CamCraft until one is picked.
+    #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+    #[test]
+    fn manufacture_offers_the_designs_bodies_in_place_of_a_start_page() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.workspace", serde_json::json!({"workspace": "manufacture"}));
+        h.frames(2);
+        assert!(h.widget(tr!("ui.craft_start.machine_none")).is_some(), "nothing to machine");
+        assert!(!built(&h.app, Craft::Manufacture));
+        h.call("ui.workspace", serde_json::json!({"workspace": "design"}));
+        h.app.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10, "body_name": "A"})).unwrap();
+        h.app.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "B"})).unwrap();
+        h.call("ui.workspace", serde_json::json!({"workspace": "manufacture"}));
+        h.frames(2);
+        assert!(h.widget(tr!("ui.craft_start.machine")).is_some(), "pick a body");
+        assert!(h.widget("A").is_some() && h.widget("B").is_some(), "each body by name");
+        assert!(!built(&h.app, Craft::Manufacture), "not made before a body is picked");
+    }
+
     /// Without the window's GPU, CamCraft cannot be made: Manufacture says why, offers to try
     /// again and the way back, and the rest of the window carries on.
     #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
@@ -1522,6 +1812,7 @@ mod tests {
     fn manufacture_without_a_gpu_says_why() {
         let mut h = crate::scenario::Harness::new();
         assert!(h.app.plugin_shaders.render_state().is_none(), "the harness has no window GPU");
+        h.app.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10})).unwrap();
         h.call("ui.workspace", serde_json::json!({"workspace": "manufacture"}));
         h.frames(3);
         assert!(!built(&h.app, Craft::Manufacture));

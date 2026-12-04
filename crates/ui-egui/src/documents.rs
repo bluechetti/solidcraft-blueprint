@@ -2847,6 +2847,14 @@ fn quit_step(app: &mut SolveApp) {
     }
 }
 
+/// Open tab `i`'s design.
+fn session_of_tab(app: &SolveApp, i: usize) -> Option<&Session> {
+    if i == app.docs.active || app.docs.slots.is_empty() {
+        return Some(&app.session);
+    }
+    app.docs.slots.get(i).and_then(Option::as_ref).map(|s| &s.session)
+}
+
 /// Is any open design unsaved (the web page asks before it is left)?
 pub fn any_dirty(app: &SolveApp) -> bool {
     (0..app.docs.count()).any(|i| dirty(app, i))
@@ -2864,7 +2872,8 @@ pub fn open_sessions(app: &SolveApp) -> Vec<&Session> {
 /// Closing tab `i` asks to save first: it has changes, and is not a STEP, IGES or mesh file
 /// opened and only looked at (#15111), whose file still holds all of it.
 fn dirty(app: &SolveApp, i: usize) -> bool {
-    let asks = |s: &Session| s.is_dirty() && !s.unchanged_import();
+    // The Crafts' unsaved work belongs to the design that keeps it (`crate::craft_keep`).
+    let asks = |s: &Session| (s.is_dirty() && !s.unchanged_import()) || !crate::craft_keep::unsaved_for(app, s).is_empty();
     if i == app.docs.active || app.docs.slots.is_empty() {
         return asks(&app.session);
     }
@@ -4018,6 +4027,9 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
     let save_label = if grouped { tr!("document.save_selected") } else { tr!("ui.save") };
     let mut show_tab = None;
     let mut row_action = None;
+    // The Crafts' unsaved work each design keeps, said by name under it.
+    let crafts: Vec<Vec<String>> =
+        (0..app.docs.count()).map(|t| session_of_tab(app, t).map(|s| crate::craft_keep::unsaved_for(app, s)).unwrap_or_default()).collect();
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_close_prompt"), "status_warning", &title)
         .tone(ui_kit::Tone::Warning)
         .actions(save_label, tr!("ui.cancel"), Some(tr!("ui.don_t_save")))
@@ -4077,6 +4089,9 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                                     session.path.as_deref().map_or_else(|| tr!("document.not_saved_yet"), crate::display_user_path);
                                                 let path = ui_kit::text(ui, shown, ui_kit::Text::Note("save_path"));
                                                 crate::scenario::publish_rect(&format!("save_many:path:{index}"), path.rect);
+                                                for line in crafts.get(*index).into_iter().flatten() {
+                                                    ui_kit::text(ui, &format!("•  {line}"), ui_kit::Text::Note("craft_work"));
+                                                }
                                             });
                                         });
                                     });
@@ -4089,6 +4104,15 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                 crate::scenario::publish_rect("save_many:list", list.inner_rect);
             } else {
                 ui_kit::text(ui, &tr!("document.unsaved_changes", name = &name_display), ui_kit::Text::Report("unsaved", false));
+                let mine = crafts.get(i).map(Vec::as_slice).unwrap_or_default();
+                if !mine.is_empty() {
+                    ui.add_space(solidcraft_theme::Tokens::get().space_8);
+                    ui_kit::text(ui, tr!("ui.craft_keep.with_it"), ui_kit::Text::Note("craft_work_title"));
+                    for (n, line) in mine.iter().enumerate() {
+                        let row = ui_kit::text(ui, &format!("•  {line}"), ui_kit::Text::Note("craft_work"));
+                        crate::scenario::publish_rect(&format!("save_prompt:craft:{n}"), row.rect);
+                    }
+                }
             }
         });
     if let Some((index, save)) = row_action {

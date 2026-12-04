@@ -152,6 +152,13 @@ mod live {
         error: Option<String>,
     }
 
+    impl State {
+        /// Bodies are on their way to Simulate, or wait for the answer to replace its study.
+        pub(crate) fn pending(&self) -> bool {
+            self.outbox.is_some() || self.asking.is_some()
+        }
+    }
+
     #[cfg(test)]
     impl State {
         /// `geometry.link`'s last reply.

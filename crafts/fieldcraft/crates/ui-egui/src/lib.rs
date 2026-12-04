@@ -2881,7 +2881,8 @@ impl ModelApp {
     pub fn set_link_auto_update(&mut self, on: bool) {
         if self.prefs.link_auto_update != on {
             self.prefs.link_auto_update = on;
-            self.save_prefs();
+            // Not a window setting `save_prefs` watches: saved as the units are.
+            self.prefs.save(self.services.prefs.as_ref());
         }
     }
 

@@ -158,3 +158,18 @@ The SolidCraft half is meant to be shared. Only the receiving end differs betwee
    lose its link.
 10. **`geometry.link` isn't in FieldCraft's catalogue.** It needs a host to hand bodies over, so
     it's listed as unlisted. It is still a journalled, undoable command.
+11. **No Craft start pages.** A Craft with nothing open shows SolidCraft's own page
+    (`craft_start.rs`): Manufacture and Simulate offer the design's bodies (a design of one body
+    goes straight in), Electronics starts a schematic or a PCB. Manufacture takes a body as an
+    STL meshed in memory from the live B-rep and opens onto a first setup with box stock 2 mm
+    round it. It is not linked yet: an update of the design does not reach its toolpaths.
+12. **The Crafts' work is kept in the design's file.** On Save, the work the design owns
+    (CamCraft's project text, FieldCraft's study and PCBCraft's packed project, the binary ones
+    in base64) goes into the design property `org.solidcraft.blueprint.crafts`, written without
+    an undo step (`craft_keep.rs`). The work belongs to the tab it was made or opened in, so its
+    unsaved changes make that design unsaved: Close and Quit ask about it, naming each Craft's
+    work. Opening the design again opens its work in the Crafts the first time a Craft's
+    workspace is shown, unless they hold unsaved work of another design.
+13. **The Crafts' settings are SolidCraft's.** Settings has a Workspaces group with a page per
+    Craft, drawn with SolidCraft's settings kit, and each Craft keeps its settings in
+    `crafts/<workspace>` in SolidCraft's settings folder, never in its own app's.

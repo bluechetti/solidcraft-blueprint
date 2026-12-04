@@ -972,6 +972,12 @@ impl Session {
     /// The current state is what `path` now holds.
     pub(crate) fn mark_saved(&mut self, path: String) {
         self.path = Some(path);
+        self.mark_kept();
+    }
+
+    /// A host app kept the study inside its own file ([`Session::host_bytes`]): nothing is
+    /// unsaved, and the study has no file of its own.
+    pub fn mark_kept(&mut self) {
         self.migrated_from = None;
         self.migration_notes.clear();
         self.saved_revision = Some(self.revision);

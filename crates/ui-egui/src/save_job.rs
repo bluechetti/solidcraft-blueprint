@@ -68,6 +68,8 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         app.set_localized_status(tr!("ui.edit_in_place_save_waits", name = &name), true);
         return false;
     }
+    // The Crafts' work this design owns goes into its file (`crate::craft_keep`).
+    crate::craft_keep::stamp(app);
     // The window's saves keep the bodies' display meshes, so a file browser can show the model
     // in 3D (Quick Look on macOS, #19328). An explicit `preview` wins.
     if let Some(given) = params.as_object_mut() {
@@ -240,6 +242,7 @@ pub fn tick(app: &mut SolveApp, wait: bool) {
         Some((copy, Ok(v), _)) => {
             let previous = app.session.path.clone();
             app.session.adopt_save(&copy);
+            crate::craft_keep::saved(app);
             crate::control::post_design_saved(app, &copy.document_id, previous);
             (Ok(v), false)
         }

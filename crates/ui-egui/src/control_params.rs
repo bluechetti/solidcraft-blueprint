@@ -304,10 +304,12 @@ pub(crate) struct Shortcut {
     pub replace: bool,
 }
 
-/// `ui.workspace {workspace?}`: built-in name or `plugin:<package>/<workspace>`.
+/// `ui.workspace {workspace?, mode?}`: built-in name or `plugin:<package>/<workspace>`, and a
+/// Craft's mode (Manufacture's machine, Electronics' schematic or PCB, Simulate's step).
 #[derive(Deserialize)]
 pub(crate) struct WorkspaceParams {
     pub workspace: Option<String>,
+    pub mode: Option<String>,
 }
 
 /// `ui.home {open?, sample?}`: `sample` is checked where it is read, against the samples there are.

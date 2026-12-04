@@ -211,7 +211,7 @@ impl State {
 
     /// The bytes twin of `open_project_path`. The document has no path
     /// afterwards (a browser file has none), so Save asks where.
-    fn open_project_bytes(&mut self, name: &str, data: &[u8]) {
+    pub(crate) fn open_project_bytes(&mut self, name: &str, data: &[u8]) {
         let Ok(text) = std::str::from_utf8(data) else {
             self.status = format!("open failed: {name} is not a CamCraft project (not text)");
             return;

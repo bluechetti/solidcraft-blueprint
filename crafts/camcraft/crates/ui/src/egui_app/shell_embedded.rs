@@ -66,9 +66,7 @@ impl EmbeddedShell {
         let mut state = State::new();
         // As the native window: generate on a worker, read the user's files.
         state.gen_jobs.background = true;
-        state.load_recent();
-        state.load_view();
-        state.load_prefs();
+        // The host names the settings folder (`Self::host_settings_dir`): never CamCraft's own.
         state.load_panel_setups();
         let dock_state = Workspace::start(&mut state);
         home::at_start(&mut state, &[]);
@@ -135,6 +133,61 @@ impl EmbeddedShell {
     /// [`Self::run_host`].
     pub fn set_host_chrome(&mut self, on: bool) {
         self.host_chrome = on;
+        if on {
+            // The host shows its own page while there is nothing to machine.
+            home::close(&mut self.state);
+        }
+    }
+
+    /// Machine a model the host hands in: `bytes` are a mesh file named `file_name` (an STL
+    /// meshed in memory from the host's live B-rep). One history step, as an import.
+    pub fn host_import_model(&mut self, file_name: &str, bytes: &[u8]) -> Result<(), String> {
+        home::close(&mut self.state);
+        self.state.host_import(file_name, bytes)?;
+        // The view frames the model, as an import from a file does once it has a setup.
+        self.run_host("inspect.frame");
+        Ok(())
+    }
+
+    /// The whole CamCraft document as project text, for a host to keep inside its own file.
+    pub fn host_project_text(&self) -> Result<String, String> {
+        camcraft_app::project::save_text(&self.state.world).map_err(|e| e.to_string())
+    }
+
+    /// Open project text a host kept ([`Self::host_project_text`]): the document it was, clean.
+    pub fn host_open_project_text(&mut self, name: &str, text: &str) {
+        home::close(&mut self.state);
+        self.state.open_project_bytes(name, text.as_bytes());
+    }
+
+    /// Keep CamCraft's settings, view settings and recent files in `dir` (in the host's settings
+    /// folder), read now: in place of CamCraft's own.
+    pub fn host_settings_dir(&mut self, dir: &std::path::Path) {
+        self.state.load_recent_from(dir.join("recent.json"));
+        self.state.load_view_from(&dir.join("view.json"));
+        self.state.load_prefs_from(dir.join("prefs.json"));
+    }
+
+    /// CamCraft's settings, drawn in a host's Settings page with its settings kit.
+    pub fn host_settings(&mut self, ui: &mut egui::Ui) {
+        super::settings_window::host_settings(ui, &mut self.state);
+    }
+
+    /// The host kept the document (in its own file): the work is saved.
+    pub fn host_mark_saved(&mut self) {
+        self.state.history.mark_clean();
+    }
+
+    /// The last line CamCraft said (what an import or an open reported).
+    #[must_use]
+    pub fn status(&self) -> &str {
+        &self.state.status
+    }
+
+    /// The models in the document, by name.
+    #[must_use]
+    pub fn model_names(&self) -> Vec<String> {
+        camcraft_app::model::model_entities(&self.state.world).into_iter().map(|(name, _)| name).collect()
     }
 
     /// The ribbon's machine-mode tabs and command groups, for the host's ribbon.

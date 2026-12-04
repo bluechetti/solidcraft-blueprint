@@ -58,7 +58,11 @@ mod control_joint_pose;
 mod control_params;
 pub mod control_switch;
 /// BluePrint Edition: the Manufacture, Electronics and Simulate workspaces, each a Craft's own UI.
+pub(crate) mod craft_keep;
 pub(crate) mod craft_link;
+pub(crate) mod craft_settings;
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+pub(crate) mod craft_start;
 pub(crate) mod craft_workspaces;
 pub mod crash_ui;
 mod cut_bodies;

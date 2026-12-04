@@ -287,6 +287,19 @@ impl Session {
         self.package_bytes(None, Keep::default(), self.external_results())
     }
 
+    /// The study as a host app keeps it inside its own file: geometry embedded (the host's file
+    /// is all there is), results left to be solved again.
+    pub fn host_bytes(&self) -> Result<Vec<u8>> {
+        self.file_bytes_with(None, Keep { results: false, geometry: true })
+    }
+
+    /// Open a study a host app kept ([`Session::host_bytes`]), as saved: it has no file of its own.
+    pub fn host_load(&mut self, bytes: &[u8]) -> Result<Value> {
+        let reply = load(self, bytes, None, true)?;
+        self.mark_kept();
+        Ok(reply)
+    }
+
     /// [`Session::file_bytes`], keeping what `keep` says.
     pub fn file_bytes_with(&self, base: Option<&Path>, keep: Keep) -> Result<Vec<u8>> {
         self.package_bytes(base, keep, if keep.results { self.external_results() } else { None })

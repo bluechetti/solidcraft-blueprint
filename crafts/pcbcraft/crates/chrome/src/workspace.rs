@@ -454,7 +454,13 @@ pub fn ribbon_with_controls(
     let controls_height = control_rows as f32 * (compact_height + 1.0);
     // Wrapped fields need their caption and the card's bottom padding below the shared group.
     let extra_controls = if pinned_fields > 0 && !side_controls { controls_height + t.space_24 + t.space_12 + 1.0 } else { 0.0 };
-    let height = RIBBON_HEIGHT + if wide { 0.0 } else { t.space_24 } + extra_tab_rows * t.control_height + extra_controls;
+    // Inside a host app the card is the host's ribbon card's height (SolidCraft's has no
+    // scroll gutter: its groups fold into menus instead).
+    let hosted = HOST_SWITCHER.with(std::cell::Cell::get);
+    let gutter = if hosted { RIBBON_SCROLL_GUTTER } else { 0.0 };
+    // Hosted, the card's own margin is thin above and below, as the host's tab row has its own.
+    let card_margin_y = if hosted { 1.0 } else { t.space_4 };
+    let height = RIBBON_HEIGHT - gutter + if wide { 0.0 } else { t.space_24 } + extra_tab_rows * t.control_height + extra_controls;
     let painter = ui.painter().clone();
     let background = painter.add(Shape::Noop);
     // Floating cards sit inside a margin; Compact cards meet the window edges and each other.
@@ -477,12 +483,14 @@ pub fn ribbon_with_controls(
                 }
                 // Reserve the leading column, then measure the command card before drawing its peer.
                 let workspace_rect = wide.then(|| ui.allocate_space(vec2(WORKSPACE_WIDTH, height)).1);
-                let ribbon_card = card(ui.ctx(), t.space_4).show(ui, |ui| {
+                let ribbon_card = card(ui.ctx(), t.space_4)
+                    .inner_margin(Margin { left: t.space_4 as i8, right: t.space_4 as i8, top: card_margin_y as i8, bottom: card_margin_y as i8 })
+                    .show(ui, |ui| {
                     // The joined-card spacing applies only between the two cards.
                     ui.spacing_mut().item_spacing = spacing;
                     ui.vertical(|ui| {
                         ui.set_width(ui.available_width());
-                        ui.set_min_height(height - 2.0 * (t.space_4 + 1.0));
+                        ui.set_min_height(height - 2.0 * (card_margin_y + 1.0));
                         if !wide {
                             let was_open = egui::Popup::is_id_open(ui.ctx(), picker_id(ui.ctx()));
                             let (rect, _) = ui.allocate_exact_size(vec2(WORKSPACE_COMPACT_WIDTH, t.space_24), Sense::hover());
@@ -530,14 +538,19 @@ pub fn ribbon_with_controls(
                                 }
                             });
                         });
-                        ui.separator();
-                        ui.spacing_mut().scroll.floating = false;
+                        if hosted {
+                            ui.add(egui::Separator::default().spacing(1.0));
+                        } else {
+                            ui.separator();
+                        }
+                        // Hosted, the scroll bar floats over the groups instead of taking a gutter.
+                        ui.spacing_mut().scroll.floating = hosted;
                         ui.spacing_mut().scroll.bar_width = RIBBON_SCROLL_GUTTER;
                         ui.spacing_mut().scroll.bar_inner_margin = 0.0;
                         ui.spacing_mut().scroll.bar_outer_margin = 0.0;
                         let width = ui.available_width();
                         let commands_width = if side_controls { (width - fixed_width - t.space_12).max(1.0) } else { width };
-                        let (_, row) = ui.allocate_space(vec2(width, solidcraft_ui_kit::ribbon::GROUP_HEIGHT + RIBBON_SCROLL_GUTTER));
+                        let (_, row) = ui.allocate_space(vec2(width, solidcraft_ui_kit::ribbon::GROUP_HEIGHT + RIBBON_SCROLL_GUTTER - gutter));
                         let commands = Rect::from_min_size(row.min, vec2(commands_width, row.height()));
                         let mut command_ui = ui
                             .new_child(egui::UiBuilder::new().id_salt("ribbon_command_host").max_rect(commands).layout(Layout::top_down(Align::Min)));

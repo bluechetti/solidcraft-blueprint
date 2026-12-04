@@ -4594,6 +4594,23 @@ impl State {
 
     /// Called on this thread when a worker result arrives (or inline
     /// fallback completes). Execution stays a normal history command.
+    /// A model handed in by a host app (BluePrint Edition: a SolidCraft body, meshed in memory
+    /// from the live B-rep), landed as a file import does: one history step.
+    pub(crate) fn host_import(&mut self, file_name: &str, bytes: &[u8]) -> Result<(), String> {
+        let command = ImportModel::from_bytes(file_name, bytes, None).map_err(|e| e.to_string())?;
+        self.finish_import(Ok(command));
+        // Straight onto a setup: the first one, with box stock 2 mm round the model.
+        if camcraft_app::setup::names(&self.world).is_empty() {
+            self.pending.push_back(CommandKind::CreateSetup { name: None, datum_from: None });
+            if let Some((shape, pos)) =
+                model::solid_world_aabb(&self.world).and_then(|b| camcraft_app::stock::fit_box(&b, 2.0))
+            {
+                self.pending.push_back(CommandKind::SetStock { shape, pos: [pos.x, pos.y, pos.z], yaw_deg: 0.0 });
+            }
+        }
+        Ok(())
+    }
+
     fn finish_import(&mut self, result: Result<ImportModel, CommandError>) {
         // #662: the file a landed import came from joins the recent models.
         let file = self.import_file.take();

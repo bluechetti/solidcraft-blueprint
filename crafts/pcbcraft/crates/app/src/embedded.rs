@@ -83,6 +83,58 @@ impl PcbApp {
         self.home
     }
 
+    /// PCBCraft's settings, drawn in a host's Settings page.
+    pub fn host_settings(&mut self, ui: &mut egui::Ui) {
+        preferences::host_settings(ui, &mut self.preferences);
+    }
+
+    /// The settings as text, for the host to keep in its own settings folder.
+    pub fn host_preferences_json(&self) -> String {
+        serde_json::to_string_pretty(&self.preferences).unwrap_or_default()
+    }
+
+    /// Wear settings the host kept ([`Self::host_preferences_json`]); text that does not read
+    /// leaves the settings as they are.
+    pub fn set_host_preferences_json(&mut self, text: &str) {
+        if let Ok(preferences) = serde_json::from_str(text) {
+            self.preferences = preferences;
+        }
+    }
+
+    /// The open project has changes neither its file nor the host's holds.
+    pub fn host_unsaved(&self) -> bool {
+        let kept = self.host_kept.as_ref().zip(self.session.snapshot()).is_some_and(|(kept, now)| std::sync::Arc::ptr_eq(kept, &now));
+        !self.home && self.files.dirty(&self.session) && !kept
+    }
+
+    /// The open project as packed bytes, for the host to keep inside its own file; `None` with
+    /// none open.
+    pub fn host_project_bytes(&self) -> Option<Result<Vec<u8>, String>> {
+        if self.home {
+            return None;
+        }
+        self.session.snapshot().map(pcbcraft_engine::persistence::encode_packed)
+    }
+
+    /// The host kept the open project ([`Self::host_project_bytes`]): nothing is unsaved.
+    pub fn host_mark_kept(&mut self) {
+        self.host_kept = self.session.snapshot();
+    }
+
+    /// Open a project the host kept ([`Self::host_project_bytes`]), on its schematic.
+    pub fn host_open_project_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let project = pcbcraft_engine::persistence::decode_packed(bytes)?.project;
+        self.session.open_snapshot(project);
+        self.host_kept = self.session.snapshot();
+        if let Some(project) = self.session.project() {
+            let target = crate::editor_view::DocumentTarget::Sheet(project.sheet_target());
+            self.views.active.open_document(target, &self.session);
+            self.views.active.camera.request_fit();
+        }
+        self.home = false;
+        Ok(())
+    }
+
     /// The open project's name, for the host's browser.
     pub fn host_document_name(&self) -> Option<String> {
         self.project_title().map(|(name, _)| name)
@@ -99,8 +151,6 @@ impl PcbApp {
         let can_save = ready && self.can_save_project();
         let title = |id: &str| command(id).map_or(id, |c| c.title).to_owned();
         let mut rows = vec![
-            HostMenuRow::action("home", "Electronics Start Page", "", "home", true),
-            HostMenuRow::separator(),
             HostMenuRow::action("project.new", title("project.new"), "Ctrl+N", "new", ready && self.session.available("project.new")),
             HostMenuRow::action("open", "Open…", "Ctrl+O", "open", ready),
         ];
@@ -199,6 +249,8 @@ impl PcbApp {
         match id {
             "home" => self.show_home(),
             "project.new" => self.new_project(ctx),
+            // The host's own start page offers a board as well as a schematic.
+            "new_board" => self.unless_unsaved(crate::unsaved::Then::NewBoard, ctx),
             "open" => self.open_project_file(ctx),
             #[cfg(not(target_arch = "wasm32"))]
             "import" => self.request_kicad_import(ctx),

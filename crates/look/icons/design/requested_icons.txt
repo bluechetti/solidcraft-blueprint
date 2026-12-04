@@ -203,6 +203,7 @@ import	false
 import_tray	false
 include	false
 infinite	false
+insert_mesh	false
 inspect	false
 interference	false
 intersect	false
@@ -340,6 +341,7 @@ select_parts	false
 select_sketch	false
 send	false
 settings	false
+settings_plug	false
 settings_profile	false
 shaft_spline	false
 sheet	false

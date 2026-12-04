@@ -144,6 +144,11 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
             // The toolkit's `nav_bar::paint_slots` only fades a disabled slot, which still hovers,
             // clicks and reads as enabled, so each button is drawn in its own enabled scope.
             for (slot, rect) in &bar.slots {
+                // Separators share one id: painted, never a button (two would clash).
+                if slot.kind == NavigationKind::Separator {
+                    solidcraft_ui_kit::navigation_separator(ui, *rect);
+                    continue;
+                }
                 let (command, label, key) = describe(slot.id, sheet);
                 let response = ui
                     .add_enabled_ui(enabled(slot), |ui| {

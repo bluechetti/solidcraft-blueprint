@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.craft_start.machine": "Pick a body to machine",
+    "ui.craft_start.machine_body": "Manufacture makes a CAM setup for the body you pick, from the design as it is now.",
+    "ui.craft_start.machine_none": "Nothing to machine yet",
+    "ui.craft_start.machine_none_body": "Model a body in Design, then come back to make its toolpaths.",
+    "ui.craft_start.simulate": "Pick a body to simulate",
+    "ui.craft_start.simulate_body": "Simulate links the body you pick to a new study and follows the design as it changes.",
+    "ui.craft_start.simulate_none": "Nothing to simulate yet",
+    "ui.craft_start.simulate_none_body": "Model a body in Design, or open a study you saved.",
+    "ui.craft_start.open_study": "Open Study…",
+    "ui.craft_start.board": "Start a board",
+    "ui.craft_start.board_body": "Draw the schematic first, or go straight to the PCB.",
+    "ui.craft_start.new_schematic": "New Schematic",
+    "ui.craft_start.new_board": "New PCB",
+    "ui.craft_start.open_board": "Open Board…",
+    "ui.craft_keep.with_it": "Saved with it, from the other workspaces:",
+    "prefs.structure.workspaces": "Workspaces",
+    "ui.craft_settings.manufacture_intro": "How Manufacture draws toolpaths and imports tools.",
+    "ui.craft_settings.simulate_intro": "How Simulate shows studies, and how a study follows its design.",
+    "ui.craft_settings.electronics_intro": "How Electronics shows schematics and boards.",
+    "ui.craft_settings.link": "Design link",
+    "ui.craft_settings.update_automatically": "Update automatically",
+    "ui.craft_settings.update_automatically_hint": "A study linked to a design takes the design's changes as they are made, instead of waiting for Update. Never during a solve or meshing."
+  }
+}

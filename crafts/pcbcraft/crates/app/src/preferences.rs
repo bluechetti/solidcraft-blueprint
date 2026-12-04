@@ -736,6 +736,42 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
     });
 }
 
+/// PCBCraft's settings that still mean something inside a host app's Settings (SolidCraft:
+/// BluePrint Edition draws them on its Electronics page): the canvas, the schematic's wiring and
+/// how views follow the selection. The host's own pages hold the theme, scale and language.
+pub(crate) fn host_settings(ui: &mut Ui, preferences: &mut Preferences) {
+    use solidcraft_ui_kit as kit;
+    kit::settings_section(ui, "pcb_canvas", "Canvas", |ui| {
+        const GRIDS: [grid::Style; 3] = [grid::Style::Off, grid::Style::Dots, grid::Style::Lines];
+        let style = if preferences.grid_visible(true) { preferences.board_grid_style } else { grid::Style::Off };
+        let mut at = GRIDS.iter().position(|g| *g == style).unwrap_or(0);
+        let changed = kit::row(ui, "PCB grid", |ui| kit::segmented(ui, &mut at, &["Off", "Dots", "Lines"], kit::Segments::default()));
+        if changed {
+            let style = GRIDS[at];
+            if style != grid::Style::Off {
+                preferences.board_grid_style = style;
+            }
+            preferences.set_grid_visible(true, style != grid::Style::Off);
+        }
+        const UNITS: [Unit; 2] = [Unit::Mil, Unit::Mm];
+        let mut at = UNITS.iter().position(|u| *u == preferences.units).unwrap_or(0);
+        if kit::row(ui, "Units", |ui| kit::segmented(ui, &mut at, &["mil", "mm"], kit::Segments::default())) {
+            preferences.units = UNITS[at];
+        }
+    });
+    kit::settings_section(ui, "pcb_wiring", "Wiring", |ui| {
+        kit::checkbox(ui, "Auto-heal wires", &mut preferences.auto_heal_wires);
+    });
+    kit::settings_section(ui, "pcb_selection", "Selection", |ui| {
+        const FOLLOW: [SelectionFollow; 4] =
+            [SelectionFollow::Off, SelectionFollow::Both, SelectionFollow::SecondaryFollowsPrimary, SelectionFollow::PrimaryFollowsSecondary];
+        let labels = ["Highlight only", "All views", "Other views follow primary", "Primary follows other views"];
+        let mut at = FOLLOW.iter().position(|f| *f == preferences.selection_follow).unwrap_or(0);
+        kit::row(ui, "Follow selection", |ui| kit::dropdown(ui, "pcb_host_follow", &mut at, &labels));
+        preferences.selection_follow = FOLLOW[at];
+    });
+}
+
 /// Preview the percentage in the slider during a pointer drag and apply it on release.
 /// Keyboard steps apply immediately, while the number field applies a typed value on confirmation.
 fn interface_scale(ui: &mut Ui, scale: &mut u16, pending: &mut Option<u16>) {

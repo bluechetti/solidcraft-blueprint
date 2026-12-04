@@ -415,6 +415,32 @@ fn check(ui: &mut egui::Ui, label: &str, hint: &str, on: &mut bool) -> bool {
     kit::checkbox(ui, tr(label), on).backing_on_hover_text(tr(hint)).changed()
 }
 
+impl ModelApp {
+    /// FieldCraft's settings that still mean something inside a host app's Settings (SolidCraft:
+    /// BluePrint Edition draws them on its Simulate page, under its own heading): the units and
+    /// the browser card. Each change is kept as it is made, as on the General page.
+    pub fn host_settings(&mut self, ui: &mut egui::Ui) {
+        kit::settings_section(ui, "fc_units", tr("settings.units"), |ui| {
+            let labels: Vec<&str> = Preset::ALL.iter().map(|p| p.label()).collect();
+            let current = self.prefs.units.preset();
+            let mut selected = Preset::ALL.iter().position(|p| *p == current).unwrap_or(0);
+            kit::row(ui, tr("settings.units_display"), |ui| {
+                kit::dropdown(ui, "fc_host_settings_units", &mut selected, &labels).backing_on_hover_text(tr("settings.units_display_hint"))
+            });
+            if let Some(preset) = Preset::ALL.get(selected).copied().filter(|p| *p != current) {
+                self.set_default_units(DisplaySystem::new(preset));
+            }
+        });
+        kit::settings_section(ui, "fc_window", tr("settings.window"), |ui| {
+            // Where the browser's eye sits is SolidCraft's own setting (Settings › Design), not
+            // offered again here.
+            if check(ui, "settings.browser_float", "settings.browser_float_hint", &mut self.ui.browser_float) {
+                self.save_prefs();
+            }
+        });
+    }
+}
+
 /// A dim paragraph under a page's settings.
 fn note(ui: &mut egui::Ui, id: &str) {
     kit::text(ui, tr(id), kit::Text::Note(id));

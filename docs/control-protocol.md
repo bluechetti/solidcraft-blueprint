@@ -1535,8 +1535,10 @@ Other `ui.prefs` parameters:
 - `stand_up: true` stands up a just-opened Y-up file, `stand_up: false` leaves it as it is ("Leave it": the offer, dialog or note, closes and `offer_stand_up` stays on)
 - the dialog's buttons are the handles `stand_up:stand`, `stand_up:leave` and `stand_up:never`
 
-`ui.workspace {workspace?: "design" | "scan" | "manufacture" | "electronics" | "simulate" | "render" | "drawing" | "plugin:<plugin-id>/<workspace-id>"}`
-reads or changes the active workspace. `manufacture`, `electronics` and `simulate` (BluePrint Edition) show
+`ui.workspace {workspace?: "design" | "scan" | "manufacture" | "electronics" | "simulate" | "render" | "drawing" | "plugin:<plugin-id>/<workspace-id>", mode?}`
+reads or changes the active workspace. `mode` picks a mode of a Craft's workspace (the one named, or the one
+shown), by id or name as the reply's `modes` lists them: Manufacture's machine, Electronics' schematic or
+PCB, Simulate's step. In a Craft's workspace the reply adds `mode` and `modes` (`[{id, name, shown}]`). `manufacture`, `electronics` and `simulate` (BluePrint Edition) show
 CamCraft, PCBCraft and FieldCraft in the window; each Craft is made the first time its workspace is entered. Enabled plugins that declare `runtime.ui.workspaces` add their own
 workspaces to the same switcher. Unknown, disabled or inapplicable workspaces return an error;
 programmatic switching opens no dialogs. See [Plugin workspaces](plugins.md#plugin-workspaces).

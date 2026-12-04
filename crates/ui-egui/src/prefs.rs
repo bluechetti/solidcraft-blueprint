@@ -577,6 +577,9 @@ pub const PAGES: &[&str] = &[
     "Assistant",
     "Plugins",
     "Privacy",
+    "Manufacture",
+    "Simulate",
+    "Electronics",
 ];
 pub const PAGE_GENERAL: usize = 0;
 pub const PAGE_APPEARANCE: usize = 1;
@@ -592,6 +595,10 @@ pub const PAGE_SHORTCUTS: usize = 10;
 pub const PAGE_ASSISTANT: usize = 11;
 pub const PAGE_PLUGINS: usize = 12;
 pub const PAGE_PRIVACY: usize = 13;
+/// The Crafts' workspaces (`crate::craft_settings`).
+pub const PAGE_MANUFACTURE: usize = 14;
+pub const PAGE_SIMULATE: usize = 15;
+pub const PAGE_ELECTRONICS: usize = 16;
 /// What Preferences accepts for `parameter_list_rows`: `parameters.complete` answers at most 200.
 pub const PARAMETER_LIST_ROWS: std::ops::RangeInclusive<u16> = 5..=200;
 const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
@@ -721,6 +728,33 @@ const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
         scroll: true,
         draw: page_draw::<PAGE_PRIVACY>,
         defaults: page_defaults::<PAGE_PRIVACY>,
+    }),
+    prefs_window::Page::Host(prefs_window::HostPage {
+        icon: ui_kit::Icon::Kit("cam"),
+        label: "Manufacture",
+        group: Some("prefs.structure.workspaces"),
+        handle: "prefs:page:Manufacture",
+        scroll: true,
+        draw: page_draw::<PAGE_MANUFACTURE>,
+        defaults: page_defaults::<PAGE_MANUFACTURE>,
+    }),
+    prefs_window::Page::Host(prefs_window::HostPage {
+        icon: ui_kit::Icon::Kit("curvature_map"),
+        label: "Simulate",
+        group: None,
+        handle: "prefs:page:Simulate",
+        scroll: true,
+        draw: page_draw::<PAGE_SIMULATE>,
+        defaults: page_defaults::<PAGE_SIMULATE>,
+    }),
+    prefs_window::Page::Host(prefs_window::HostPage {
+        icon: ui_kit::Icon::Kit("settings_plug"),
+        label: "Electronics",
+        group: None,
+        handle: "prefs:page:Electronics",
+        scroll: true,
+        draw: page_draw::<PAGE_ELECTRONICS>,
+        defaults: page_defaults::<PAGE_ELECTRONICS>,
     }),
 ];
 
@@ -3001,6 +3035,9 @@ fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
         PAGE_NAVIGATION => navigation::show(app, ui, t),
         PAGE_GRAPHICS => graphics::show(app, ui),
         PAGE_SKETCH => sketch::show(app, ui),
+        PAGE_MANUFACTURE => crate::craft_settings::page(app, ui, crate::craft_workspaces::Craft::Manufacture),
+        PAGE_SIMULATE => crate::craft_settings::page(app, ui, crate::craft_workspaces::Craft::Simulate),
+        PAGE_ELECTRONICS => crate::craft_settings::page(app, ui, crate::craft_workspaces::Craft::Electronics),
         _ => {}
     }
 }
@@ -7989,13 +8026,16 @@ mod tests {
                 "Shortcuts",
                 "Assistant",
                 "Plugins",
-                "Privacy"
+                "Privacy",
+                "Manufacture",
+                "Simulate",
+                "Electronics"
             ]
         );
         assert_eq!(WINDOW_PAGES.len(), PAGES.len());
         let groups: Vec<_> =
             WINDOW_PAGES.iter().map(host_page).enumerate().filter_map(|(i, p)| p.group.map(|g| (i, solidcraft_ui_text::tr_by_id(g)))).collect();
-        assert_eq!(groups, [(PAGE_APPEARANCE, "Look"), (PAGE_DESIGN, "Work"), (PAGE_NAVIGATION, "Input"), (PAGE_ASSISTANT, "Extend")]);
+        assert_eq!(groups, [(PAGE_APPEARANCE, "Look"), (PAGE_DESIGN, "Work"), (PAGE_NAVIGATION, "Input"), (PAGE_ASSISTANT, "Extend"), (PAGE_MANUFACTURE, "Workspaces")]);
         let mut fields = std::collections::BTreeSet::new();
         for (field, page) in FIELD_PAGES {
             assert!(fields.insert(field), "duplicate home for {field}");

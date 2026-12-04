@@ -75,11 +75,11 @@ fn cmd_of(id: &str) -> Option<Cmd> {
 fn icon_of(c: Cmd) -> &'static str {
     match c {
         Cmd::New => "new",
-        Cmd::Model => "import",
+        Cmd::Model => "insert_mesh",
         Cmd::Project => "open",
         Cmd::Save | Cmd::SaveAs => "save",
-        Cmd::Post => "export",
-        Cmd::Setups => "list",
+        Cmd::Post => "send",
+        Cmd::Setups => "params",
         Cmd::Stock => "box",
         Cmd::Origin => "origin",
         Cmd::Tools => "library",
@@ -88,7 +88,7 @@ fn icon_of(c: Cmd) -> &'static str {
         Cmd::Run => "compute",
         Cmd::Delete => "delete",
         Cmd::Frame => "fit",
-        Cmd::Paths => "trace",
+        Cmd::Paths => "path_flange",
         Cmd::Simulate => "play",
         Cmd::Deviate => "compare",
         Cmd::View => "panel_dock_left",
@@ -99,8 +99,48 @@ fn icon_of(c: Cmd) -> &'static str {
         Cmd::Projection => "perspective",
         Cmd::Settings => "settings",
         Cmd::More(s) => section_icon(s),
-        Cmd::Create(i) => KindInfo::ALL.get(i).map_or("cam", |k| section_icon(k.section)),
+        Cmd::Create(i) => KindInfo::ALL.get(i).map_or("cam", |k| kind_icon(k.label).unwrap_or_else(|| section_icon(k.section))),
     }
+}
+
+/// The icon of an operation kind whose name has an obvious match in SolidCraft's set; `None`
+/// leaves it to its section's.
+fn kind_icon(label: &str) -> Option<&'static str> {
+    let l = label.to_ascii_lowercase();
+    let has = |w: &str| l.contains(w);
+    Some(if has("chamfer") || has("deburr") {
+        "chamfer"
+    } else if has("thread") {
+        "thread"
+    } else if has("drill") || has("bore") || has("boring") || has("punch") {
+        "hole"
+    } else if has("slot") {
+        "slot"
+    } else if has("pocket") {
+        "cut"
+    } else if has("engrave") || has("v-carve") {
+        "text"
+    } else if has("trace") {
+        "trace"
+    } else if has("face") || has("facing") {
+        "presspull"
+    } else if has("offset") {
+        "offset"
+    } else if has("contour") || has("profile") {
+        "offset_face"
+    } else if has("probe") {
+        "measure"
+    } else if has("parting") {
+        "split_body"
+    } else if has("groove") {
+        "rib"
+    } else if has("flow") || has("swarf") || has("parallel") {
+        "surface"
+    } else if has("adaptive") || has("rough") {
+        "spin"
+    } else {
+        return None;
+    })
 }
 
 fn section_icon(s: Section) -> &'static str {
@@ -141,7 +181,13 @@ pub fn ribbon(state: &State) -> HostRibbon {
         .filter(|g| g.title != table::VIEW)
         .map(|g| HostGroup {
             title: g.title.to_owned(),
-            commands: g.cells.into_iter().filter(|c| !matches!(c, Cmd::View | Cmd::Theme | Cmd::More(_))).map(|c| command(c, state)).collect(),
+            // Undo and Redo are the host's title bar's.
+            commands: g
+                .cells
+                .into_iter()
+                .filter(|c| !matches!(c, Cmd::View | Cmd::Theme | Cmd::More(_) | Cmd::Undo | Cmd::Redo))
+                .map(|c| command(c, state))
+                .collect(),
         })
         .filter(|g| !g.commands.is_empty())
         .collect();

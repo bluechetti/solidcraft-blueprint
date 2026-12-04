@@ -36,6 +36,7 @@ required-features = ["performance-harness"]
 
 [dependencies]
 pcbcraft-chrome = { workspace = true }
+solidcraft-ui-kit = { workspace = true }
 pcbcraft-engine = { workspace = true }
 pcbcraft-geometry = { path = "../geometry" }
 eframe = { workspace = true }

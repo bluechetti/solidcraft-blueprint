@@ -1,0 +1,124 @@
+//! The Crafts' work kept in the design's own file: Manufacture's CAM setups, Simulate's study and
+//! Electronics' board go into the `.sc` under [`KEY`] when the design is saved, and come back
+//! when it is opened again. The work belongs to one design of the window (its owner, the tab it
+//! was made or opened in); its unsaved changes are that design's, so Close and Quit ask about
+//! them by name.
+
+use crate::SolveApp;
+
+/// The design property that holds the Crafts' work: `{manufacture?, simulate?, electronics?}`.
+pub(crate) const KEY: &str = "org.solidcraft.blueprint.crafts";
+
+/// Which design of the window owns the Crafts' work, and the designs looked at for kept work.
+#[derive(Default)]
+pub(crate) struct State {
+    /// The session (`Session::uid`) the work belongs to; `None` before there is any.
+    owner: Option<u64>,
+    /// Sessions whose kept work was looked for already.
+    seen: std::collections::HashSet<u64>,
+}
+
+/// The Crafts' unsaved work that belongs to `session`, by name ("Manufacture: CAM setup ·
+/// Bracket").
+pub(crate) fn unsaved_for(app: &SolveApp, session: &solidcraft_engine::Session) -> Vec<String> {
+    if !owns(app, session) {
+        return Vec::new();
+    }
+    unsaved(app)
+}
+
+/// Whether `session` owns the Crafts' work: it was made or opened there, or (made before any
+/// design owned it) the design is the one shown.
+fn owns(app: &SolveApp, session: &solidcraft_engine::Session) -> bool {
+    match app.craft_workspaces.keep.owner {
+        Some(owner) => owner == session.uid,
+        None => session.uid == app.session.uid,
+    }
+}
+
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+fn unsaved(app: &SolveApp) -> Vec<String> {
+    let hosts = &app.craft_workspaces.hosts;
+    let open = hosts.unsaved();
+    hosts
+        .documents()
+        .into_iter()
+        .filter(|(craft, _, _)| open.contains(craft))
+        .map(|(craft, name, _)| format!("{}: {name}", app.tr_label(craft.label())))
+        .collect()
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+fn unsaved(_app: &SolveApp) -> Vec<String> {
+    Vec::new()
+}
+
+/// The work belongs to the design shown now (a body of it was handed to a Craft).
+pub(crate) fn claim(app: &mut SolveApp) {
+    app.craft_workspaces.keep.owner = Some(app.session.uid);
+}
+
+/// Before the shown design is saved: put the Crafts' work it owns into it. Nothing is written,
+/// and no undo step made, when the design already holds it.
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+pub(crate) fn stamp(app: &mut SolveApp) {
+    if !owns(app, &app.session) {
+        return;
+    }
+    let kept = match app.craft_workspaces.hosts.kept() {
+        Ok(kept) => kept,
+        Err(why) => {
+            log::warn!("the Crafts' work was not kept in the design: {why}");
+            return;
+        }
+    };
+    if kept.is_empty() && app.session.doc.metadata.get(KEY).is_none() {
+        return;
+    }
+    let value: serde_json::Map<String, serde_json::Value> =
+        kept.into_iter().map(|(craft, text)| (craft.id().to_owned(), serde_json::Value::String(text))).collect();
+    let value = serde_json::Value::Object(value);
+    if app.session.doc.metadata.get(KEY) != Some(&value) {
+        app.session.doc_mut().metadata.0.insert(KEY.to_owned(), value);
+    }
+    app.craft_workspaces.keep.owner = Some(app.session.uid);
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+pub(crate) fn stamp(_app: &mut SolveApp) {}
+
+/// The shown design was saved with its Crafts' work: none of it is unsaved now.
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+pub(crate) fn saved(app: &mut SolveApp) {
+    if owns(app, &app.session) {
+        app.craft_workspaces.hosts.mark_kept();
+    }
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+pub(crate) fn saved(_app: &mut SolveApp) {}
+
+/// The first time a Craft is shown over a design, open the work the design kept: unless the
+/// Crafts hold unsaved work of another design, which stays.
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+pub(crate) fn restore(app: &mut SolveApp) {
+    let uid = app.session.uid;
+    if !app.craft_workspaces.keep.seen.insert(uid) {
+        return;
+    }
+    let Some(serde_json::Value::Object(kept)) = app.session.doc.metadata.get(KEY).cloned() else { return };
+    if app.craft_workspaces.keep.owner.is_some_and(|o| o != uid) && !app.craft_workspaces.hosts.unsaved().is_empty() {
+        log::info!("the design's Craft work waits: the Crafts hold unsaved work of another design");
+        app.craft_workspaces.keep.seen.remove(&uid);
+        return;
+    }
+    for (id, text) in kept {
+        if let (Some(craft), serde_json::Value::String(text)) = (crate::craft_workspaces::Craft::from_id(&id), text) {
+            app.craft_workspaces.hosts.restore(craft, text);
+        }
+    }
+    app.craft_workspaces.keep.owner = Some(uid);
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+pub(crate) fn restore(_app: &mut SolveApp) {}

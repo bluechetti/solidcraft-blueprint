@@ -373,6 +373,8 @@ pub struct PcbApp {
     integrated_titlebar: bool,
     /// Drawn inside another app's window, which shows its own bar: no app bar ([`embedded`]).
     embedded: bool,
+    /// The project as the host last kept it inside its own file ([`PcbApp::host_mark_kept`]).
+    host_kept: Option<std::sync::Arc<pcbcraft_engine::Project>>,
     #[cfg(not(target_arch = "wasm32"))]
     assistant: assistant::Assistant,
     session: Session,

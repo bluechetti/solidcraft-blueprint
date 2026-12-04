@@ -3615,7 +3615,10 @@ mod tests {
             assert!(!crate::scan_workspace::active(&h.app));
             h.frames(2);
             assert_eq!(h.app.ui.tab, "MODEL");
-            assert_eq!(h.app.session.doc, before, "the design is as it was");
+            // Only the design's link id is written, as Simulate took its only body.
+            let mut after = (*h.app.session.doc).clone();
+            after.metadata = before.metadata.clone();
+            assert!(after == *before, "the design is as it was");
             // Render is left for Design underneath, and leaving the Craft goes back to Render.
             assert_eq!(h.call("ui.workspace", json!({"workspace":"render"}))["result"]["workspace"], "render");
             assert_eq!(h.call("ui.workspace", json!({"workspace":"simulate"}))["result"]["workspace"], "simulate");
@@ -3662,6 +3665,8 @@ mod tests {
     fn a_craft_is_not_built_until_its_workspace_is_first_entered() {
         use crate::craft_workspaces::{self, Craft};
         let mut h = crate::scenario::Harness::new();
+        // A body to work on: without one, SolidCraft's page stands in for the Craft.
+        h.app.run("solid.box", json!({"body_name":"Block", "operation":"new", "length":10, "width":10, "height":10})).unwrap();
         h.frames(3);
         for craft in Craft::ALL {
             assert!(!craft_workspaces::built(&h.app, craft), "{} is not made at startup", craft.id());
@@ -3673,6 +3678,12 @@ mod tests {
         assert!(!craft_workspaces::built(&h.app, Craft::Electronics), "only the Craft entered is made");
         h.call("ui.workspace", json!({"workspace":"electronics"}));
         h.frames(2);
+        // Electronics shows SolidCraft's page until a board is started from it.
+        assert!(!craft_workspaces::built(&h.app, Craft::Electronics), "not made for its page");
+        if embedded {
+            h.step(&json!({"widget": tr!("ui.craft_start.new_schematic")})).unwrap();
+            h.frames(2);
+        }
         assert_eq!(craft_workspaces::built(&h.app, Craft::Electronics), embedded);
         h.call("ui.workspace", json!({"workspace":"design"}));
         h.frames(2);

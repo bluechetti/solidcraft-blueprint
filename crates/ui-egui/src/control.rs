@@ -269,6 +269,21 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     }
     // Eligibility follows the same case-insensitive IDs as the engine.
     let fit_id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
+    // A save keeps the Crafts' work the design owns, as the window's Save does.
+    if matches!(fit_id, "file.save" | "file.save_as") {
+        crate::craft_keep::stamp(app);
+        let saved = execute_unkept(app, id, params);
+        if saved.is_ok() {
+            crate::craft_keep::saved(app);
+        }
+        return saved;
+    }
+    execute_unkept(app, id, params)
+}
+
+/// [`execute`] past its own commands and the save's keeping of the Crafts' work.
+fn execute_unkept(app: &mut SolveApp, id: &str, params: Value) -> Result<Value, String> {
+    let fit_id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
     let fit_command = !matches!(
         fit_id,
         "view.fit"
@@ -1287,14 +1302,48 @@ fn ui_browser(app: &SolveApp) -> Outcome {
     }))
 }
 
-/// `ui.workspace {workspace?}`: enter a built-in or plugin workspace; returns the one shown.
+/// `ui.workspace {workspace?, mode?}`: enter a built-in or plugin workspace, and in a Craft's
+/// workspace one of its modes (by id or name, as `modes` lists them); returns the one shown,
+/// with a Craft's mode and modes.
 fn ui_workspace(app: &mut SolveApp, q: params::WorkspaceParams) -> Outcome {
-    if let Some(w) = q.workspace
+    if let Some(mode) = q.mode.as_deref() {
+        let craft = match q.workspace.as_deref() {
+            Some(w) => crate::craft_workspaces::Craft::from_id(w),
+            None => crate::craft_workspaces::active(app),
+        };
+        let Some(craft) = craft else {
+            return err("`mode` is for the Crafts' workspaces: manufacture, electronics or simulate".to_owned());
+        };
+        let modes = crate::craft_workspaces::modes(app, craft);
+        let id = if modes.is_empty() {
+            // Not made yet: the Craft takes the mode on its first frame, or refuses it there.
+            Some(mode.to_owned())
+        } else {
+            modes.iter().find(|(id, name, _)| id.eq_ignore_ascii_case(mode) || name.eq_ignore_ascii_case(mode)).map(|(id, _, _)| id.clone())
+        };
+        let Some(id) = id else {
+            let names: Vec<&str> = modes.iter().map(|(_, name, _)| name.as_str()).collect();
+            return err(format!("{} has no mode `{mode}` ({})", craft.label(), names.join(", ")));
+        };
+        if let Err(e) = crate::craft_workspaces::enter_mode(app, craft, &id) {
+            return err(e);
+        }
+        // The mode is entered on the Craft's next frame: the reply says the one asked for.
+        let name = modes.iter().find(|(m, _, _)| *m == id).map_or(id.trim_start_matches("mode.").to_owned(), |(_, n, _)| n.clone());
+        let mut reply = json!({"workspace": current_workspace(app), "mode": name});
+        reply["modes"] = modes.into_iter().map(|(id, name, shown)| json!({"id": id, "name": name, "shown": shown})).collect();
+        return ok(reply);
+    } else if let Some(w) = q.workspace
         && let Err(e) = crate::workspace::enter(app, &w)
     {
         return err(e);
     }
-    ok(json!({"workspace":current_workspace(app)}))
+    let mut reply = json!({"workspace":current_workspace(app)});
+    if let Some(craft) = crate::craft_workspaces::active(app) {
+        reply["mode"] = json!(crate::craft_workspaces::mode_label(app));
+        reply["modes"] = crate::craft_workspaces::modes(app, craft).into_iter().map(|(id, name, shown)| json!({"id": id, "name": name, "shown": shown})).collect();
+    }
+    ok(reply)
 }
 
 /// The workspace shown, including namespaced plugin workspaces and the Crafts' (manufacture,
