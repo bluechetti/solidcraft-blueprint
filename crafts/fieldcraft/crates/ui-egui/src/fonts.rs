@@ -228,7 +228,7 @@ impl egui::FontProvider for SystemFallback {
 fn path_of(source: &fontdb::Source) -> Option<&Path> {
     match source {
         fontdb::Source::Binary(_) => None,
-        fontdb::Source::File(path) => Some(path),
+        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => Some(path),
     }
 }
 
@@ -237,7 +237,7 @@ fn path_of(source: &fontdb::Source) -> Option<&Path> {
 fn bytes_of(source: &fontdb::Source) -> Option<Blob> {
     match source {
         fontdb::Source::Binary(data) => Some(data.clone()),
-        fontdb::Source::File(path) => match std::fs::read(path) {
+        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => match std::fs::read(path) {
             Ok(data) => Some(Arc::new(data)),
             Err(error) => {
                 log::debug!("font {} not read: {error}", path.display());

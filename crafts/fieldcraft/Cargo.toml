@@ -98,7 +98,9 @@ rfd = "0.17"
 # pure Rust). Without fontconfig, so it adds no system library, and without memmap: a file read,
 # not mapped, so one truncated meanwhile cannot fault. skrifa, which egui draws with, reads the
 # characters each face maps, so the provider and egui agree on them.
-fontdb = { version = "0.24", default-features = false, features = ["std", "fs"] }
+# `memmap` too: SolidCraft: BluePrint Edition builds FieldCraft with SolidCraft, whose fontdb has it, and
+# then a face read from a file can be a `Source::SharedFile` (handled in crates/ui-egui/src/fonts.rs).
+fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "memmap"] }
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
 
 # Geometry: SolidCraft's B-rep kernel (MIT OR Apache-2.0), pinned at a commit of its main branch

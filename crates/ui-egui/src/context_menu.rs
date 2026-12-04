@@ -741,22 +741,33 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::HistoryFolder => crate::timeline::history_folder_items(app),
         Target::Timeline { feature } => crate::timeline::feature_items(app, *feature),
         Target::Workspace => {
-            let rendering = crate::render_workspace::active(app);
-            let scanning = crate::scan_workspace::active(app);
+            // A Craft's workspace is shown over the built-in one it was entered from.
+            let craft = crate::craft_workspaces::active(app);
+            let rendering = crate::render_workspace::active(app) && craft.is_none();
+            let scanning = crate::scan_workspace::active(app) && craft.is_none();
             let idle = app.session.active_sketch.is_none() && app.tool.is_none() && app.dialog.is_none() && !app.file_load.busy();
-            let drawing = crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app);
-            // Design, then Scan (the Scan workspace fork), then Drawing (the owner's order), then
-            // Render: the workspaces there are. Ones still to come aren't listed.
+            let drawing = (crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app)) && craft.is_none();
+            // Design, then Scan (the Scan workspace fork), then the Crafts' Manufacture, Electronics
+            // and Simulate (BluePrint Edition), then Drawing (the owner's order), then Render: the
+            // workspaces there are. Ones still to come aren't listed.
             let plugin = crate::plugin_workspaces::active_id(app).is_some();
             let mut items = vec![
                 act("ui.workspace.design", "Design", "ws_design")
                     .with(json!({"workspace":"design"}))
-                    .key(if rendering || scanning || drawing || plugin { "" } else { "current" })
+                    .key(if rendering || scanning || drawing || plugin || craft.is_some() { "" } else { "current" })
                     .on(idle || !(rendering || scanning || drawing)),
                 act("ui.workspace.scan", "Scan", "mesh_body")
                     .with(json!({"workspace":"scan"}))
                     .key(if scanning { "current" } else { "" })
                     .on(idle || scanning),
+            ];
+            items.extend(crate::craft_workspaces::Craft::ALL.into_iter().map(|each| {
+                act(each.action(), each.label(), each.icon())
+                    .with(json!({"workspace":each.id()}))
+                    .key(if craft == Some(each) { "current" } else { "" })
+                    .on(idle || craft == Some(each))
+            }));
+            items.extend([
                 act("ui.workspace.drawing", "Drawing", "ws_drawing")
                     .with(json!({"workspace":"drawing"}))
                     .key(if drawing { "current" } else { "" })
@@ -772,7 +783,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                         crate::render_workspace::entry_open(app)
                     },
                 ),
-            ];
+            ]);
             items.extend(crate::plugin_workspaces::switcher_items(app));
             items
         }
@@ -3065,6 +3076,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             }
         }
         id if matches!(id, "ui.workspace" | "ui.workspace.design" | "ui.workspace.scan" | "ui.workspace.render" | "ui.workspace.drawing")
+            || crate::craft_workspaces::Craft::ALL.iter().any(|craft| craft.action() == id)
             || id.starts_with("ui.workspace.plugin:") =>
         {
             let result = p.get("workspace").and_then(Value::as_str).map_or(Ok(()), |workspace| crate::workspace::enter(app, workspace));
@@ -4167,6 +4179,9 @@ fn workspace_style(item: &Item) -> Option<WorkspaceStyle> {
     let (slug, description, tabs, ramp) = match item.label.as_str() {
         "Design" => ("design", "ui.workspace_design_description", "ui.workspace_design_tabs", None),
         "Scan" => ("scan", "ui.workspace_scan_description", "ui.workspace_scan_tabs", None),
+        "Manufacture" => ("manufacture", "ui.workspace_manufacture_description", "ui.workspace_manufacture_tabs", None),
+        "Electronics" => ("electronics", "ui.workspace_electronics_description", "ui.workspace_electronics_tabs", None),
+        "Simulate" => ("simulate", "ui.workspace_simulate_description", "ui.workspace_simulate_tabs", None),
         "Render" => ("render", "ui.workspace_render_description", "ui.workspace_render_tabs", Some(solidcraft_theme::AccentRamp::Render)),
         "Drawing" => ("drawing", "ui.workspace_drawing_description", "ui.workspace_drawing_tabs", None),
         _ => return None,
@@ -5666,8 +5681,12 @@ mod workspace_menu_tests {
         h.call("ui.resize", json!({"width":1200,"height":1000}));
         h.step(&json!({"click":{"handle":"ribbon:workspace"}})).unwrap();
         let opener = rect_of("ribbon:workspace").unwrap();
-        // Design, Scan (the fork's), Drawing (the owner's order), Render: no planned workspaces are listed.
-        let rows: Vec<_> = ["design", "scan", "drawing", "render"].iter().map(|slug| rect_of(&format!("workspace:menu:{slug}")).unwrap()).collect();
+        // Design, Scan (the fork's), the Crafts' (BluePrint Edition), Drawing (the owner's order),
+        // Render: no planned workspaces are listed.
+        let rows: Vec<_> = ["design", "scan", "manufacture", "electronics", "simulate", "drawing", "render"]
+            .iter()
+            .map(|slug| rect_of(&format!("workspace:menu:{slug}")).unwrap())
+            .collect();
         assert!(rows.windows(2).all(|pair| pair[0].bottom() <= pair[1].top()));
         assert!(rows[0].top() > opener.bottom());
         let menu = Menu::level_rect(&h.ctx, egui::Id::unique("sc_context_menu"), 0).unwrap();
@@ -5676,7 +5695,7 @@ mod workspace_menu_tests {
         // Each workspace is a large row with its description and tabs, not a compact list row.
         let large = crate::ui_kit::ItemDetail::row_height(2);
         assert!(rows.iter().all(|row| (row.height() - large).abs() <= 0.5), "workspace rows are large rows: {rows:?}");
-        assert_eq!(items(&h.app, &Target::Workspace).len(), 4, "only the workspaces there are");
+        assert_eq!(items(&h.app, &Target::Workspace).len(), 7, "only the workspaces there are");
         assert!(rect_of("workspace:menu:animation").is_none(), "a planned workspace has no row");
         h.step(&json!({"click":{"handle":"workspace:menu:render"}})).unwrap();
         assert!(crate::render_workspace::active(&h.app));

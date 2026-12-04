@@ -57,6 +57,8 @@ mod control_joint_drive;
 mod control_joint_pose;
 mod control_params;
 pub mod control_switch;
+/// BluePrint Edition: the Manufacture, Electronics and Simulate workspaces, each a Craft's own UI.
+pub(crate) mod craft_workspaces;
 pub mod crash_ui;
 mod cut_bodies;
 pub mod deferred;
@@ -1299,6 +1301,9 @@ pub struct SolveApp {
     pub(crate) plugins: app_plugins::State,
     plugin_slots: plugin_slots::State,
     pub(crate) plugin_workspaces: plugin_workspaces::State,
+    /// The Crafts' workspaces (Manufacture, Electronics, Simulate): which is shown, and each Craft
+    /// once it has been opened.
+    pub(crate) craft_workspaces: craft_workspaces::State,
     /// The agent cursor acting out control requests.
     pub agent: agent_cursor::AgentCursor,
     /// The agent chat panel (docs/design/in-app-agent-chat.md).
@@ -1616,6 +1621,7 @@ impl SolveApp {
             plugins: Default::default(),
             plugin_slots: Default::default(),
             plugin_workspaces: Default::default(),
+            craft_workspaces: Default::default(),
             agent: Default::default(),
             shots: solidcraft_control_egui::screenshot::Shots::new("no frame was presented (window hidden?); use ui.render"),
             styled: false,
@@ -5452,7 +5458,8 @@ impl SolveApp {
             if !self.preferences.workspace_follows_view || workspace::focused_sketch(self).is_some() {
                 sketch_construction::claim_typed_length(self, ctx);
             }
-            if !self.embedded {
+            // A Craft's workspace takes the keys for the Craft's own shortcuts.
+            if !self.embedded && craft_workspaces::active(self).is_none() {
                 toolbar::shortcuts(self, ctx);
             }
         }
@@ -5465,7 +5472,8 @@ impl SolveApp {
         usage_stats::tick(self, ctx);
         plugin_updates::tick(self, ctx);
         workshop::tick(self, ctx);
-        if self.issue_report.draft.is_none() && self.file_picker.is_none() {
+        // Files dropped on a Craft's workspace are the Craft's to open.
+        if self.issue_report.draft.is_none() && self.file_picker.is_none() && craft_workspaces::active(self).is_none() {
             // Files dropped on the theme Import tile are themes (#8226).
             prefs::take_theme_drops(self, ctx);
             // Files dropped on the agent chat attach to its next message instead.
@@ -5843,6 +5851,10 @@ impl SolveApp {
                 file_load::show_refusal(self, ui.ctx());
                 return;
             }
+        }
+        if craft_workspaces::active(self).is_some() {
+            craft_workspaces::window(self, ui);
+            return;
         }
         self.universal_workspace_ui(ui);
         semantic_content::finalize(self, ui.ctx());

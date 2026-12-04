@@ -1,0 +1,26 @@
+{
+  "en": {
+    "Manufacture": "Manufacture",
+    "Electronics": "Electronics",
+    "Simulate": "Simulate",
+    "ui.workspace_manufacture_tabs": "CamCraft",
+    "ui.workspace_electronics_description": "Schematics and circuit boards, with PCBCraft",
+    "ui.workspace_electronics_tabs": "PCBCraft",
+    "ui.workspace_simulate_description": "Stress, heat and flow analysis, with FieldCraft",
+    "ui.workspace_simulate_tabs": "FieldCraft",
+    "ui.craft_workspace.camcraft": "CamCraft",
+    "ui.craft_workspace.pcbcraft": "PCBCraft",
+    "ui.craft_workspace.fieldcraft": "FieldCraft",
+    "ui.craft_workspace.unavailable_title": "{workspace} isn't available yet",
+    "ui.craft_workspace.camcraft_missing": "CamCraft can't be shown in this window yet.",
+    "ui.craft_workspace.camcraft_build": "Its interface doesn't build against this version of SolidCraft: it still calls a theme function SolidCraft has since replaced.",
+    "ui.craft_workspace.camcraft_entry": "It also has no way yet to draw inside another app's window: it only starts as a window of its own.",
+    "ui.craft_workspace.not_built": "This build of SolidCraft was made without the Crafts.",
+    "ui.craft_workspace.desktop_only": "The Crafts run in the desktop app only.",
+    "ui.craft_workspace.stopped_title": "{craft} stopped",
+    "ui.craft_workspace.stopped": "It hit an error and was closed, so the rest of SolidCraft keeps working: {reason}",
+    "ui.craft_workspace.no_reason": "no reason was given",
+    "ui.craft_workspace.open_again": "Open Again",
+    "ui.craft_workspace.back": "Back to Design"
+  }
+}

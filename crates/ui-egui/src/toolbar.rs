@@ -1443,7 +1443,8 @@ pub(crate) fn shell_cards(app: &SolveApp, available: Rect) -> crate::ui_kit::Car
 /// The ribbon is folded to its tab row (`ribbon_tabs_only`, #10112). The Render workspace keeps
 /// its own stage bar whole.
 pub(crate) fn tabs_only(app: &SolveApp) -> bool {
-    app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app)
+    // A Craft's workspace keeps one row: the switcher and the Craft's name, its own UI below.
+    crate::craft_workspaces::active(app).is_some() || (app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app))
 }
 
 /// The height the ribbon keeps from the view: the tab row alone while it is folded, whose panels
@@ -1558,7 +1559,7 @@ pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
     } else {
         Container::paint_inset(ui.painter(), chrome.response.rect - frame.outer_margin, frame);
     }
-    if folded && (app.ui.ribbon_open || tab_click.is_some()) {
+    if folded && (app.ui.ribbon_open || tab_click.is_some()) && crate::craft_workspaces::active(app).is_none() {
         app.ui.ribbon_open = true;
         open_ribbon(app, ui, available, chrome.response.rect);
     }
@@ -2009,12 +2010,15 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         if bg.secondary_clicked() {
             crate::context_menu::open_for(app, bg.interact_pointer_pos().unwrap_or(r.left_bottom()), crate::context_menu::Target::Toolbar);
         }
-        let render = crate::render_workspace::active(app);
-        let scan = crate::scan_workspace::active(app);
-        let drawing = crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app);
+        let craft = crate::craft_workspaces::active(app);
+        let render = crate::render_workspace::active(app) && craft.is_none();
+        let scan = crate::scan_workspace::active(app) && craft.is_none();
+        let drawing = (crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app)) && craft.is_none();
         let plugin_workspace = app.plugin_workspaces.active_label();
         let switcher = app_bar::Switcher {
-            name: if let Some((name, _)) = plugin_workspace.as_ref() {
+            name: if let Some(craft) = craft {
+                app.tr_label(craft.label())
+            } else if let Some((name, _)) = plugin_workspace.as_ref() {
                 name
             } else if render {
                 tr!(app, "ui.render")
@@ -2026,7 +2030,9 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 tr!(app, "ui.design")
             },
             caption: tr!(app, "ui.ribbon_workspace"),
-            icon: if let Some((_, icon)) = plugin_workspace.as_ref() {
+            icon: if let Some(craft) = craft {
+                craft.icon()
+            } else if let Some((_, icon)) = plugin_workspace.as_ref() {
                 icon
             } else if render {
                 "ws_render"
@@ -2056,6 +2062,9 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             crate::context_menu::open_for(app, at, crate::context_menu::Target::WorkspaceOptions);
         }
         crate::scenario::publish_rect("toolbar", r);
+        if craft.is_some() {
+            return crate::craft_workspaces::ribbon(app, ui, Rect::from_min_max(pos2(ribbon_left, r.top()), r.max));
+        }
         if crate::plugin_workspaces::active_id(app).is_some() {
             return crate::plugin_workspaces::ribbon(app, ui, Rect::from_min_max(pos2(ribbon_left, r.top()), r.max), folded);
         }

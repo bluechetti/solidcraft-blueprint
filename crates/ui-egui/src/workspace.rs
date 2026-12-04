@@ -51,11 +51,16 @@ pub fn tab_label(tab: &str) -> &str {
 
 /// Workspace switching has one lifecycle for menus and automation. The Scan workspace fork adds
 /// `scan`: it shares Design's design and history, so leaving Render or Drawing goes back to Design.
+/// BluePrint Edition adds the Crafts' `manufacture`, `electronics` and `simulate`
+/// ([`crate::craft_workspaces`]): each shows its Craft over the window, and leaving it goes back
+/// to the workspace asked for, as leaving Scan does.
 pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     if workspace.starts_with("plugin:") {
+        crate::craft_workspaces::leave(app);
         return crate::plugin_workspaces::enter(app, workspace);
     }
-    if !matches!(workspace, "design" | "scan" | "render" | "drawing") {
+    let craft = crate::craft_workspaces::Craft::from_id(workspace);
+    if craft.is_none() && !matches!(workspace, "design" | "scan" | "render" | "drawing") {
         return Err(tr!(app, "ui.plugin_workspace.unknown").to_owned());
     }
     // Leaving is best effort: a plugin workspace that cannot restore its layout must never trap
@@ -63,10 +68,18 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     if let Some(reason) = crate::plugin_workspaces::leave_best_effort(app) {
         app.messages.push(&reason, true, crate::now_ms());
     }
-    if app.preferences.workspace_follows_view {
-        return focus_workspace(app, workspace);
+    if let Some(craft) = craft {
+        return crate::craft_workspaces::enter(app, craft);
     }
-    enter_legacy(app, workspace)
+    // A Craft's workspace is left for the one asked for; if that refuses, the Craft stays shown.
+    let left = crate::craft_workspaces::leave(app);
+    let entered = if app.preferences.workspace_follows_view { focus_workspace(app, workspace) } else { enter_legacy(app, workspace) };
+    if entered.is_err()
+        && let Some(craft) = left
+    {
+        crate::craft_workspaces::restore(app, craft);
+    }
+    entered
 }
 
 fn enter_legacy(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
@@ -3569,5 +3582,105 @@ mod tests {
         assert_eq!(h.app.session.active_sketch, sketch);
         assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.circle.center"));
         assert!(h.app.session.take_sketch_finish_event().is_none());
+    }
+
+    /// BluePrint Edition: Manufacture, Electronics and Simulate are entered and left through the
+    /// same command as the built-in workspaces, in either switcher mode; leaving one goes back to
+    /// the workspace asked for, the design untouched.
+    #[test]
+    fn craft_workspaces_are_entered_and_left_like_scan() {
+        use crate::craft_workspaces::{self, Craft};
+        for follows_view in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.workspace_follows_view = follows_view;
+            h.app.run("solid.box", json!({"body_name":"Block", "operation":"new", "length":10, "width":10, "height":10})).unwrap();
+            let before = h.app.session.doc.clone();
+            for craft in Craft::ALL {
+                let reply = h.call("ui.workspace", json!({"workspace": craft.id()}));
+                assert_eq!(reply["result"]["workspace"], craft.id(), "{reply}");
+                assert_eq!(craft_workspaces::active(&h.app), Some(craft));
+                h.frames(2);
+                assert!(crate::scenario::rect_of(&format!("craft_workspace:{}", craft.id())).is_some(), "{} fills the window", craft.id());
+                assert!(crate::scenario::rect_of("workspace_switcher").is_some(), "the switcher stays to leave {}", craft.id());
+                // Asking for the shown workspace again changes nothing.
+                assert_eq!(h.call("ui.workspace", json!({"workspace": craft.id()}))["result"]["workspace"], craft.id());
+            }
+            // Leaving for Scan, then Design, as Scan is left.
+            assert_eq!(h.call("ui.workspace", json!({"workspace":"scan"}))["result"]["workspace"], "scan");
+            assert_eq!(craft_workspaces::active(&h.app), None);
+            assert!(crate::scan_workspace::active(&h.app));
+            assert_eq!(h.call("ui.workspace", json!({"workspace":"electronics"}))["result"]["workspace"], "electronics");
+            assert_eq!(h.call("ui.workspace", json!({"workspace":"design"}))["result"]["workspace"], "design");
+            assert_eq!(craft_workspaces::active(&h.app), None);
+            assert!(!crate::scan_workspace::active(&h.app));
+            h.frames(2);
+            assert_eq!(h.app.ui.tab, "MODEL");
+            assert_eq!(h.app.session.doc, before, "the design is as it was");
+            // Render is left for Design underneath, and leaving the Craft goes back to Render.
+            assert_eq!(h.call("ui.workspace", json!({"workspace":"render"}))["result"]["workspace"], "render");
+            assert_eq!(h.call("ui.workspace", json!({"workspace":"simulate"}))["result"]["workspace"], "simulate");
+            assert!(!crate::render_workspace::active(&h.app));
+            assert_eq!(h.call("ui.workspace", json!({"workspace":"render"}))["result"]["workspace"], "render");
+            assert_eq!(craft_workspaces::active(&h.app), None);
+        }
+    }
+
+    /// The switcher's menu lists the Crafts after Scan and runs them; a sketch being edited keeps
+    /// the window where it is.
+    #[test]
+    fn craft_workspaces_are_in_the_switcher_and_wait_for_a_sketch() {
+        use crate::craft_workspaces::{self, Craft};
+        let mut h = crate::scenario::Harness::new();
+        let ids: Vec<_> = crate::context_menu::items(&h.app, &crate::context_menu::Target::Workspace).into_iter().map(|item| item.id).collect();
+        let at = |id: &str| ids.iter().position(|each| each == id).unwrap_or_else(|| panic!("{id} in {ids:?}"));
+        assert!(at("ui.workspace.scan") < at("ui.workspace.manufacture"));
+        assert!(at("ui.workspace.manufacture") < at("ui.workspace.electronics"));
+        assert!(at("ui.workspace.electronics") < at("ui.workspace.simulate"));
+        assert!(at("ui.workspace.simulate") < at("ui.workspace.drawing"));
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        for craft in Craft::ALL {
+            assert_eq!(h.call("ui.workspace", json!({"workspace": craft.id()}))["ok"], false, "{} waits for the sketch", craft.id());
+            assert_eq!(craft_workspaces::active(&h.app), None);
+        }
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let item = crate::context_menu::items(&h.app, &crate::context_menu::Target::Workspace)
+            .into_iter()
+            .find(|item| item.id == "ui.workspace.electronics")
+            .unwrap();
+        assert!(item.enabled);
+        crate::context_menu::run_item(&mut h.app, &item, egui::pos2(0.0, 0.0));
+        assert_eq!(craft_workspaces::active(&h.app), Some(Craft::Electronics));
+        let current = crate::context_menu::items(&h.app, &crate::context_menu::Target::Workspace);
+        assert_eq!(current.iter().filter(|item| item.shortcut == "current").map(|item| item.id.as_str()).collect::<Vec<_>>(), ["ui.workspace.electronics"]);
+    }
+
+    /// A Craft is made the first time its workspace is drawn, never at startup or for another
+    /// Craft's workspace, and kept when the workspace is left. CamCraft cannot be embedded yet:
+    /// its workspace says why instead.
+    #[test]
+    fn a_craft_is_not_built_until_its_workspace_is_first_entered() {
+        use crate::craft_workspaces::{self, Craft};
+        let mut h = crate::scenario::Harness::new();
+        h.frames(3);
+        for craft in Craft::ALL {
+            assert!(!craft_workspaces::built(&h.app, craft), "{} is not made at startup", craft.id());
+        }
+        h.call("ui.workspace", json!({"workspace":"simulate"}));
+        h.frames(2);
+        let embedded = cfg!(all(feature = "crafts", not(target_arch = "wasm32")));
+        assert_eq!(craft_workspaces::built(&h.app, Craft::Simulate), embedded);
+        assert!(!craft_workspaces::built(&h.app, Craft::Electronics), "only the Craft entered is made");
+        h.call("ui.workspace", json!({"workspace":"electronics"}));
+        h.frames(2);
+        assert_eq!(craft_workspaces::built(&h.app, Craft::Electronics), embedded);
+        h.call("ui.workspace", json!({"workspace":"design"}));
+        h.frames(2);
+        assert_eq!(craft_workspaces::built(&h.app, Craft::Simulate), embedded, "kept for the next time");
+        h.call("ui.workspace", json!({"workspace":"manufacture"}));
+        h.frames(2);
+        assert!(!craft_workspaces::built(&h.app, Craft::Manufacture));
+        assert!(h.widget(tr!("ui.craft_workspace.back")).is_some(), "Manufacture says why it is empty and offers the way back");
+        h.step(&json!({"widget": tr!("ui.craft_workspace.back")})).unwrap();
+        assert_eq!(craft_workspaces::active(&h.app), None);
     }
 }
