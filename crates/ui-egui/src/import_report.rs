@@ -383,20 +383,37 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if !shown.report.items.is_empty() || !shown.outline.is_empty() {
                 egui::ScrollArea::vertical().id_salt("import_report_items").max_height(320.0).show(ui, |ui| {
                     if !shown.report.items.is_empty() {
-                        let columns =
-                            [ui_kit::Column::new(tr!("report.type"), 1.0).flex(), ui_kit::Column::new(tr!("report.description"), 3.0).flex()];
-                        ui_kit::report_list(ui, "import_report_items", ui_kit::table_row_height() * 8.0, &columns, "", |ui, table| {
+                        // Each loss in the kit's report text, wrapped to the window: a loss reads
+                        // as a sentence, so none is cut off. Its kind leads, in a column of its own.
+                        ui_kit::list_frame(ui, "import_report_items", |ui| {
+                            let t = solidcraft_theme::Tokens::get();
+                            let kind_width = ORDER
+                                .iter()
+                                .map(|severity| {
+                                    let font = egui::FontId::proportional(t.font_label);
+                                    ui.painter().layout_no_wrap(tr_by_id(severity_label(*severity)).to_owned(), font, t.text).size().x
+                                })
+                                .fold(0.0, f32::max)
+                                + t.space_12;
+                            ui.add_space(t.space_6);
                             for (i, (severity, line)) in lines(&shown.report).iter().enumerate() {
-                                table.row(ui, &i.to_string(), false, |row| {
-                                    row.cell(|ui| ui_kit::text(ui, tr_by_id(severity_label(*severity)), ui_kit::Text::Cell));
-                                    let text = line.split_once(": ").map_or(line.as_str(), |(_, text)| text);
-                                    row.cell(|ui| {
+                                if i > 0 {
+                                    ui_kit::report_divider(ui, "import_report_items");
+                                }
+                                let text = line.split_once(": ").map_or(line.as_str(), |(_, text)| text);
+                                ui.horizontal_top(|ui| {
+                                    ui.allocate_ui_with_layout(egui::vec2(kind_width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                        ui.set_width(kind_width);
+                                        ui_kit::text(ui, tr_by_id(severity_label(*severity)), ui_kit::Text::Report("import_report_kind", false));
+                                    });
+                                    ui.vertical(|ui| {
                                         let response =
-                                            ui_kit::text(ui, text, ui_kit::Text::Value("import_report_item", *severity == LossSeverity::Dropped));
+                                            ui_kit::text(ui, text, ui_kit::Text::Report("import_report_item", *severity == LossSeverity::Dropped));
                                         crate::scenario::publish_rect("dialog:report:import_report_item", response.rect);
                                     });
                                 });
                             }
+                            ui.add_space(t.space_6);
                         });
                     }
                     // The importer's own data: how it checked what it made, feature by feature.
@@ -408,16 +425,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     // The plugin's own wording and codes, for a bug report, folded away.
                     if !shown.report.items.is_empty() {
                         ui_kit::section(ui, "import_report_details", tr!("import_report.show_details"), false, |ui| {
-                            let columns = [ui_kit::Column::new(tr!("report.description"), 1.0).flex()];
-                            ui_kit::report_list(ui, "import_report_details", ui_kit::table_row_height() * 8.0, &columns, "", |ui, table| {
+                            ui_kit::list_frame(ui, "import_report_details", |ui| {
+                                let space = solidcraft_theme::Tokens::get().space_6;
+                                ui.add_space(space);
                                 for (i, line) in detail_lines(&shown.report).iter().enumerate() {
-                                    table.row(ui, &i.to_string(), false, |row| {
-                                        row.cell(|ui| {
-                                            let detail = ui_kit::text(ui, line, ui_kit::Text::Cell);
-                                            crate::scenario::publish_rect("dialog:note:import_report_detail", detail.rect);
-                                        });
-                                    });
+                                    if i > 0 {
+                                        ui_kit::report_divider(ui, "import_report_details");
+                                    }
+                                    let detail = ui_kit::text(ui, line, ui_kit::Text::Report("import_report_detail", false));
+                                    crate::scenario::publish_rect("dialog:note:import_report_detail", detail.rect);
                                 }
+                                ui.add_space(space);
                             });
                         });
                     }
@@ -562,14 +580,16 @@ mod tests {
     }
 
     #[test]
-    fn import_report_uses_tables_for_losses_and_importer_outline() {
+    fn import_report_wraps_its_losses_and_tables_the_importer_outline() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.preferences.language = "en".into();
         let reply = serde_json::json!({"name":"Bracket","plugin":"Sample","loss_report":{"summary":"One feature left out","items":[item("dropped","Features without editable history","feature","not mapped","")],"details":details()}});
         offer(&mut h.app, &reply);
         h.frames(5);
-        assert!(crate::scenario::rect_of("dialog:column:import_report_items:Type").is_some());
+        // The losses wrap as report text (a sentence is never cut off); the outline is a table.
+        assert!(crate::scenario::rect_of("dialog:report:import_report_item").is_some());
+        assert!(crate::scenario::rect_of("dialog:list:import_report_items").is_some());
         assert!(crate::scenario::rect_of("dialog:column:import_report_outline:Name").is_some());
         assert!(crate::scenario::rect_of("dialog:table:import_report_outline:group:root:0").is_some());
         assert!(report_text(h.app.import_report.as_ref().unwrap()).contains("Features without editable history"));

@@ -326,6 +326,13 @@ impl PcbApp {
             workspace::Workspaces { entries: &entries, ..crate::WORKSPACES },
             &[],
             |ui, shown| {
+                // Embedded, the groups fit the host's ribbon as SolidCraft's do: a group too wide
+                // shows fewer buttons and keeps the rest in its caption menu.
+                let fit = if shown == 0 {
+                    workspace::ribbon_fit(ui, &[tools.len(), 4, 4, 1, 1])
+                } else {
+                    vec![layouts.len()]
+                };
                 let rows = if shown == 0 { &tools[..] } else { &layouts[..] };
                 let entries: Vec<_> = rows
                     .iter()
@@ -340,8 +347,9 @@ impl PcbApp {
                     })
                     .collect();
                 let mut add_triggered = false;
+                let (buttons, menu_only) = entries.split_at(fit[0].min(entries.len()));
                 if let Some(index) =
-                    workspace::ribbon_group_with_popups(ui, if shown == 0 { "Sources" } else { "Layout" }, &entries, &[], |_ui, index, trigger| {
+                    workspace::ribbon_group_with_popups(ui, if shown == 0 { "Sources" } else { "Layout" }, buttons, menu_only, |_ui, index, trigger| {
                         if shown == 0 && index == 0 {
                             add_triggered = trigger.clicked();
                             egui::Popup::menu(trigger).frame(menu::frame()).show(|ui| {
@@ -411,7 +419,8 @@ impl PcbApp {
                                 menu_check: None,
                             })
                             .collect();
-                        if let Some(index) = workspace::ribbon_group(ui, title, &entries) {
+                        let (buttons, menu_only) = entries.split_at(fit[group + 1].min(entries.len()));
+                        if let Some(index) = workspace::ribbon_group_with_menu(ui, title, buttons, menu_only) {
                             authoring_action = Some(group * 4 + index);
                         }
                     }

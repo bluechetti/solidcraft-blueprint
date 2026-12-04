@@ -135,7 +135,7 @@ fn history_off_is_worded_as_the_plugin_option() {
     assert!(report["summary"]
         .as_str()
         .unwrap()
-        .starts_with("Converted, no history"));
+        .starts_with("Converted as a solid, without its feature history."));
 }
 #[test]
 fn history_off_keeps_the_command_line_wording_elsewhere() {
@@ -275,24 +275,24 @@ fn report_and_failure_offer_discord_before_github_without_archive_paths() {
 }
 
 #[test]
-fn all_conversion_results_use_the_desktop_words() {
+fn all_conversion_results_use_solidcraft_sentences() {
     use dutchman_core::{Check, Mode, Outcome, Report};
     for (mode, check, expected) in [
-        (Mode::History, Check::Verified, "Converted"),
+        (Mode::History, Check::Verified, "Converted with its feature history."),
         (
             Mode::PartialHistory,
             Check::Unverified("Not checked".into()),
-            "Partly converted",
+            "Converted with part of its feature history.",
         ),
         (
             Mode::Import,
             Check::NotApplicable(crate::EDITABLE_HISTORY_OFF.into()),
-            "Converted, no history",
+            "Converted as a solid, without its feature history.",
         ),
         (
             Mode::History,
             Check::Flattened("Original shape retained".into()),
-            "Converted, no history",
+            "Converted as a solid, without its feature history.",
         ),
     ] {
         let mut report = Report::default();
@@ -344,7 +344,7 @@ fn loss_rows_keep_readable_feature_names_and_match_desktop_counts() {
     let host = crate::report::host(&report);
     assert_eq!(
         host["summary"],
-        "Converted; Losses: 1 Info, 1 Degraded, 1 Dropped"
+        "Converted. Losses: 1 noted, 1 changed, 1 left out."
     );
     assert_eq!(host["items"][1]["subject"], "Fillet1");
     assert!(!host.to_string().contains("FusionAssetName"));

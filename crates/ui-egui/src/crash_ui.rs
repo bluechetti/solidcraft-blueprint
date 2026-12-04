@@ -209,6 +209,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.crashes.open {
         return;
     }
+    // A dialog the person opened since (a plugin's options for a file being opened, say) comes
+    // first: this window, which opened by itself at startup, waits behind it instead of
+    // overlapping it, and shows again once it is closed.
+    if !app.plugin_menu.dialogs.is_empty() || app.import_report.as_ref().is_some_and(|report| report.open) {
+        return;
+    }
     let mut report: Option<String> = None;
     let mut delete: Option<Option<String>> = None;
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_crash_reports"), "bug_report", solidcraft_ui_text::tr_label("Crash Reports"))

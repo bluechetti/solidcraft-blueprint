@@ -125,14 +125,16 @@ fn status(report: &Report) -> &'static str {
     {
         return "Incomplete";
     }
+    // SolidCraft's words (sentence case, a whole sentence): this is the line its window and
+    // status bar show after "Opened <file> with Dutchman:".
     match report.outcome() {
-        Some(o) if matches!(o.check, Check::Flattened(_)) => "Converted, no history",
+        Some(o) if matches!(o.check, Check::Flattened(_)) => "Converted as a solid, without its feature history.",
         Some(o) => match o.mode {
-            Mode::History => "Converted",
-            Mode::PartialHistory => "Partly converted",
-            Mode::Import => "Converted, no history",
+            Mode::History => "Converted with its feature history.",
+            Mode::PartialHistory => "Converted with part of its feature history.",
+            Mode::Import => "Converted as a solid, without its feature history.",
         },
-        None => "Converted",
+        None => "Converted.",
     }
 }
 fn summary(report: &Report) -> String {
@@ -146,9 +148,9 @@ fn summary(report: &Report) -> String {
         return format!("Incomplete. {message}");
     }
     let counts: Vec<_> = [
-        (Severity::Info, "Info"),
-        (Severity::Degraded, "Degraded"),
-        (Severity::Dropped, "Dropped"),
+        (Severity::Info, "noted"),
+        (Severity::Degraded, "changed"),
+        (Severity::Dropped, "left out"),
     ]
     .into_iter()
     .filter_map(|(severity, label)| {
@@ -162,7 +164,7 @@ fn summary(report: &Report) -> String {
     if counts.is_empty() {
         status(report).into()
     } else {
-        format!("{}; Losses: {}", status(report), counts.join(", "))
+        format!("{} Losses: {}.", status(report), counts.join(", "))
     }
 }
 fn verification(check: &Check) -> Value {

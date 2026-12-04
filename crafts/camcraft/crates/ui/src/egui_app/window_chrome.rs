@@ -85,7 +85,35 @@ pub fn frame(ctx: &egui::Context) -> egui::Frame {
 /// id, size, `open` and its title-bar choice (egui's own bar, or
 /// [`title_row`]).
 pub fn window<'a>(ctx: &egui::Context, title: impl Into<egui::WidgetText>) -> egui::Window<'a> {
-    egui::Window::new(title).frame(frame(ctx))
+    let window = egui::Window::new(title).frame(frame(ctx));
+    // Embedded, a window is one of the host's dialogs: it opens over the middle of CamCraft's
+    // area and stays inside it, clear of the host's title bar, ribbon and status bar, and has
+    // no collapse arrow (the host's dialogs have none).
+    match host_area(ctx) {
+        Some(area) if super::hosted() => window
+            .constrain_to(area)
+            .collapsible(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(area.center()),
+        _ => window,
+    }
+}
+
+/// Where CamCraft is drawn inside its host, as [`set_host_area`] last left it.
+#[must_use]
+pub fn host_area(ctx: &egui::Context) -> Option<Rect> {
+    ctx.data(|d| d.get_temp::<Rect>(Id::unique("camcraft-host-area")))
+}
+
+/// The embedded shell's area this frame: its windows stay inside it ([`window`]).
+pub fn set_host_area(ctx: &egui::Context, area: Rect) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique("camcraft-host-area"), area));
+}
+
+/// The height a window may grow to: CamCraft's area when embedded, else the app's.
+#[must_use]
+pub fn room(ctx: &egui::Context) -> Rect {
+    host_area(ctx).filter(|_| super::hosted()).unwrap_or_else(|| ctx.content_rect())
 }
 
 /// The one way to start a modal prompt (#4815): `egui::Modal` with the

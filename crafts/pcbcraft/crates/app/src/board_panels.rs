@@ -365,7 +365,7 @@ impl PcbApp {
                             Some((min, max)) => property(
                                 ui,
                                 "Size",
-                                &format!("{} × {}", units::label(max.x_nm - min.x_nm, unit), units::label(max.y_nm - min.y_nm, unit)),
+                                &units::size(max.x_nm - min.x_nm, max.y_nm - min.y_nm, unit),
                             ),
                             None => property(ui, "Size", "No outline"),
                         }

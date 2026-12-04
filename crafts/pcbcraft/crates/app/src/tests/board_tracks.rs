@@ -2986,7 +2986,7 @@ fn properties_summarize_the_board_when_nothing_is_selected() {
             h.query_all_by_label(value).any(|value| (value.rect().center().y - row.center().y).abs() < 2. && value.rect().left() > row.right())
         })
     };
-    for (label, value) in [("Size", "20 mm × 10 mm"), ("Copper layers", "2"), ("Footprints", "2"), ("Tracks", "1"), ("Vias", "0"), ("Unrouted", "1")]
+    for (label, value) in [("Size", "20 × 10 mm"), ("Copper layers", "2"), ("Footprints", "2"), ("Tracks", "1"), ("Vias", "0"), ("Unrouted", "1")]
     {
         assert!(in_row(&h, label, value), "{label} shows {value}");
     }

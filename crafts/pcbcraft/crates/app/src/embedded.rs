@@ -263,6 +263,18 @@ impl PcbApp {
         self.host_notes.on_host_bar = shown;
     }
 
+    /// Follow the host design's length unit: mils for a design in inches (`inch`), else
+    /// millimetres. Applied when the design's unit changes (and on the first call), so a unit
+    /// chosen in PCBCraft's own Preferences stays until the design's changes. Call before each
+    /// frame.
+    pub fn set_host_units(&mut self, inch: bool) {
+        if self.host_units_seen == Some(inch) {
+            return;
+        }
+        self.host_units_seen = Some(inch);
+        self.preferences.units = if inch { pcbcraft_chrome::units::Unit::Mil } else { pcbcraft_chrome::units::Unit::Mm };
+    }
+
     /// The project's revision: it moves with every edit.
     pub fn host_revision(&self) -> u64 {
         self.session.revision()
@@ -339,7 +351,9 @@ impl PcbApp {
     /// Run project command `id` with `params` (its `expected_revision` filled in) as a menu would;
     /// why it was refused otherwise.
     pub fn host_apply(&mut self, id: &str, mut params: Value) -> Result<(), String> {
-        if let Some(object) = params.as_object_mut() {
+        // A command that takes no revision (`project.rename`) is run as given.
+        let revised = !matches!(id, "project.rename");
+        if let Some(object) = params.as_object_mut().filter(|_| revised) {
             object.entry("expected_revision").or_insert(serde_json::json!(self.session.revision()));
         }
         self.run(id, &params);

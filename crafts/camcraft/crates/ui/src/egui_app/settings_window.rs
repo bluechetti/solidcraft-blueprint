@@ -134,7 +134,7 @@ pub(crate) fn window(ctx: &egui::Context, state: &mut State) {
         // First shown in the middle of the screen, clear of the menu bar
         // and the ribbon; the user can move it from there.
         .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ctx.content_rect().center())
+        .default_pos(super::window_chrome::room(ctx).center())
         .show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {

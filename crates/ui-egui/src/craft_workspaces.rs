@@ -550,7 +550,22 @@ pub(crate) fn run_command(app: &mut SolveApp, id: &str) -> bool {
 /// with work open (a study, a CAM setup, a board). Each is the Craft, its row's name and icon.
 #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
 pub(crate) fn documents(app: &SolveApp) -> Vec<(Craft, String, &'static str)> {
-    app.craft_workspaces.hosts.documents()
+    let mut out = app.craft_workspaces.hosts.documents();
+    // Work the design kept in its file but whose Craft has not been shown since it was opened
+    // (`crate::craft_keep`): listed too, so a design reopened shows all of it at once.
+    if let Some(serde_json::Value::Object(kept)) = app.session.doc.metadata.get(crate::craft_keep::KEY) {
+        for craft in Craft::ALL {
+            if kept.contains_key(craft.id()) && !out.iter().any(|(c, ..)| *c == craft) {
+                let (kind, icon) = match craft {
+                    Craft::Manufacture => ("CAM setup", "cam"),
+                    Craft::Electronics => ("Board", "settings_plug"),
+                    Craft::Simulate => ("Study", "curvature_map"),
+                };
+                out.push((craft, solidcraft_ui_text::tr_label(kind).to_owned(), icon));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
@@ -676,10 +691,14 @@ fn draw(app: &mut SolveApp, ui: &mut egui::Ui, craft: Craft) {
     let document = crate::documents::tab_name(app, &app.session);
     let kept = Kept::take(&ctx);
     let status_bar = crate::status_bar::shown(app);
+    // The design's length unit: PCBCraft shows millimetres for a metric design, mils for one in
+    // inches or feet.
+    let inch = matches!(app.session.doc.units.as_str(), "in" | "ft");
     let state = &mut app.craft_workspaces;
     // PCBCraft's status goes to the status bar while it is on, else over its canvas.
     if let Some(pcb) = state.hosts.electronics_app() {
         pcb.set_host_status_bar(status_bar);
+        pcb.set_host_units(inch);
     }
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         solidcraft_ui_registry::isolated(|| state.hosts.draw(craft, ui, render.as_ref(), &document))

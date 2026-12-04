@@ -69,7 +69,7 @@ pub(crate) fn window(ctx: &egui::Context, state: &mut State) {
             });
             // The fields scroll; Apply and Revert stay in reach (#535: the
             // wire section makes the window taller than a short screen).
-            let max_h = (ctx.content_rect().height() * 0.7).max(200.0);
+            let max_h = (super::window_chrome::room(ctx).height() * 0.7).max(200.0);
             egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                 draw_kind(ui, &mut ed.machine);
                 // #535: a wire EDM has no spindle, tool changer or coolant -

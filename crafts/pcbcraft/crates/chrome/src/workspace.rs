@@ -1315,6 +1315,29 @@ pub fn describe_scroll_viewport(ui: &Ui) {
 }
 
 /// The quiet rule between two ribbon groups, in a slot as tall as the groups.
+/// How many of each group's tools show as buttons when the groups (`counts` tools each, a
+/// [`ribbon_separator`] between them) share the rest of `ui`'s row, up to its visible edge: the
+/// rest wait in the group's caption menu, as SolidCraft's ribbon folds them. The group showing the
+/// most buttons gives one up first (the rightmost of equals), down to one button each; nothing is
+/// dropped.
+pub fn ribbon_fit(ui: &Ui, counts: &[usize]) -> Vec<usize> {
+    use solidcraft_ui_kit::ribbon as shared;
+    let room = ui.clip_rect().right() - ui.cursor().left() - RIBBON_SCROLL_GUTTER;
+    // Each group and separator is one item of the row, with the row's spacing after it.
+    let gap = ui.spacing().item_spacing.x;
+    let width = |n: usize| shared::panel_width(&vec![RIBBON_TOOL_WIDTH; n.max(1)]) + 5.0 + gap;
+    let total = |shown: &[usize]| {
+        shown.iter().map(|n| width(*n)).sum::<f32>() + counts.len().saturating_sub(1) as f32 * (RIBBON_SEPARATOR_WIDTH + gap)
+    };
+    let mut shown = counts.to_vec();
+    while total(&shown) > room {
+        let Some(most) = shown.iter().copied().max().filter(|most| *most > 1) else { break };
+        let Some(at) = shown.iter().rposition(|n| *n == most) else { break };
+        shown[at] -= 1;
+    }
+    shown
+}
+
 pub fn ribbon_separator(ui: &mut Ui) {
     let t = Tokens::get();
     let height = RIBBON_TOOL_HEIGHT + RIBBON_CAPTION_GAP + t.font_small + t.space_4;

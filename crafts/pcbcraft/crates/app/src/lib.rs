@@ -377,6 +377,8 @@ pub struct PcbApp {
     embedded: bool,
     /// Embedded, what PCBCraft's status bar would say: the host shows it ([`host_status`]).
     host_notes: host_status::Notes,
+    /// Embedded, the host design's unit as last applied ([`PcbApp::set_host_units`]): `inch`.
+    host_units_seen: Option<bool>,
     /// The project as the host last kept it inside its own file ([`PcbApp::host_mark_kept`]).
     host_kept: Option<std::sync::Arc<pcbcraft_engine::Project>>,
     #[cfg(not(target_arch = "wasm32"))]

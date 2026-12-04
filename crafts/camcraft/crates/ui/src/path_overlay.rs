@@ -195,6 +195,9 @@ pub(crate) fn toolpath_parts(state: &State) -> Overlay {
     // "Frame cost" law: a paused playhead reads, a scrubbed one rebuilds).
     let view = crate::work_turn::play_view(state);
     let mut drawn = Vec::new();
+    // With no operation selected (straight after Generate, say) every path draws at full ink:
+    // the work just made shows without a click. Selecting one brings back the one-path view.
+    let none_selected = state.selected_operation().is_none();
     for (name, entity) in camcraft_app::setup::operation_order(&state.world) {
         // Browser-eye hidden: the cache still exists and still posts, it
         // just does not draw (display state, never a geometry change).
@@ -202,10 +205,10 @@ pub(crate) fn toolpath_parts(state: &State) -> Overlay {
             continue;
         }
         let selected = model::is_selected(&state.world, &entity);
-        if !selected && !state.show_all_paths {
+        if !selected && !state.show_all_paths && !none_selected {
             continue;
         }
-        let dim: f32 = if selected { 1.0 } else { OTHERS_DIM };
+        let dim: f32 = if selected || none_selected { 1.0 } else { OTHERS_DIM };
         let look = Look { pal: *pal, ground, dim: dim.to_bits(), arm: arm.to_bits() };
         let Some((lines, whole)) = cache.lines_of(&state.world, entity, look) else {
             continue;

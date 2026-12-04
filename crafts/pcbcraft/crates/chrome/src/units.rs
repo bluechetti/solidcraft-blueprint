@@ -18,6 +18,21 @@ pub fn label(nm: i64, unit: Unit) -> String {
     format!("{text} {}", unit.symbol())
 }
 
+/// A width and height for reading, not typing: two decimals in millimetres and one in mils, no
+/// trailing zeros, and the unit once: "9 × 10.39 mm", "354.3 × 409.1 mil".
+pub fn size(width_nm: i64, height_nm: i64, unit: Unit) -> String {
+    let decimals = match unit {
+        Unit::Mil => 1,
+        Unit::Mm => 2,
+    };
+    let number = |nm: i64| {
+        let text = format!("{:.*}", decimals, nm as f64 / unit.nm_per_unit() as f64);
+        let text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
+        if text == "-0" { "0".to_owned() } else { text }
+    };
+    format!("{} × {} {}", number(width_nm), number(height_nm), unit.symbol())
+}
+
 /// A coordinate for a readout, with a fixed number of decimals so the text doesn't jump as the
 /// pointer moves: "1250.00" in mils, "31.7500" in millimetres. The unit is shown separately.
 pub fn readout(nm: i64, unit: Unit) -> String {

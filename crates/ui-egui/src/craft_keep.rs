@@ -7,13 +7,16 @@
 use crate::SolveApp;
 
 /// The design property that holds the Crafts' work: `{manufacture?, simulate?, electronics?,
-/// manufacture_link?, electronics_link?}`.
+/// manufacture_link?, electronics_link?, modes?}`.
 pub(crate) const KEY: &str = "org.solidcraft.blueprint.crafts";
 
 /// Beside the work under [`KEY`]: Manufacture's link to the design's body.
 const CAM_LINK: &str = "manufacture_link";
 /// Beside the work under [`KEY`]: Electronics' link to the design's face (its board outline).
 const PCB_LINK: &str = "electronics_link";
+/// Beside the work under [`KEY`]: each Craft's mode as it was saved (`{craft id: mode id}`,
+/// Electronics' PCB Layout, Simulate's Results), so a reopened design shows each where it was.
+const MODES: &str = "modes";
 
 /// Which design of the window owns the Crafts' work, and the designs looked at for kept work.
 #[derive(Default)]
@@ -98,6 +101,22 @@ pub(crate) fn stamp(app: &mut SolveApp) {
     {
         value.insert(PCB_LINK.to_owned(), link);
     }
+    // Each Craft's mode: the one shown now for a Craft made in this window, else as the design
+    // had it.
+    let mut modes = match before(MODES) {
+        Some(serde_json::Value::Object(modes)) => modes,
+        _ => serde_json::Map::new(),
+    };
+    for craft in crate::craft_workspaces::Craft::ALL {
+        if !value.contains_key(craft.id()) {
+            modes.remove(craft.id());
+        } else if let Some((id, ..)) = crate::craft_workspaces::modes(app, craft).into_iter().find(|(_, _, shown)| *shown) {
+            modes.insert(craft.id().to_owned(), serde_json::Value::String(id));
+        }
+    }
+    if !modes.is_empty() {
+        value.insert(MODES.to_owned(), serde_json::Value::Object(modes));
+    }
     let value = serde_json::Value::Object(value);
     if app.session.doc.metadata.get(KEY) != Some(&value) {
         app.session.doc_mut().metadata.0.insert(KEY.to_owned(), value);
@@ -138,6 +157,14 @@ pub(crate) fn restore(app: &mut SolveApp) {
             (Some(craft), serde_json::Value::String(text)) => app.craft_workspaces.hosts.restore(craft, text),
             (None, link) if id == CAM_LINK => crate::cam_link::restore(app, &link),
             (None, link) if id == PCB_LINK => crate::pcb_link::restore(app, &link),
+            (None, serde_json::Value::Object(modes)) if id == MODES => {
+                // On the Craft's first frame, after its work opens there.
+                for (craft, mode) in modes {
+                    if let (Some(craft), serde_json::Value::String(mode)) = (crate::craft_workspaces::Craft::from_id(&craft), mode) {
+                        app.craft_workspaces.hosts.queue(craft, &format!("mode:{mode}"));
+                    }
+                }
+            }
             _ => {}
         }
     }

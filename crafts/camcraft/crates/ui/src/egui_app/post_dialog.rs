@@ -160,7 +160,7 @@ pub(crate) fn window(ctx: &egui::Context, state: &mut State) {
                 ui.add_space(4.0);
             }
 
-            let max_h = (ctx.content_rect().height() * 0.78).max(240.0);
+            let max_h = (super::window_chrome::room(ctx).height() * 0.78).max(240.0);
             ScrollArea::vertical()
                 .max_height(max_h)
                 // A resizable window grows to fit its content each frame. Sized

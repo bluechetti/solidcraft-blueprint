@@ -402,12 +402,22 @@ fn convert(
         {
             let mut doc = solidcraft_io::read_imported_design(&imported.design)
                 .map_err(|e| HostError::InvalidInput { field: "design".into(), reason: format!("it wrote a design SolidCraft can't read: {e}") })?;
-            if let Some(stem) = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned())
+            let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().trim().to_owned()).filter(|s| !s.is_empty());
+            if let Some(stem) = stem.clone()
                 && doc.name.trim().is_empty()
             {
                 doc.name = stem;
             }
             let mut fresh = Session::opened_at_validating(doc, None, None, session.validation());
+            // A part whose one body the importer left with the placeholder name "Body" (the file
+            // names none): the body takes the file's name, as a STEP file's lone body does.
+            if let Some(stem) = stem
+                && let [body] = fresh.model.state().bodies.as_slice()
+                && body.name == "Body"
+                && let Err(why) = fresh.execute("body.rename", &serde_json::json!({"body": "Body", "name": stem}))
+            {
+                log::info!("the imported body keeps its name: {why}");
+            }
             fresh.undo.clear();
             fresh.redo.clear();
             fresh.mark_unsaved();

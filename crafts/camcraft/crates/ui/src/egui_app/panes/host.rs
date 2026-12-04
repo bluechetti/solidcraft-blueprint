@@ -191,21 +191,28 @@ pub fn ribbon(state: &State) -> HostRibbon {
         .iter()
         .map(|(kind, caption, _)| HostTab { id: format!("mode.{caption}"), label: (*caption).to_owned(), active: *kind == machine })
         .collect();
-    let groups = ribbon_plan(machine, &camcraft_app::ribbon::pinned_of(&state.world))
+    let mut groups: Vec<HostGroup> = ribbon_plan(machine, &camcraft_app::ribbon::pinned_of(&state.world))
         .into_iter()
         .filter(|g| g.title != table::VIEW)
         .map(|g| HostGroup {
             title: g.title.to_owned(),
-            // Undo and Redo are the host's title bar's.
+            // Undo, Redo and Save are the host's title bar's (Save As is in its File menu); Post
+            // has a group of its own, below.
             commands: g
                 .cells
                 .into_iter()
-                .filter(|c| !matches!(c, Cmd::View | Cmd::Theme | Cmd::More(_) | Cmd::Undo | Cmd::Redo))
+                .filter(|c| {
+                    !matches!(c, Cmd::View | Cmd::Theme | Cmd::More(_) | Cmd::Undo | Cmd::Redo | Cmd::Save | Cmd::SaveAs | Cmd::Post)
+                })
                 .map(|c| command(c, state))
                 .collect(),
         })
         .filter(|g| !g.commands.is_empty())
         .collect();
+    // Post, the step after Generate, stands beside Modify (where Generate is) so the program is
+    // one click from the toolpaths, not behind the File menu.
+    let at = groups.iter().position(|g| g.title == table::MODIFY).map_or(groups.len(), |i| i + 1);
+    groups.insert(at, HostGroup { title: "Output".to_owned(), commands: vec![command(Cmd::Post, state)] });
     HostRibbon { tabs, groups }
 }
 

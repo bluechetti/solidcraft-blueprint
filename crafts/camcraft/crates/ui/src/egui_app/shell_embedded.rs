@@ -375,6 +375,8 @@ impl EmbeddedShell {
         }
 
         set_host_chrome(self.host_chrome);
+        // Leave a margin, so a window's shadow and edge stay off the host's bars.
+        super::window_chrome::set_host_area(&ctx, ui.max_rect().shrink(6.0));
         shell_layout(
             ui,
             &mut self.state,

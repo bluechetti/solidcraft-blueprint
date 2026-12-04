@@ -51,10 +51,14 @@ pub fn default_dir() -> Option<PathBuf> {
 }
 
 /// SolidCraft's per-user data folder (the recovery folder's parent unless
-/// `SOLIDCRAFT_RECOVERY_DIR` moves that): `%LOCALAPPDATA%\SolidCraft`,
+/// `SOLIDCRAFT_RECOVERY_DIR` moves that): `SOLIDCRAFT_DATA_DIR` when set (a test or second copy
+/// keeps its plugins, imports and logs apart from the user's), else `%LOCALAPPDATA%\SolidCraft`,
 /// `~/Library/Application Support/SolidCraft`, or `$XDG_DATA_HOME/solidcraft`
 /// (`~/.local/share/solidcraft`).
 pub fn data_dir() -> Option<PathBuf> {
+    if let Some(d) = solidcraft_geom::env::var_os("DATA_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
     let env = |k: &str| std::env::var_os(k).filter(|d| !d.is_empty()).map(PathBuf::from);
     if cfg!(windows) {
         Some(env("LOCALAPPDATA")?.join("SolidCraft"))
