@@ -59,12 +59,34 @@ struct Resources {
     scene: Keyed,
     symbols: Keyed,
     overlay: Keyed,
+    /// Where the model is drawn first, for a window pass without a depth buffer.
+    offscreen: Option<Offscreen>,
 }
 
 /// Create the pipelines. Call once with the app's render state and its depth and MSAA settings.
 /// Device errors are logged and kept in `errors` for the status bar (`ctx` is repainted so it
 /// shows), replacing wgpu's default handler, which panics.
 pub fn install(rs: &egui_wgpu::RenderState, depth_bits: u8, samples: u32, errors: GpuErrors, ctx: egui::Context) -> GpuTarget {
+    report_errors(rs, errors, ctx);
+    let t = GpuTarget { format: rs.target_format, depth: egui_wgpu::depth_format_from_bits(depth_bits, 0), samples };
+    rs.renderer.write().callback_resources.insert(Resources::new(&rs.device, t));
+    t
+}
+
+/// [`install`] for a window whose pass has no depth buffer (FieldCraft inside another app's
+/// window): the model is drawn offscreen, with a depth buffer and MSAA of its own, then copied
+/// into the window's pass over what egui drew there.
+pub fn install_offscreen(rs: &egui_wgpu::RenderState, errors: GpuErrors, ctx: egui::Context) -> GpuTarget {
+    report_errors(rs, errors, ctx);
+    let t = GpuTarget { format: rs.target_format, depth: Some(OFFSCREEN_DEPTH), samples: OFFSCREEN_SAMPLES };
+    let mut resources = Resources::new(&rs.device, t);
+    resources.offscreen = Some(Offscreen::new(&rs.device, rs.target_format));
+    rs.renderer.write().callback_resources.insert(resources);
+    t
+}
+
+/// Device errors go to `errors` and the status bar, instead of wgpu's default handler, which panics.
+fn report_errors(rs: &egui_wgpu::RenderState, errors: GpuErrors, ctx: egui::Context) {
     rs.device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
         let text: String = e.to_string().chars().take(MAX_ERROR_LEN).collect();
         log::error!("graphics device error: {text}");
@@ -73,14 +95,150 @@ pub fn install(rs: &egui_wgpu::RenderState, depth_bits: u8, samples: u32, errors
         }
         ctx.request_repaint();
     }));
-    let t = GpuTarget { format: rs.target_format, depth: egui_wgpu::depth_format_from_bits(depth_bits, 0), samples };
-    rs.renderer.write().callback_resources.insert(Resources::new(&rs.device, t));
-    t
 }
 
 impl Resources {
     fn new(device: &wgpu::Device, t: GpuTarget) -> Self {
-        Resources { pipelines: Pipelines::new(device, t), scene: Keyed::default(), symbols: Keyed::default(), overlay: Keyed::default() }
+        Resources {
+            pipelines: Pipelines::new(device, t),
+            scene: Keyed::default(),
+            symbols: Keyed::default(),
+            overlay: Keyed::default(),
+            offscreen: None,
+        }
+    }
+}
+
+/// The offscreen picture's depth format and MSAA samples ([`install_offscreen`]).
+const OFFSCREEN_DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const OFFSCREEN_SAMPLES: u32 = 4;
+
+/// Copies the offscreen picture, premultiplied (drawn over transparent black), into the
+/// viewport's rectangle of the window's pass: a triangle over the viewport, one texel a pixel.
+const BLIT_SHADER: &str = r#"
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> VOut {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    var o: VOut;
+    o.pos = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    o.uv = uv;
+    return o;
+}
+@group(0) @binding(0) var picture: texture_2d<f32>;
+@group(0) @binding(1) var picked: sampler;
+@fragment
+fn fs(i: VOut) -> @location(0) vec4<f32> {
+    return textureSample(picture, picked, i.uv);
+}
+"#;
+
+/// The model's own colour, depth and MSAA targets, sized to the viewport, and the pipeline that
+/// copies the picture into the window's pass.
+struct Offscreen {
+    format: wgpu::TextureFormat,
+    blit: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    target: Option<Target>,
+}
+
+/// The targets for one viewport size, in physical pixels.
+struct Target {
+    size: [u32; 2],
+    msaa: wgpu::TextureView,
+    picture: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    bind: wgpu::BindGroup,
+}
+
+impl Offscreen {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fc_blit"), source: wgpu::ShaderSource::Wgsl(BLIT_SHADER.into()) });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fc_blit"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("fc_blit"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fc_blit"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+            // The window's pass: one sample, no depth.
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("fc_blit"), ..Default::default() });
+        Offscreen { format, blit, layout, sampler, target: None }
+    }
+
+    /// The targets for a `size` viewport, made again when it changes.
+    fn target(&mut self, device: &wgpu::Device, size: [u32; 2]) -> &Target {
+        if self.target.as_ref().is_none_or(|t| t.size != size) {
+            let texture = |label: &str, format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: samples,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            };
+            let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+            let picture = texture("fc_offscreen", self.format, 1, attachment | wgpu::TextureUsages::TEXTURE_BINDING);
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("fc_blit"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&picture) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            });
+            self.target = Some(Target {
+                size,
+                msaa: texture("fc_offscreen_msaa", self.format, OFFSCREEN_SAMPLES, attachment),
+                picture,
+                depth: texture("fc_offscreen_depth", OFFSCREEN_DEPTH, OFFSCREEN_SAMPLES, attachment),
+                bind,
+            });
+        }
+        self.target.as_ref().expect("made above")
     }
 }
 
@@ -90,7 +248,7 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         _screen: &egui_wgpu::ScreenDescriptor,
-        _encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let Some(res) = resources.get_mut::<Resources>() else { return Vec::new() };
@@ -98,6 +256,30 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
         res.symbols.take(device, queue, self.symbols_key, &self.symbols_slot);
         res.overlay.take(device, queue, self.overlay_key, &self.overlay_slot);
         res.pipelines.write_frame(queue, &self.frame);
+        if let Some(offscreen) = res.offscreen.as_mut() {
+            // The model into its own targets, depth tested, before the window's pass.
+            let max = device.limits().max_texture_dimension_2d;
+            let side = |px: f32| (px.round() as u32).clamp(1, max);
+            let target = offscreen.target(device, [side(self.frame.size_px[0]), side(self.frame.size_px[1])]);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("fc_offscreen"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.msaa,
+                    depth_slice: None,
+                    resolve_target: Some(&target.picture),
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Discard },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &target.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            res.pipelines.paint(&mut pass, &res.scene.layer, &res.symbols.layer, &res.overlay.layer);
+        }
         Vec::new()
     }
 
@@ -108,7 +290,16 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             return;
         }
         pass.set_viewport(vp.left_px as f32, vp.top_px as f32, vp.width_px as f32, vp.height_px as f32, 0.0, 1.0);
-        res.pipelines.paint(pass, &res.scene.layer, &res.symbols.layer, &res.overlay.layer);
+        match res.offscreen.as_ref() {
+            Some(offscreen) => {
+                // The picture `prepare` drew, over the viewport.
+                let Some(target) = offscreen.target.as_ref() else { return };
+                pass.set_pipeline(&offscreen.blit);
+                pass.set_bind_group(0, &target.bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            None => res.pipelines.paint(pass, &res.scene.layer, &res.symbols.layer, &res.overlay.layer),
+        }
     }
 }
 

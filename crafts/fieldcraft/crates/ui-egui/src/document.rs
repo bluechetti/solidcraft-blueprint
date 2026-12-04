@@ -124,6 +124,7 @@ impl ModelApp {
             imported_document: _,
             custom_titlebar: _,
             integrated_titlebar: _,
+            embedded: _,
             palette_text: _,
             tree_open,
             timeline_open,

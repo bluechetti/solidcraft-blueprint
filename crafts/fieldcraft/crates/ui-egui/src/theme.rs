@@ -516,6 +516,12 @@ static MESSAGES: std::sync::LazyLock<[&'static solidcraft_ui_text::Catalog; 4]> 
 #[cfg(target_arch = "wasm32")]
 static MESSAGES: std::sync::LazyLock<[&'static solidcraft_ui_text::Catalog; 3]> = std::sync::LazyLock::new(|| [&*ENGLISH, &*FRENCH, &*HEBREW]);
 
+/// FieldCraft's message catalogues, for a host that draws FieldCraft in its own window and
+/// installed its own catalogues first (`solidcraft_ui_text::add_fallback`).
+pub fn catalogs() -> &'static [&'static solidcraft_ui_text::Catalog] {
+    &*MESSAGES
+}
+
 /// Noto Sans Hebrew Regular (SIL OFL 1.1, `fonts/NotoSansHebrew-OFL.txt`), embedded on every
 /// platform so Hebrew text draws the same on desktop and web.
 const NOTO_SANS_HEBREW: &[u8] = include_bytes!("../fonts/NotoSansHebrew-Regular.ttf");

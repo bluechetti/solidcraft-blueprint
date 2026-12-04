@@ -277,6 +277,34 @@ pub fn install(locales: &'static [&'static Catalog]) {
     }
 }
 
+/// Other apps' catalog lists, read after the installed ones ([`add_fallback`]).
+static FALLBACKS: std::sync::RwLock<Vec<&'static [&'static Catalog]>> = std::sync::RwLock::new(Vec::new());
+
+/// Add another app's catalogs, for an app drawn inside the host's window that reads its own ids
+/// through this crate: an id the installed catalogs lack is looked up in each list added, in the
+/// order added, in the language shown, then in the list's English (`en`) catalog. The installed
+/// catalogs win an id both have, and the languages offered stay the installed ones. May be called
+/// at any time, before or after [`install`]; adding the same list again does nothing.
+pub fn add_fallback(locales: &'static [&'static Catalog]) {
+    let Ok(mut lists) = FALLBACKS.write() else { return };
+    if !lists.iter().any(|known| same_catalogs(known, locales)) {
+        lists.push(locales);
+    }
+}
+
+/// The text of `id` in the added lists ([`add_fallback`]): in `language`, then in English.
+fn fallback(language: &str, id: &str) -> Option<&'static str> {
+    let lists = FALLBACKS.read().ok()?;
+    let find = |language: &str| {
+        lists
+            .iter()
+            .flat_map(|list| list.iter().copied())
+            .filter(|catalog| catalog.id.eq_ignore_ascii_case(language))
+            .find_map(|catalog| catalog.shown().get(id).map(String::as_str))
+    };
+    find(language).or_else(|| find(ENGLISH_ID))
+}
+
 fn same_catalogs(a: &[&Catalog], b: &[&Catalog]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| std::ptr::eq(*a, *b))
 }
@@ -435,10 +463,14 @@ impl Locale {
         numbered::lookup(self.0.table(), Msg::of(id)?)
     }
 
-    /// The message with the id `id`: in this language, then in English, then the id itself. For
-    /// an id built at run time; one written in the code is `tr!("id")`, which checks it.
+    /// The message with the id `id`: in this language, then in English, then in the catalogs
+    /// added with [`add_fallback`], then the id itself. For an id built at run time; one written
+    /// in the code is `tr!("id")`, which checks it.
     pub fn text(self, id: &str) -> &str {
-        self.own(id).or_else(|| english().messages().get(id).map(String::as_str)).unwrap_or(id)
+        self.own(id)
+            .or_else(|| english().messages().get(id).map(String::as_str))
+            .or_else(|| fallback(self.0.id, id))
+            .unwrap_or(id)
     }
 
     /// Translate source labels from engine/UI tables, preserving unknown labels.
@@ -511,7 +543,7 @@ impl Locale {
         }
         match english().id_of(msg) {
             Some(id) => self.text(id),
-            None => msg.unread(),
+            None => fallback(self.0.id, msg.unread()).unwrap_or(msg.unread()),
         }
     }
 }
@@ -738,6 +770,27 @@ mod tests {
             assert_eq!(de.text("ui.cancel"), "Cancel");
             assert_eq!(de.tr(Msg::of("ui.cancel").unwrap()), "Cancel");
         }
+    }
+
+    /// Another app's catalogs, added after the host's, give the ids the host lacks, in the
+    /// language shown and else in their English; the host's own text wins an id both have.
+    #[test]
+    fn added_catalogs_give_the_ids_the_installed_ones_lack() {
+        static OTHER_ENGLISH: Catalog = Catalog::new("en", "English", r#"{"other.only":"Only the other app's","ui.cancel":"Not the host's"}"#);
+        static OTHER_GERMAN: Catalog = Catalog::new("de", "Deutsch", r#"{"other.only":"Nur in der anderen App"}"#);
+        static OTHER: &[&Catalog] = &[&OTHER_ENGLISH, &OTHER_GERMAN];
+        installed();
+        assert_eq!(Locale::for_language("de").text("other.only"), "other.only", "nothing added yet");
+        add_fallback(OTHER);
+        add_fallback(OTHER);
+        assert_eq!(FALLBACKS.read().unwrap().iter().filter(|list| same_catalogs(list, OTHER)).count(), 1, "added once");
+        assert_eq!(Locale::for_language("de").text("other.only"), "Nur in der anderen App");
+        assert_eq!(Locale::for_language("en").text("other.only"), "Only the other app's");
+        assert_eq!(Locale::for_language("ja").text("other.only"), "Only the other app's", "English where a language lacks it");
+        assert_eq!(Locale::for_language("de").text("ui.cancel"), "Abbrechen", "the host's text wins");
+        assert_eq!(Locale::for_language("en").text("ui.cancel"), "Cancel");
+        assert_eq!(Locale::for_language("de").text("other.missing"), "other.missing");
+        assert!(!is_supported("fr"), "the languages stay the host's");
     }
 
     #[test]

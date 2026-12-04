@@ -12,8 +12,13 @@ pub(crate) const HOST_PAINTED: &str = "pcbcraft-host-painted";
 /// canvas navigation bar's zoom masters (`assets/navigation`). The pinned ribbon always draws an
 /// icon; registering the empty slot avoids its unknown-icon marker.
 pub(crate) fn install() {
+    solidcraft_ui_kit::icons::install(&ICONS);
+}
+
+/// The shared icon set with PCBcraft's masters over it ([`install`]).
+pub(crate) static ICONS: solidcraft_ui_kit::icons::IconSet = {
     use solidcraft_ui_kit::icons::{IconExtension, IconSet};
-    static ICONS: IconSet = IconSet::extended(
+    IconSet::extended(
         solidcraft_look::icons::DATA,
         IconExtension {
             masters: &[
@@ -24,9 +29,8 @@ pub(crate) fn install() {
             ],
             ..IconExtension::NONE
         },
-    );
-    solidcraft_ui_kit::icons::install(&ICONS);
-}
+    )
+};
 
 /// Return a registered master; other existing chrome glyphs retain their native painter.
 fn source(icon: ToolIcon) -> Option<(&'static str, &'static str)> {

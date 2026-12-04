@@ -161,18 +161,21 @@ impl PcbApp {
         let mut home = false;
         let mut picked = crate::Utilities::default();
         let assistant = self.assistant_toolbar();
-        shell::app_bar(
-            ui,
-            Some(title),
-            integrated,
-            enabled,
-            |ui| home = menu::quick_action(ui, menu::MenuIcon::Home, "Home", "", true).clicked(),
-            |ui| {
-                menu::file(ui, |ui| self.file_menu(ui));
-            },
-            |_| {},
-            |ui, width| picked = crate::utilities(ui, width, assistant),
-        );
+        // Embedded, the host shows its own bar (`embedded`).
+        if !self.embedded {
+            shell::app_bar(
+                ui,
+                Some(title),
+                integrated,
+                enabled,
+                |ui| home = menu::quick_action(ui, menu::MenuIcon::Home, "Home", "", true).clicked(),
+                |ui| {
+                    menu::file(ui, |ui| self.file_menu(ui));
+                },
+                |_| {},
+                |ui, width| picked = crate::utilities(ui, width, assistant),
+            );
+        }
         if home {
             self.show_home();
             if !main {

@@ -8,7 +8,8 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-camcraft-app = { path = "../../crafts/camcraft/crates/app" }
+# CamCraft's interface (camcraft-ui), drawn in the Manufacture workspace by its embedded shell.
+camcraft-ui = { path = "../../crafts/camcraft/crates/ui" }
 pcbcraft-app = { path = "../../crafts/pcbcraft/crates/app" }
 fieldcraft-ui-egui = { path = "../../crafts/fieldcraft/crates/ui-egui" }
 dutchman-solidcraft = { path = "../../crafts/dutchman/crates/dutchman-solidcraft" }

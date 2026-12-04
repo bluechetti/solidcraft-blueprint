@@ -54,14 +54,42 @@ pub fn installed() -> &'static IconSet {
     INSTALLED.get().copied().unwrap_or(&NO_ICONS)
 }
 
-/// [`IconSet::resolve`] in the installed set.
-pub fn resolve(name: &str) -> Resolved {
-    installed().resolve(name)
+/// Other apps' sets, drawn from after the installed one ([`add_fallback`]).
+static FALLBACKS: std::sync::RwLock<Vec<&'static IconSet>> = std::sync::RwLock::new(Vec::new());
+
+/// Add another app's icon set, for an app drawn inside the host's window that draws its own icons
+/// through the kit: a name the installed set does not know is looked up in each set added, in
+/// the order added. The installed set wins a name both have. May be called at any time, before or
+/// after [`install`]; adding the same set again does nothing.
+pub fn add_fallback(set: &'static IconSet) {
+    let Ok(mut sets) = FALLBACKS.write() else { return };
+    if !std::ptr::eq(installed(), set) && !sets.iter().any(|known| std::ptr::eq(*known, set)) {
+        sets.push(set);
+    }
 }
 
-/// [`IconSet::doc_for`] in the installed set.
+/// The first added set ([`add_fallback`]) that `found` finds something in.
+fn in_fallbacks<T>(found: impl Fn(&'static IconSet) -> Option<T>) -> Option<T> {
+    FALLBACKS.read().ok()?.iter().find_map(|set| found(set))
+}
+
+/// [`IconSet::resolve`] in the installed set, then in the sets added with [`add_fallback`].
+pub fn resolve(name: &str) -> Resolved {
+    let resolved = installed().resolve(name);
+    if !resolved.placeholder {
+        return resolved;
+    }
+    in_fallbacks(|set| Some(set.resolve(name)).filter(|r| !r.placeholder)).unwrap_or(resolved)
+}
+
+/// [`IconSet::doc_for`] in the installed set, or in the set added with [`add_fallback`] that has
+/// the master when the installed one has not.
 pub fn doc_for(master: &str, px: u32) -> Option<&'static Doc> {
-    installed().doc_for(master, px)
+    let set = installed();
+    if master == PLACEHOLDER || set.has_master(master) {
+        return set.doc_for(master, px);
+    }
+    in_fallbacks(|other| other.has_master(master).then(|| other.doc_for(master, px)).flatten()).or_else(|| set.doc_for(master, px))
 }
 
 /// [`IconSet::add`] to the installed set.

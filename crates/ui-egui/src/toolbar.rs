@@ -258,11 +258,13 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             let idle = !app.file_load_holds();
             // Save, Undo and Redo use the same actions as the File menu and shortcuts.
             let shown = design_shown(app) && idle;
+            // In a Craft's workspace they act on the Craft, once it is made.
+            let craft = |id: &str| crate::craft_workspaces::bar_action(app, id).map(|on| on && idle);
             // The keys as the platform names them (Cmd on macOS); Redo has two (#12902).
             let tip = |id: &str, keys: &[&str]| {
                 let label = app.tr_by_id(id);
                 let keys = keys.iter().map(|key| crate::ui_kit::chord_label(key)).collect::<Vec<_>>().join(", ");
-                if shown { format!("{label} ({keys})") } else { tr!("ui.needs_design", command = label) }
+                if shown || craft("save").is_some() { format!("{label} ({keys})") } else { tr!("ui.needs_design", command = label) }
             };
             let (undo_keys, redo_keys) = (crate::keymap::keys(app, "edit.undo"), crate::keymap::keys(app, "edit.redo"));
             let (undo_keys, redo_keys): (Vec<&str>, Vec<&str>) =
@@ -287,9 +289,9 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                 file: tr!(app, "ui.file"),
                 file_open,
                 actions: vec![
-                    action("save", "save", &save_tip, shown, false),
-                    action("undo", "undo", &undo_tip, shown, true),
-                    action("redo", "redo", &redo_tip, shown, true),
+                    action("save", "save", &save_tip, craft("save").unwrap_or(shown), false),
+                    action("undo", "undo", &undo_tip, craft("undo").unwrap_or(shown), true),
+                    action("redo", "redo", &redo_tip, craft("redo").unwrap_or(shown), true),
                 ],
                 quick: quick_ids.len(),
                 help: app_bar::BarButton { id: "help", icon: "help", tip: tr!(app, "ui.help"), enabled: true, narrow: false, wide_only: false },
@@ -370,6 +372,7 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                             d.insert_temp(egui::Id::unique("sc_file_menu_opened"), pass);
                         });
                     }
+                    app_bar::BarAction::Button { id } if crate::craft_workspaces::run_bar_action(app, id) => {}
                     app_bar::BarAction::Button { id } => match id.as_str() {
                         "save" => save(app),
                         "undo" => FileAction::Undo.run(app),
@@ -729,6 +732,13 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         item.tip = tip.map(str::to_string);
         item
     };
+    if let Some(mut rows) = crate::craft_workspaces::file_rows(app) {
+        // A Craft's workspace: the Craft's own File rows, then the window's Preferences and Quit.
+        rows.push(Item::sep());
+        rows.push(row("settings", &format!("{}…", tr!(app, "ui.preferences")), "", "settings", true));
+        rows.push(row("quit", tr!(app, "ui.quit"), "", "close", true));
+        return rows;
+    }
     // Insert, Save and Export act on the design, which Home hides.
     let shown = design_shown(app);
     // The rows name their keys as the platform names them (Cmd on macOS), like every other menu.
@@ -905,6 +915,9 @@ const PLUGIN_EXPORT: &str = "plugin_export:";
 
 /// Runs the File menu's row `id` ([`file_rows`]).
 pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
+    if crate::craft_workspaces::run_file_row(app, id) {
+        return;
+    }
     if id == "plugins.preferences" {
         crate::prefs::open_at(app, crate::prefs::PAGE_PLUGINS);
         return;

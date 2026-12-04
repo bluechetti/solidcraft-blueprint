@@ -573,6 +573,10 @@ pub struct ModelApp {
     pub custom_titlebar: bool,
     /// The title bar runs under the macOS traffic lights.
     pub integrated_titlebar: bool,
+    /// Drawn inside another app's window (SolidCraft: BluePrint Edition), below that app's own
+    /// bar: no title bar of its own. The host reaches File, Save, Undo and Redo, Settings and
+    /// Help through the same public methods the bar calls. Off for the FieldCraft app.
+    pub embedded: bool,
     /// The command search's query.
     pub palette_text: String,
     /// Browser sections that are unfolded.
@@ -719,6 +723,7 @@ impl ModelApp {
             imported_document: None,
             custom_titlebar: false,
             integrated_titlebar: false,
+            embedded: false,
             palette_text: String::new(),
             tree_open: document::TREE_OPEN.into_iter().map(str::to_string).collect(),
             timeline_open: Default::default(),
@@ -789,6 +794,14 @@ impl ModelApp {
                     e.to_string()
                 });
         }
+    }
+
+    /// [`Self::set_wgpu`] for a host whose window pass has no depth buffer (another app's window,
+    /// which draws its own scene offscreen): the model is drawn offscreen with a depth buffer and
+    /// MSAA of its own, then into the window's pass.
+    pub fn set_wgpu_offscreen(&mut self, rs: &egui_wgpu::RenderState, ctx: &egui::Context) {
+        self.set_wgpu(rs, 0, 1, ctx);
+        self.viewport.gpu = Some(gpu::install_offscreen(rs, self.viewport.gpu_errors.clone(), ctx.clone()));
     }
 
     /// Run a command with JSON parameters: what every panel, the control channel and scripts
@@ -2666,7 +2679,9 @@ impl ModelApp {
         let had_dialog = self.dialog.is_some();
         #[cfg(not(target_arch = "wasm32"))]
         let had_refused = self.refused.is_some();
-        appbar::app_bar(self, ui);
+        if !self.embedded {
+            appbar::app_bar(self, ui);
+        }
         status_bar::show(self, ui);
         // The start page takes the workspace's place while it is up.
         if !start::page(self, ui) {

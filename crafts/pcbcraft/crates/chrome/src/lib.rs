@@ -60,6 +60,12 @@ pub fn install(ctx: &egui::Context) {
     fonts::install(ctx);
 }
 
+/// PCBcraft's icons (the shared set with its own masters over it), for a host that draws PCBcraft
+/// in its own window and installed its own set first (`solidcraft_ui_kit::icons::add_fallback`).
+pub fn icon_set() -> &'static solidcraft_ui_kit::icons::IconSet {
+    &ribbon_icons::ICONS
+}
+
 /// Clear the toolkit's per-frame widget geometry before drawing the app and its detached views.
 pub fn begin_frame() {
     solidcraft_ui_registry::clear_handles();

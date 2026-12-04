@@ -45,6 +45,7 @@ mod editor_view;
 mod editor_windows;
 mod editor_workspace;
 mod external_clipboard;
+mod embedded;
 mod field_actions;
 mod footprint_assignment;
 mod hierarchy;
@@ -121,6 +122,8 @@ use serde_json::{Value, json};
 
 pub use editor_windows::{APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
 pub use pcbcraft_chrome::i18n::LanguageChoice;
+pub use embedded::HostMenuRow;
+pub use pcbcraft_chrome::icon_set;
 pub use preferences::{Navigation, Preferences, ScrollAction, ThemeChoice, ZoomAround};
 use project_files::SaveFormat;
 
@@ -368,6 +371,8 @@ pub struct PcbApp {
     views: EditorViews,
     windows: EditorWindows,
     integrated_titlebar: bool,
+    /// Drawn inside another app's window, which shows its own bar: no app bar ([`embedded`]).
+    embedded: bool,
     #[cfg(not(target_arch = "wasm32"))]
     assistant: assistant::Assistant,
     session: Session,
@@ -1197,6 +1202,9 @@ impl PcbApp {
     /// The version and bug report are shown when the app bar has space, and About from 380 points.
     /// Disabling application actions leaves the integrated native window controls available.
     fn app_bar(&mut self, ui: &mut Ui, actions_enabled: bool) {
+        if self.embedded {
+            return;
+        }
         let project = self.project_title();
         let title = project.as_ref().map(|(name, dirty)| (name.as_str(), *dirty));
         let mut picked = Utilities::default();

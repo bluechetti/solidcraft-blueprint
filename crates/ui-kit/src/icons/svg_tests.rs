@@ -293,3 +293,27 @@ fn acyclic_mask_expansion_and_dependency_depth_have_fixed_budgets() {
     repeated = repeated.replace("</svg>", &format!("{}</svg>", node.repeat(32)));
     assert!(TEST_SET.parse(&repeated).unwrap_err().contains("budget"), "charge each top-level visit, too");
 }
+
+/// Another app's set, added after the installed one, draws the names the installed set does not
+/// know, from its own masters; the installed set keeps every name it knows.
+#[test]
+fn an_added_set_draws_the_names_the_installed_one_lacks() {
+    const OTHER: IconExtension = IconExtension {
+        masters: &[("other_app_only_icon", "model", "<svg><circle cx='32' cy='32' r='12' fill='#236ead'/></svg>")],
+        aliases: &[("other_app_alias", "other_app_only_icon", "")],
+        icon_accents: &[],
+    };
+    static OTHER_SET: IconSet = IconSet::extended(TEST_DATA, OTHER);
+    let before = crate::icons::resolve("other_app_only_icon");
+    assert!(before.placeholder, "no set knows it yet");
+    crate::icons::add_fallback(&OTHER_SET);
+    crate::icons::add_fallback(&OTHER_SET);
+    for name in ["other_app_only_icon", "other_app_alias"] {
+        let resolved = crate::icons::resolve(name);
+        assert!(!resolved.placeholder, "{name}");
+        assert_eq!(resolved.master, "other_app_only_icon");
+    }
+    let doc = crate::icons::doc_for("other_app_only_icon", 64).expect("the added set's master");
+    assert!(std::ptr::eq(doc, OTHER_SET.doc_for("other_app_only_icon", 64).unwrap()));
+    assert!(crate::icons::resolve("no_set_has_this_icon").placeholder);
+}

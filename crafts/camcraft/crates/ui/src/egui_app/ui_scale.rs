@@ -13,9 +13,22 @@ use egui::{Context, Key, Modifiers};
 
 use crate::state::State;
 
+thread_local! {
+    /// BluePrint: a host window owns egui's zoom (the embedded shell).
+    static HOST_OWNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Leave the zoom and its keys to the host window (`true`), or take them back.
+pub(crate) fn set_host_owned(owned: bool) {
+    HOST_OWNED.set(owned);
+}
+
 /// Read the zoom keys of this frame and give the setting to egui. Each
 /// frame of each shell calls it, from `shell::shell_layout`.
 pub(crate) fn frame(ctx: &Context, state: &mut State) {
+    if HOST_OWNED.get() {
+        return;
+    }
     let step = ctx.input_mut(|i| {
         if i.consume_key(Modifiers::COMMAND, Key::Plus) || i.consume_key(Modifiers::COMMAND, Key::Equals) {
             Some(1)
@@ -39,6 +52,9 @@ pub(crate) fn frame(ctx: &Context, state: &mut State) {
 /// Give `scale` to egui. The native shell also calls this before it starts
 /// a frame, so the first frame and the 3D target size use the new zoom.
 pub(crate) fn apply(ctx: &Context, scale: UiScale) {
+    if HOST_OWNED.get() {
+        return;
+    }
     if ctx.options(|o| o.zoom_with_keyboard) {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
     }

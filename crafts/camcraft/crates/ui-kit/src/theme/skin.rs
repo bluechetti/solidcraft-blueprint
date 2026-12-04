@@ -169,7 +169,8 @@ pub fn kit_palette(t: &Tokens) -> Sc {
 pub fn publish(t: &Tokens) {
     let dark = !crate::contrast::light_ground(t.ink);
     solidcraft_theme::set_dark(dark);
-    solidcraft_theme::set_accent(None);
+    // BluePrint: SolidCraft dropped its separate accent override (6872e8e355); the accent is the
+    // palette's own now, so there is none to clear.
     let custom = (!t.is_built_in()).then(|| solidcraft_theme::Custom { dark, tokens: kit_palette(t) });
     solidcraft_theme::set_custom(custom);
 }
@@ -227,7 +228,6 @@ mod tests {
     fn publish_follows_the_ground() {
         publish(&Tokens::LIGHT);
         assert!(!solidcraft_theme::is_dark());
-        assert_eq!(solidcraft_theme::accent(), None);
         assert_eq!(solidcraft_theme::custom(), None);
         let mut file = Tokens::DARK;
         file.accent = Color32::from_rgb(200, 90, 40);

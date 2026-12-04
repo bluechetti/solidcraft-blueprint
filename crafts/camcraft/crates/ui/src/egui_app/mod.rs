@@ -302,6 +302,11 @@ pub(crate) mod shell;
 // browser build keeps `shell` (the shared frame) and refuses `run` below.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod shell_window;
+// BluePrint: CamCraft drawn inside a host app's window, a frame at a time.
+#[cfg(not(target_arch = "wasm32"))]
+mod shell_embedded;
+#[cfg(not(target_arch = "wasm32"))]
+pub use shell_embedded::EmbeddedShell;
 // #31: the browser shell - eframe's web runner over a canvas; wasm32 only.
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod shell_web;

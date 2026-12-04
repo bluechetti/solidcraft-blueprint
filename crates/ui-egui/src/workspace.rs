@@ -3655,8 +3655,9 @@ mod tests {
     }
 
     /// A Craft is made the first time its workspace is drawn, never at startup or for another
-    /// Craft's workspace, and kept when the workspace is left. CamCraft cannot be embedded yet:
-    /// its workspace says why instead.
+    /// Craft's workspace, and kept when the workspace is left. This harness has no window GPU, so
+    /// CamCraft cannot be made: its workspace says why instead (`craft_workspaces` tests make it
+    /// with one).
     #[test]
     fn a_craft_is_not_built_until_its_workspace_is_first_entered() {
         use crate::craft_workspaces::{self, Craft};

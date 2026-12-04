@@ -3,7 +3,7 @@
 //! Each Craft keeps its own crates under `crafts/`. This crate is where the app reaches them, so the
 //! workspaces (Manufacture, Electronics, Simulate, Import) have one place to depend on.
 
-pub use camcraft_app as cam;
+pub use camcraft_ui as cam;
 pub use dutchman_solidcraft as import;
 pub use fieldcraft_ui_egui as sim;
 pub use pcbcraft_app as pcb;
