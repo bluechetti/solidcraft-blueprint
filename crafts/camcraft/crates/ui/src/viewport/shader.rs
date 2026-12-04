@@ -7,7 +7,8 @@ pub(super) const SHADER: &str = "
 struct U { mvp: mat4x4<f32>, eye: vec3<f32>, wire: f32,
            clean: vec4<f32>, rest: vec4<f32>, gouge: vec4<f32>,
            unjudged: vec4<f32>, hot: vec4<f32>, warm: vec4<f32>,
-           wire_ink: vec4<f32>, vp: vec4<f32> };
+           wire_ink: vec4<f32>, vp: vec4<f32>,
+           host: vec4<f32>, host_edge: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 
 struct VSOut {
@@ -42,11 +43,32 @@ fn lit(world: vec3<f32>, sel: f32, cls: f32, open: f32) -> vec4<f32> {
     // abs(): two-sided, so flipped windings never render unlit-black.
     let key = abs(dot(n, key_dir));
     let fill = abs(dot(n, normalize(vec3<f32>(-0.55, 0.25, 0.40))));
-    let light = (0.34 + 0.52 * key + 0.18 * fill) * open;
+    var light = (0.34 + 0.52 * key + 0.18 * fill) * open;
     let to_eye = normalize(u.eye - world);
     let halfv = normalize(key_dir + to_eye);
-    let spec = pow(max(abs(dot(n, halfv)), 0.0), 24.0) * 0.35 * key * open;
-    let base = vec3<f32>(0.66, 0.70, 0.76) * light + vec3<f32>(spec);
+    var spec = pow(max(abs(dot(n, halfv)), 0.0), 24.0) * 0.35 * key * open;
+    var body = vec3<f32>(0.66, 0.70, 0.76);
+    // Hosted (BluePrint, `u.host.w`): SolidCraft's view light (viewport.wgsl `lit_color`): a key
+    // above and beside the eye, the eye's own fill, a tight highlight, the occlusion taking the
+    // ambient and the fill, on SolidCraft's body colour.
+    if (u.host.w > 0.5) {
+        // The view's own direction, one for the whole picture as SolidCraft's `u.back`: the
+        // camera axis from the projection (its w row in perspective, its depth row in
+        // orthographic), turned toward the eye.
+        var axis = vec3<f32>(u.mvp[0][3], u.mvp[1][3], u.mvp[2][3]);
+        if (length(axis) < 1e-6) { axis = vec3<f32>(u.mvp[0][2], u.mvp[1][2], u.mvp[2][2]); }
+        var v = normalize(axis);
+        if (dot(v, to_eye) < 0.0) { v = -v; }
+        var m = n;
+        if (dot(m, v) < 0.0) { m = -m; }
+        let host_key = normalize(v * 0.8 + vec3<f32>(-0.3, 0.2, 0.6));
+        let diff = max(dot(m, host_key), 0.0);
+        let eye_fill = max(dot(m, v), 0.0);
+        light = 0.38 * diff + (0.42 + 0.25 * eye_fill) * open;
+        spec = pow(max(dot(m, normalize(host_key + v)), 0.0), 40.0) * 0.25;
+        body = u.host.xyz;
+    }
+    let base = body * light + vec3<f32>(spec);
     let hot = vec3<f32>(0.98, 0.72, 0.20) * light + vec3<f32>(spec);
     // #339 slice 4: a fixture the selected op strikes wears the gouge
     // colour (class STRUCK_CLASS; plain models carry class 0).
@@ -67,7 +89,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 // lifts to the same hot amber the fills use) - `u.wire` is the mode flag.
 @fragment
 fn fs_edge(in: VSOut) -> @location(0) vec4<f32> {
-    let dark = vec3<f32>(0.06, 0.07, 0.09);
+    // Hosted: SolidCraft's body edge ink.
+    let dark = mix(vec3<f32>(0.06, 0.07, 0.09), u.host_edge.xyz, u.host.w);
     let gray = u.wire_ink.xyz;
     let unlit = mix(dark, gray, u.wire);
     let sel = mix(u.warm.xyz, u.hot.xyz, u.wire);
@@ -78,7 +101,7 @@ fn fs_edge(in: VSOut) -> @location(0) vec4<f32> {
 // thin over the lit metal so that it reads lighter than the front wire.
 @fragment
 fn fs_edge_hidden(in: VSOut) -> @location(0) vec4<f32> {
-    let dark = vec3<f32>(0.06, 0.07, 0.09);
+    let dark = mix(vec3<f32>(0.06, 0.07, 0.09), u.host_edge.xyz, u.host.w);
     return vec4<f32>(mix(dark, u.warm.xyz, in.sel), 0.5);
 }
 

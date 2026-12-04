@@ -477,7 +477,7 @@ fn viewport_panel(
     }
     // Hosted, the host's view background under the transparent 3D image (BluePrint Edition).
     if super::hosted() {
-        let t = solidcraft_theme::Tokens::get();
+        let t = solidcraft_theme::Tokens::view();
         let rect = egui::Rect::from_min_size(ui.cursor().min, avail);
         let mut mesh = egui::Mesh::default();
         mesh.colored_vertex(rect.left_top(), t.viewport_top);

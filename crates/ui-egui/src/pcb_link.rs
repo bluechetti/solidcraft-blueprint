@@ -553,6 +553,14 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     {
         let replace = app.craft_workspaces.pcb.link.as_ref().map(|l| l.face_drawings.clone()).filter(|ids| !ids.is_empty());
         let result = pcb.host_board_outline(ctx, &loops, replace.as_deref());
+        // A board made from a face takes its design's name, not "Untitled".
+        if result.is_ok()
+            && let Some(design) = app.craft_workspaces.pcb.link.as_ref().map(|l| l.design.clone()).filter(|d| !d.is_empty())
+            && pcb.host_document_name().as_deref() == Some("Untitled")
+            && let Err(why) = pcb.host_apply("project.rename", json!({"name": design}))
+        {
+            log::warn!("the board kept its name: {why}");
+        }
         let state = &mut app.craft_workspaces.pcb;
         state.pending = None;
         state.pcb_checked = None;

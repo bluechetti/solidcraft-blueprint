@@ -169,6 +169,10 @@ mod live {
         remesh: VecDeque<(String, Value)>,
         /// What the last hand-over did, for the strip: the picks to check, and its error.
         last: Option<Taken>,
+        /// A study opened again with its design unchanged since it was saved links again as it
+        /// was: its saved mesh stands (no remesh), and linking leaves it as saved, so opening a
+        /// design and closing it asks nothing.
+        quiet: bool,
     }
 
     /// What `geometry.link` replied, as the strip shows it.
@@ -438,12 +442,16 @@ mod live {
         if out.model == "new" && !empty(sim) {
             sim.run("file.new", json!({}))?;
         }
-        let remesh = if out.model == "keep" { sim.mesh_history() } else { Vec::new() };
+        let quiet = std::mem::take(&mut state.quiet);
+        let remesh = if out.model == "keep" && !quiet { sim.mesh_history() } else { Vec::new() };
         let design = linked_design(&out.link.design, out.bodies).map_err(|e| e.to_string())?;
         sim.session.link_inbox = Some(Arc::new(Delivery { design, aliases: out.aliases, link: out.link }));
         let reply = sim.run("geometry.link", json!({"model": out.model}));
         sim.session.link_inbox = None;
         let reply = reply?;
+        if quiet {
+            sim.session.mark_kept();
+        }
         state.remesh = remesh.into();
         state.changed = false;
         state.last = Some(taken(&reply));
@@ -509,7 +517,9 @@ mod live {
                 Ok((_, _, hash)) => (hash != link.hash, None),
                 Err(why) => (true, Some(why)),
             };
+            let clean = sim_ref(app).is_some_and(|s| !s.session.is_dirty());
             let state = &mut app.craft_workspaces.link;
+            state.quiet = !linked && !changed && gone.is_none() && clean;
             (state.changed, state.gone, state.checked) = (changed || !linked, gone, Some(key));
         }
         if !linked {

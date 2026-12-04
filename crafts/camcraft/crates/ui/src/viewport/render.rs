@@ -70,6 +70,20 @@ impl View3D {
             data[o..o + 4].copy_from_slice(&v.to_le_bytes());
             o += 4;
         }
+        // Hosted: the host's body colour and edge ink, so a model is lit and drawn as in its view.
+        let (body, edge) = if crate::egui_app::hosted() {
+            // The view's own tokens, as SolidCraft's scene palette takes them.
+            let t = solidcraft_theme::Tokens::view();
+            let rgb = |c: egui::Color32| [f32::from(c.r()) / 255.0, f32::from(c.g()) / 255.0, f32::from(c.b()) / 255.0];
+            let (b, e) = (rgb(t.body), rgb(t.body_edge));
+            ([b[0], b[1], b[2], 1.0], [e[0], e[1], e[2], 1.0])
+        } else {
+            ([0.0; 4], [0.0; 4])
+        };
+        for v in body.into_iter().chain(edge) {
+            data[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            o += 4;
+        }
         queue.write_buffer(&self.uniform, 0, &data);
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

@@ -1726,7 +1726,7 @@ impl PcbApp {
         let mut notes = host_status::Notes::default();
         {
             let ui = &mut notes;
-            ui.label(dim(name));
+            ui.name(dim(name));
             if let Some(probe) = self.views.net_probe_for(self.views.active.id(), &self.session) {
                 ui.label(dim(probe.status()));
             }

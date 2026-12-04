@@ -682,10 +682,14 @@ mod tests {
         let run_once = |scale: f32, app: &mut SolveApp| {
             app.preferences.constraint_glyph_scale = scale;
             let ctx = crate::fonts::test_context();
-            ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
                 let painter = ui.ctx().layer_painter(egui::LayerId::background());
                 show(app, &painter, &proj);
-            })
+            });
+            // Unapplied texture uploads panic when dropped: a failed assertion below would then
+            // abort the test (SIGABRT) instead of reporting what failed.
+            out.textures_delta.clear();
+            out
         };
 
         let out_1x = run_once(1.0, &mut h.app);

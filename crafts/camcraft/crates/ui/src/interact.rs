@@ -930,7 +930,7 @@ fn grid_inks() -> ([f32; 3], [f32; 3], [f32; 3]) {
     if !crate::egui_app::hosted() {
         return (GRID_MINOR, GRID_MAJOR, VIEWPORT_BG);
     }
-    let t = solidcraft_theme::Tokens::get();
+    let t = solidcraft_theme::Tokens::view();
     let rgb = |c: egui::Color32| [f32::from(c.r()) / 255.0, f32::from(c.g()) / 255.0, f32::from(c.b()) / 255.0];
     (rgb(t.grid), rgb(t.grid_major), rgb(t.viewport_top.lerp_to_gamma(t.viewport_bottom, 0.5)))
 }

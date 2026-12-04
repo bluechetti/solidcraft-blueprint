@@ -200,14 +200,27 @@ impl PcbApp {
             // Messages live in the painted status bar, as in the schematic and board; the band
             // under the ribbon has no surface of its own.
             let (message, notice) = (self.message.as_deref(), self.library_editors.notice());
-            shell::status_bar(
+            let count = format!("Libraries · {} {}", sources.len(), if sources.len() == 1 { "library" } else { "libraries" });
+            if self.embedded {
+                // Embedded, these are the host's status notes (`host_status`).
+                let mut notes = crate::host_status::Notes::default();
+                notes.label(count);
+                match (message, notice) {
+                    (Some(error), _) => notes.error(error),
+                    (None, Some(notice)) => notes.label(notice),
+                    (None, None) => {}
+                }
+                self.host_notes.replace(notes, None);
+            } else {
+                shell::status_bar(
                 ui,
                 |ui| {
-                    ui.label(format!("Libraries · {} {}", sources.len(), if sources.len() == 1 { "library" } else { "libraries" }));
+                    ui.label(count.as_str());
                     shell::status_message(ui, message, notice);
                 },
                 |_| {},
             );
+            }
             let area = ui.available_rect_before_wrap();
             self.editor_workspace(ui, area);
             #[cfg(not(target_arch = "wasm32"))]

@@ -143,6 +143,16 @@ fn button_width(painter: &egui::Painter, label: &str) -> f32 {
     width
 }
 
+/// The narrowest a button gets when the ribbon runs out of room: the kit's least, or as wide as
+/// its label's longest word needs (a word is never broken, so "Element" would show "Eleme…").
+fn min_width(painter: &egui::Painter, label: &str, width: f32) -> f32 {
+    let mut min = ribbon::BUTTON_MIN_WIDTH;
+    while min < width && !label_whole(painter, label, min) {
+        min = (min + 2.0).min(width);
+    }
+    min
+}
+
 /// One entry as the ribbon shows it: can it run now, is its form open, and its hover text.
 struct State {
     enabled: bool,
@@ -264,7 +274,7 @@ pub fn toolbar(app: &mut ModelApp, ui: &mut egui::Ui) {
                             label: short(c.label),
                             name: c.label,
                             icon: c.id,
-                            size: ribbon::ButtonSize { width: width + extra, min_width: ribbon::BUTTON_MIN_WIDTH + extra },
+                            size: ribbon::ButtonSize { width: width + extra, min_width: min_width(&painter, short(c.label), *width) + extra },
                             enabled: of(c).is_some_and(|s| s.enabled),
                             planned: false,
                             pressed: of(c).is_some_and(|s| s.running),

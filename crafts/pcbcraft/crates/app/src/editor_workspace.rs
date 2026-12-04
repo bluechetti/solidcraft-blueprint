@@ -1741,11 +1741,22 @@ impl PcbApp {
                     return;
                 }
                 if self.views.view(id).is_some_and(|view| view.library.is_some()) {
+                    let free = workspace::catalog::uncovered(ui.available_rect_before_wrap(), &covered);
                     self.library_workspace_pane(ui, id);
+                    if self.embedded && id == self.views.active.id() {
+                        self.host_notes.paint(ui, free, None);
+                    }
                     return;
                 }
                 if self.views.view(id).is_some_and(|view| view.definition.is_some()) {
+                    let free = workspace::catalog::uncovered(ui.available_rect_before_wrap(), &covered);
                     self.library_pane(ui, id, &covered);
+                    // Embedded, the editor's status notes run along the canvas's bottom-left, as a board's.
+                    if self.embedded && id == self.views.active.id() {
+                        // The pane's bar, as `library_pane` just noted it.
+                        let bar = self.views.hosts.get(&self.views.host).and_then(|host| host.navigation_bars.last().copied());
+                        self.host_notes.paint(ui, free, bar);
+                    }
                     return;
                 }
                 if self.views.view(id).is_some_and(EditorView::unavailable) {

@@ -74,8 +74,10 @@ impl PcbApp {
 
     /// Distinguish a native window dismissal from explicit Quit. Closing the original window
     /// releases its native surface when editors survive; only the final window or Quit ends the app.
+    /// Embedded, the window is the host's: its own Quit asks about the board with the design it
+    /// is kept in, so the host's close is left alone.
     pub(crate) fn handle_close_request(&mut self, ctx: &egui::Context) {
-        if IN_BROWSER || self.close_allowed || !ctx.input(|input| input.viewport().close_requested()) {
+        if IN_BROWSER || self.embedded || self.close_allowed || !ctx.input(|input| input.viewport().close_requested()) {
             return;
         }
         if std::mem::take(&mut self.windows.quit_requested) {

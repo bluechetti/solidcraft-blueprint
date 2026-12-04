@@ -21,12 +21,16 @@ pub struct HostMenuRow {
     pub children: Vec<HostMenuRow>,
 }
 
+/// Where the host's choice for the library editor waits for its frame (an egui temp, by this
+/// id): the editor's own bar is the host's when embedded.
+pub(crate) const HOST_LIBRARY_ACTION: &str = "pcbcraft_host_library_action";
+
 impl HostMenuRow {
-    fn action(id: &'static str, label: impl Into<String>, shortcut: &'static str, icon: &'static str, enabled: bool) -> Self {
+    pub(crate) fn action(id: &'static str, label: impl Into<String>, shortcut: &'static str, icon: &'static str, enabled: bool) -> Self {
         HostMenuRow { id: id.into(), label: label.into(), shortcut, icon, enabled, children: Vec::new() }
     }
 
-    fn separator() -> Self {
+    pub(crate) fn separator() -> Self {
         Self::action("-", "", "", "", false)
     }
 }
@@ -542,6 +546,9 @@ impl PcbApp {
 
     /// The File menu's rows, with Home, Preferences and Help, as the app bar offered them.
     pub fn host_file_rows(&self) -> Vec<HostMenuRow> {
+        if self.library_editor_shown() {
+            return self.host_library_rows();
+        }
         let ready = !self.files.busy() && !self.project_action_pending();
         let can_save = ready && self.can_save_project();
         let title = |id: &str| command(id).map_or(id, |c| c.title).to_owned();
@@ -602,8 +609,16 @@ impl PcbApp {
         rows
     }
 
+    /// A library item's editor is shown (its own frame, `library_frame`).
+    pub(crate) fn library_editor_shown(&self) -> bool {
+        self.views.active.definition.is_some() && !self.home
+    }
+
     /// Whether the app bar's `save`, `undo` or `redo` would act now.
     pub fn host_can(&self, action: &str) -> bool {
+        if self.library_editor_shown() {
+            return matches!(self.dialog, Dialog::None) && self.host_library_can(action);
+        }
         let ready = !self.files.busy() && !self.project_action_pending() && matches!(self.dialog, Dialog::None);
         match action {
             "save" => ready && self.can_save_project(),
@@ -641,6 +656,14 @@ impl PcbApp {
     /// Run a row of [`Self::host_file_rows`] by its id, or the bar's `undo` or `redo`, as the app
     /// bar would. An unknown id does nothing.
     pub fn run_host_action(&mut self, id: &str, ctx: &egui::Context) {
+        // The library editor's choices, and the title bar's Save, Undo and Redo over it, run in
+        // its own frame (`library_frame`).
+        if self.library_editor_shown() && (id.starts_with("library.") || matches!(id, "home" | "save" | "undo" | "redo")) {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(HOST_LIBRARY_ACTION), id.to_owned()));
+            self.repaint_editors(ctx);
+            ctx.request_repaint();
+            return;
+        }
         match id {
             "home" => self.show_home(),
             "project.new" => self.new_project(ctx),

@@ -9,6 +9,8 @@ use egui::{RichText, Ui};
 /// One item of the bar's left end.
 #[derive(Clone, Debug)]
 enum Note {
+    /// The project's (or library's) name: the host's tab names the design, so its bar leaves it out.
+    Name(RichText),
     Text(RichText),
     Error(String),
     Truncated(RichText),
@@ -28,6 +30,10 @@ pub(crate) struct Notes {
 }
 
 impl Notes {
+    pub(crate) fn name(&mut self, text: impl Into<RichText>) {
+        self.notes.push(Note::Name(text.into()));
+    }
+
     pub(crate) fn label(&mut self, text: impl Into<RichText>) {
         self.notes.push(Note::Text(text.into()));
     }
@@ -59,7 +65,7 @@ impl Notes {
         let mut cancel = false;
         for note in &self.notes {
             match note {
-                Note::Text(text) => drop(ui.label(text.clone())),
+                Note::Name(text) | Note::Text(text) => drop(ui.label(text.clone())),
                 Note::Error(text) => drop(ui.label(pcbcraft_chrome::shell::error(text.as_str()))),
                 Note::Truncated(text) => drop(ui.add(egui::Label::new(text.clone()).truncate())),
                 Note::CancelPour if cancelable => cancel = pcbcraft_chrome::controls::small_button(ui, "Cancel pour").clicked(),
@@ -74,11 +80,10 @@ impl Notes {
     pub(crate) fn texts(&self) -> Vec<(String, bool)> {
         self.notes
             .iter()
-            .skip(1)
             .filter_map(|note| match note {
                 Note::Text(text) | Note::Truncated(text) => Some((text.text().to_owned(), false)),
                 Note::Error(text) => Some((text.clone(), true)),
-                Note::CancelPour => None,
+                Note::Name(_) | Note::CancelPour => None,
             })
             .collect()
     }

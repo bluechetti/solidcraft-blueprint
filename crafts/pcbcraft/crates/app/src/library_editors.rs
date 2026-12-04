@@ -794,6 +794,59 @@ impl PcbApp {
     }
     /// Draw authoring chrome for the focused definition and share the host's mixed pane layout.
     /// Show a modal here when this window owns it.
+    /// The library editor's File and Library menus, as its own bar offered them.
+    pub(crate) fn host_library_rows(&self) -> Vec<crate::embedded::HostMenuRow> {
+        let busy = self.library_editors.busy();
+        let doc = self.library_editors.active.and_then(|id| self.library_editors.documents.get(&id));
+        let can_save = doc.is_some_and(|doc| !doc.pending_any()) && !busy;
+        let mut rows = vec![
+            crate::embedded::HostMenuRow::action("library.open", "Open Library Item…", "", "open", !busy),
+            crate::embedded::HostMenuRow::action("library.save_copy", "Save Library Copy…", "", "save", can_save),
+            crate::embedded::HostMenuRow::action("library.export", "Export Native Definition…", "", "export", can_save),
+            crate::embedded::HostMenuRow::separator(),
+            crate::embedded::HostMenuRow::action("library.publish", "Publish…", "Ctrl+S", "send", can_save && !crate::IN_BROWSER),
+            crate::embedded::HostMenuRow::action("library.edit_copy", "Edit Copy", "", "copy", can_save),
+        ];
+        if self.library_editors.active_kind() == Some(pcbcraft_engine::authoring::Kind::Symbol) {
+            rows.extend([
+                crate::embedded::HostMenuRow::action("library.pin_list", "Pin Table…", "", "list", can_save),
+                crate::embedded::HostMenuRow::action("library.pin_table", "Preview Pin Table…", "", "list", can_save),
+                crate::embedded::HostMenuRow::action("library.remap", "Remap Pins…", "", "list", can_save),
+            ]);
+        }
+        // The open items of this kind, the bar's Documents choice.
+        let kind = self.library_editors.active_kind();
+        let documents: Vec<crate::embedded::HostMenuRow> = self
+            .library_editors
+            .documents
+            .iter()
+            .filter(|(_, d)| Some(d.session.snapshot().kind) == kind)
+            .map(|(id, d)| {
+                let name = d.session.snapshot().name.clone();
+                let shown = if self.library_editors.active == Some(*id) { format!("✓ {name}") } else { name };
+                crate::embedded::HostMenuRow { id: format!("library.document.{id}").into(), ..crate::embedded::HostMenuRow::action("-", shown, "", "list", true) }
+            })
+            .collect();
+        if documents.len() > 1 {
+            rows.push(crate::embedded::HostMenuRow { children: documents, ..crate::embedded::HostMenuRow::action("library.documents", "Documents", "", "list", true) });
+        }
+        rows.extend([crate::embedded::HostMenuRow::separator(), crate::embedded::HostMenuRow::action("library.close", "Close Library Item", "", "close", true)]);
+        rows
+    }
+
+
+    /// Whether the host's Save (Publish), Undo or Redo would act on the library item now.
+    pub(crate) fn host_library_can(&self, action: &str) -> bool {
+        let doc = self.library_editors.active.and_then(|id| self.library_editors.documents.get(&id));
+        !self.library_editors.busy()
+            && doc.is_some_and(|doc| match action {
+                "save" => !doc.pending_any() && !IN_BROWSER,
+                "undo" => !doc.pending() && doc.session.can_undo(),
+                "redo" => !doc.pending() && doc.session.can_redo(),
+                _ => false,
+            })
+    }
+
     pub(super) fn library_frame(&mut self, ui: &mut Ui, integrated: bool) {
         let ctx = ui.ctx().clone();
         self.sync_library_focus();
@@ -841,6 +894,29 @@ impl PcbApp {
         let intents = std::cell::RefCell::new(Vec::new());
         let mut picked = crate::Utilities::default();
         let assistant = self.assistant_toolbar();
+        // Embedded, the host's title bar and File menu stand in for this bar: their choices come
+        // here by id (`PcbApp::run_host_action`, `host_library_rows`).
+        if self.embedded {
+            let _ = (&title, &tabs, integrated, &assistant);
+            if let Some(id) = ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::unique(crate::embedded::HOST_LIBRARY_ACTION))) {
+                let intent = match id.as_str() {
+                    "home" => Some(Intent::Home),
+                    "library.open" => Some(Intent::Open),
+                    "library.save_copy" => Some(Intent::Save(false)),
+                    "library.export" => Some(Intent::Save(true)),
+                    "library.close" => Some(Intent::Close),
+                    "save" | "library.publish" => Some(if IN_BROWSER { Intent::Save(false) } else { Intent::Publish }),
+                    "library.edit_copy" => Some(Intent::Copy),
+                    "library.pin_list" => Some(Intent::PinList),
+                    "library.pin_table" => Some(Intent::PinTable),
+                    "library.remap" => Some(Intent::Remap),
+                    "undo" if can_undo => Some(Intent::Undo),
+                    "redo" if can_redo => Some(Intent::Redo),
+                    other => other.strip_prefix("library.document.").and_then(|n| n.parse().ok()).map(Intent::Focus),
+                };
+                intents.borrow_mut().extend(intent);
+            }
+        } else {
         shell::app_bar(
             ui,
             title.as_ref().map(|(name, dirty)| (name.as_str(), *dirty)),
@@ -928,6 +1004,7 @@ impl PcbApp {
             },
             |ui, width| picked = crate::utilities(ui, width, assistant),
         );
+        }
         self.apply_utilities(&ctx, picked);
         // Like the project workspaces, Assistant focus withholds editing keys but not Preferences.
         if enabled && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_COMMA)) {
@@ -1005,7 +1082,21 @@ impl PcbApp {
             // under the ribbon has no surface of its own.
             let publication = active.and_then(|id| self.library_publication_status(id));
             let (message, notice) = (self.message.as_deref(), self.library_editors.notice.as_deref());
-            if publication.is_some() || message.is_some() || notice.is_some() {
+            if self.embedded {
+                // Embedded, these are the host's status notes, as the board's are (`host_status`):
+                // painted over the canvas's bottom-left, or on the host's bar when it is on.
+                let mut notes = crate::host_status::Notes::default();
+                if let Some((library, state)) = &publication {
+                    notes.label(library.as_str());
+                    notes.label(*state);
+                }
+                match (message, notice) {
+                    (Some(error), _) => notes.error(error),
+                    (None, Some(notice)) => notes.label(notice),
+                    (None, None) => {}
+                }
+                self.host_notes.replace(notes, None);
+            } else if publication.is_some() || message.is_some() || notice.is_some() {
                 shell::status_bar(
                     ui,
                     |ui| {

@@ -62,8 +62,9 @@ pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth3
 
 /// `struct U`: mvp + eye + wire (80 bytes), six palette vec4s, the
 /// wireframe edge ink of the live ground (#698), then the overlay line
-/// geometry `vp` (#2958: target size, half width, half width + 1 px).
-const UNIFORM_SIZE: u64 = 80 + 8 * 16;
+/// geometry `vp` (#2958: target size, half width, half width + 1 px), then hosted (BluePrint)
+/// SolidCraft's body colour (w 1 when hosted) and its body edge ink.
+const UNIFORM_SIZE: u64 = 80 + 10 * 16;
 
 /// One triangle-soup part for the GPU: world-space vertices (transform
 /// applied by the caller), plus selection and kind flags. Stock parts are
