@@ -31,6 +31,7 @@ use crate::state::State;
 
 mod cmd;
 mod gates;
+pub(super) mod host;
 mod menu_bar;
 mod mode_tabs;
 mod ribbon_layout;

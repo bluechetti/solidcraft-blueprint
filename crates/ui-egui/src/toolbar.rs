@@ -1084,6 +1084,8 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
                     params.remove("signing_key");
                 }
                 params["path"] = json!(path);
+                // The copy is a design of its own: a new BluePrint id (docs/blueprint/shared-model.md).
+                crate::craft_link::renew_id(app);
                 crate::save_job::start(app, "file.save_as", params)
             }
         {
@@ -1456,8 +1458,8 @@ pub(crate) fn shell_cards(app: &SolveApp, available: Rect) -> crate::ui_kit::Car
 /// The ribbon is folded to its tab row (`ribbon_tabs_only`, #10112). The Render workspace keeps
 /// its own stage bar whole.
 pub(crate) fn tabs_only(app: &SolveApp) -> bool {
-    // A Craft's workspace keeps one row: the switcher and the Craft's name, its own UI below.
-    crate::craft_workspaces::active(app).is_some() || (app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app))
+    // A Craft's workspace has the whole ribbon, as Design does: its tabs and commands are there.
+    crate::craft_workspaces::active(app).is_none() && app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app)
 }
 
 /// The height the ribbon keeps from the view: the tab row alone while it is folded, whose panels
@@ -1988,6 +1990,66 @@ pub(crate) const RIBBON_HANDLES: ribbon::Handles<'static> = ribbon::Handles {
     drag_remove: "toolbar_drag:remove",
 };
 
+/// The workspace switcher on its card `ws`: the workspace shown, and the menu of workspaces when
+/// it is clicked. A Craft's workspace draws it over the Craft's own empty card too
+/// (`craft_workspaces::window`).
+pub(crate) fn workspace_switcher(app: &mut SolveApp, ui: &mut egui::Ui, ws: Rect, floating: bool, labels: bool, folded: bool) {
+    let t = Tokens::get();
+    let craft = crate::craft_workspaces::active(app);
+    let render = crate::render_workspace::active(app) && craft.is_none();
+    let scan = crate::scan_workspace::active(app) && craft.is_none();
+    let drawing = (crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app)) && craft.is_none();
+    let plugin_workspace = app.plugin_workspaces.active_label();
+    // A Craft's mode (Simulate's Results, say) in place of the caption.
+    let mode = crate::craft_workspaces::mode_label(app);
+    let switcher = app_bar::Switcher {
+        name: if let Some(craft) = craft {
+            app.tr_label(craft.label())
+        } else if let Some((name, _)) = plugin_workspace.as_ref() {
+            name
+        } else if render {
+            tr!(app, "ui.render")
+        } else if scan {
+            tr!(app, "ui.tab_scan")
+        } else if drawing {
+            app.tr_label("Drawing")
+        } else {
+            tr!(app, "ui.design")
+        },
+        caption: mode.as_deref().unwrap_or(tr!(app, "ui.ribbon_workspace")),
+        icon: if let Some(craft) = craft {
+            craft.icon()
+        } else if let Some((_, icon)) = plugin_workspace.as_ref() {
+            icon
+        } else if render {
+            "ws_render"
+        } else if scan {
+            "mesh_body"
+        } else if drawing {
+            "ws_drawing"
+        } else {
+            "ws_design"
+        },
+        tip: tr!(app, "ui.change_workspace"),
+        open: app.viewport.context_menu.is_some()
+            && matches!(app.menu.target, crate::context_menu::Target::Workspace | crate::context_menu::Target::WorkspaceOptions),
+        floating,
+        labels,
+        folded,
+        stage: render,
+        accent: if render || scan { solidcraft_theme::TabAccent::current(ui.ctx()).color } else { t.accent },
+        handle_rect: "workspace_switcher",
+        handle_target: "ribbon:workspace",
+    };
+    let click = app_bar::switcher(ui, &switcher, ws);
+    if click.picked {
+        crate::context_menu::toggle_for(app, ws, ws.left_bottom(), crate::context_menu::Target::Workspace);
+    }
+    if let Some(at) = click.options {
+        crate::context_menu::open_for(app, at, crate::context_menu::Target::WorkspaceOptions);
+    }
+}
+
 /// One panel of a tab: its name, every command and the buttons it shows.
 type PanelList = (&'static str, Vec<&'static solidcraft_engine::CommandSpec>, Vec<&'static solidcraft_engine::CommandSpec>);
 
@@ -2025,55 +2087,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         }
         let craft = crate::craft_workspaces::active(app);
         let render = crate::render_workspace::active(app) && craft.is_none();
-        let scan = crate::scan_workspace::active(app) && craft.is_none();
-        let drawing = (crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app)) && craft.is_none();
-        let plugin_workspace = app.plugin_workspaces.active_label();
-        let switcher = app_bar::Switcher {
-            name: if let Some(craft) = craft {
-                app.tr_label(craft.label())
-            } else if let Some((name, _)) = plugin_workspace.as_ref() {
-                name
-            } else if render {
-                tr!(app, "ui.render")
-            } else if scan {
-                tr!(app, "ui.tab_scan")
-            } else if drawing {
-                app.tr_label("Drawing")
-            } else {
-                tr!(app, "ui.design")
-            },
-            caption: tr!(app, "ui.ribbon_workspace"),
-            icon: if let Some(craft) = craft {
-                craft.icon()
-            } else if let Some((_, icon)) = plugin_workspace.as_ref() {
-                icon
-            } else if render {
-                "ws_render"
-            } else if scan {
-                "mesh_body"
-            } else if drawing {
-                "ws_drawing"
-            } else {
-                "ws_design"
-            },
-            tip: tr!(app, "ui.change_workspace"),
-            open: app.viewport.context_menu.is_some()
-                && matches!(app.menu.target, crate::context_menu::Target::Workspace | crate::context_menu::Target::WorkspaceOptions),
-            floating,
-            labels,
-            folded,
-            stage: render,
-            accent: if render || scan { solidcraft_theme::TabAccent::current(ui.ctx()).color } else { t.accent },
-            handle_rect: "workspace_switcher",
-            handle_target: "ribbon:workspace",
-        };
-        let click = app_bar::switcher(ui, &switcher, ws);
-        if click.picked {
-            crate::context_menu::toggle_for(app, ws, ws.left_bottom(), crate::context_menu::Target::Workspace);
-        }
-        if let Some(at) = click.options {
-            crate::context_menu::open_for(app, at, crate::context_menu::Target::WorkspaceOptions);
-        }
+        workspace_switcher(app, ui, ws, floating, labels, folded);
         crate::scenario::publish_rect("toolbar", r);
         if craft.is_some() {
             return crate::craft_workspaces::ribbon(app, ui, Rect::from_min_max(pos2(ribbon_left, r.top()), r.max));

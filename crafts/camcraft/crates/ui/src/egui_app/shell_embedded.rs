@@ -29,7 +29,10 @@ use crate::state::State;
 use crate::trace::eye::StockEye;
 use crate::viewport::View3D;
 
-use super::shell::{shell_layout, VIEW3D_FORMAT};
+use super::panes::host;
+use super::shell::{set_host_chrome, shell_layout, VIEW3D_FORMAT};
+
+pub use super::panes::host::{HostCommand, HostGroup, HostRibbon, HostTab};
 use super::workspace::Workspace;
 use super::{gpu, home, icons, theme, ui_scale, view_pass, world};
 
@@ -50,6 +53,8 @@ pub struct EmbeddedShell {
     /// CamCraft's egui styles (dark, light) as its last frame left them:
     /// the host puts its own back between frames, so each frame starts here.
     styles: Option<[std::sync::Arc<egui::Style>; 2]>,
+    /// The host draws the menu bar and the ribbon ([`EmbeddedShell::set_host_chrome`]).
+    host_chrome: bool,
     state: State,
 }
 
@@ -112,6 +117,7 @@ impl EmbeddedShell {
             left_press: None,
             scene_digest,
             styles: None,
+            host_chrome: false,
             state,
         })
     }
@@ -122,6 +128,50 @@ impl EmbeddedShell {
         if !files.is_empty() {
             home::close(&mut self.state);
         }
+    }
+
+    /// Leave the menu bar and the ribbon to the host, which shows CamCraft's commands in its own
+    /// chrome: [`Self::host_ribbon`], [`Self::host_file_rows`], [`Self::host_commands`], run by
+    /// [`Self::run_host`].
+    pub fn set_host_chrome(&mut self, on: bool) {
+        self.host_chrome = on;
+    }
+
+    /// The ribbon's machine-mode tabs and command groups, for the host's ribbon.
+    #[must_use]
+    pub fn host_ribbon(&self) -> HostRibbon {
+        host::ribbon(&self.state)
+    }
+
+    /// The File menu's rows (`None` a separator), for the host's File menu.
+    #[must_use]
+    pub fn host_file_rows(&self) -> Vec<Option<HostCommand>> {
+        host::file_rows(&self.state)
+    }
+
+    /// Every command a person can start, with the group that shows it, for the host's command
+    /// search; `shell` gives each one's state now, `None` a list without it.
+    #[must_use]
+    pub fn host_commands(shell: Option<&Self>) -> Vec<(HostCommand, &'static str)> {
+        host::commands(shell.map(|s| &s.state))
+    }
+
+    /// Run a command of CamCraft's by its id ([`HostCommand::id`]), or switch to the machine
+    /// mode `mode.<caption>` ([`HostTab::id`]). Whether the id was CamCraft's.
+    pub fn run_host(&mut self, id: &str) -> bool {
+        host::run(&mut self.state, id)
+    }
+
+    /// Whether the command `id` can run now (`edit.undo`, `file.save`…).
+    #[must_use]
+    pub fn host_can(&self, id: &str) -> bool {
+        host::can(&self.state, id)
+    }
+
+    /// The open project's name, for the host's browser; `None` without one.
+    #[must_use]
+    pub fn document_name(&self) -> Option<String> {
+        self.state.project_path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned())
     }
 
     /// Whether the document has changes a drop would lose.
@@ -162,6 +212,7 @@ impl EmbeddedShell {
             self.icons = Some(icons::IconSet::load(&ctx));
         }
 
+        set_host_chrome(self.host_chrome);
         shell_layout(
             ui,
             &mut self.state,
@@ -171,6 +222,7 @@ impl EmbeddedShell {
             &mut self.viewport_points,
             &mut self.left_press,
         );
+        set_host_chrome(false);
         self.styles = Some([ctx.style_of(egui::Theme::Dark), ctx.style_of(egui::Theme::Light)]);
 
         // The 3D pass goes in before the host paints egui, so the texture

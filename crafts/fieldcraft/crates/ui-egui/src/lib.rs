@@ -427,6 +427,22 @@ struct Shot {
     deadline: f64,
 }
 
+/// The parts of FieldCraft's chrome a host app draws in their place, so one window has one of each
+/// (SolidCraft: BluePrint Edition). Off (the default) for the FieldCraft app.
+#[derive(Clone, Debug, Default)]
+pub struct HostChrome {
+    /// The host draws the workspace switcher and the command search: FieldCraft leaves the
+    /// switcher's card and the search field's place empty and keeps S and Cmd/Ctrl+K for the host.
+    pub chrome: bool,
+    /// The name of the host's document, shown at the browser's root in place of the study's own
+    /// name and its "unsaved" note: the study is part of that document.
+    pub document: Option<String>,
+    /// Where the switcher's card was left empty this frame (screen points).
+    pub workspace: Option<egui::Rect>,
+    /// Where the command search's field was left empty this frame.
+    pub search: Option<egui::Rect>,
+}
+
 pub struct ModelApp {
     pub session: Session,
     pub ui: UiState,
@@ -577,6 +593,9 @@ pub struct ModelApp {
     /// bar: no title bar of its own. The host reaches File, Save, Undo and Redo, Settings and
     /// Help through the same public methods the bar calls. Off for the FieldCraft app.
     pub embedded: bool,
+    /// What the host draws for FieldCraft while [`ModelApp::embedded`] (BluePrint Edition): the
+    /// workspace switcher, the command search and the document's name. See [`HostChrome`].
+    pub host: HostChrome,
     /// The command search's query.
     pub palette_text: String,
     /// Browser sections that are unfolded.
@@ -724,6 +743,7 @@ impl ModelApp {
             custom_titlebar: false,
             integrated_titlebar: false,
             embedded: false,
+            host: HostChrome::default(),
             palette_text: String::new(),
             tree_open: document::TREE_OPEN.into_iter().map(str::to_string).collect(),
             timeline_open: Default::default(),
@@ -2627,8 +2647,10 @@ impl ModelApp {
         {
             self.ask_delete(kind, &name);
         }
-        // The command search: S (as in SolidCraft) or Cmd/Ctrl+K.
-        let search = ctx.input_mut(|i| {
+        // The command search: S (as in SolidCraft) or Cmd/Ctrl+K. A host with its own search
+        // keeps the keys for it.
+        let search = !self.host.chrome
+            && ctx.input_mut(|i| {
             i.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::K)) || i.consume_key(egui::Modifiers::NONE, egui::Key::S)
         });
         if search {
@@ -2790,6 +2812,8 @@ impl ModelApp {
     fn shell(&mut self, ui: &mut egui::Ui) {
         context::clear_stale_hover(self);
         self.shell.clear(self.ui.history_dock);
+        self.host.workspace = None;
+        self.host.search = None;
         toolbar::toolbar(self, ui);
         let rest = ui.available_rect_before_wrap();
         let prepared = self.with_panels(|app, panels| panels.prepare(app, ui, rest)).unwrap_or(false);

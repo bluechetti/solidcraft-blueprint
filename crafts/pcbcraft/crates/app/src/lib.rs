@@ -122,7 +122,7 @@ use serde_json::{Value, json};
 
 pub use editor_windows::{APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
 pub use pcbcraft_chrome::i18n::LanguageChoice;
-pub use embedded::HostMenuRow;
+pub use embedded::{HostMenuRow, HostWorkspace};
 pub use pcbcraft_chrome::icon_set;
 pub use preferences::{Navigation, Preferences, ScrollAction, ThemeChoice, ZoomAround};
 use project_files::SaveFormat;
@@ -3425,6 +3425,8 @@ impl eframe::App for PcbApp {
     fn ui(&mut self, ui: &mut Ui, frame: &mut Frame) {
         let before = self.preferences;
         let previous_libraries = self.library_preferences.clone();
+        // Embedded, the host's switcher stands on the workspace card (`embedded.rs`).
+        pcbcraft_chrome::workspace::set_host_switcher(self.embedded);
         self.frame_inner(ui, !IN_BROWSER);
         #[cfg(all(not(target_arch = "wasm32"), feature = "standalone-window"))]
         if !self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {

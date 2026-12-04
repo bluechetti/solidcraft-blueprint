@@ -31,6 +31,23 @@ pub(crate) fn design_id(session: &solidcraft_engine::Session) -> Option<String> 
     (!id.is_empty()).then(|| id.to_owned())
 }
 
+/// Save As (Decision 2 in docs/blueprint/shared-model.md): a design that has a permanent id gets a
+/// new one before it is written under the new name, so the copy is a design of its own and the
+/// studies linked to the original stay linked to the original file. One undo step, saved with
+/// the copy.
+pub(crate) fn renew_id(app: &mut SolveApp) {
+    if design_id(&app.session).is_none() {
+        return;
+    }
+    let seed = || solidcraft_engine::doc::ids::IdSource::from_entropy().seed();
+    let id = format!("{:016x}{:016x}", seed(), seed());
+    let mut value = app.session.doc.metadata.get(META_KEY).filter(|v| v.is_object()).cloned().unwrap_or_else(|| serde_json::json!({}));
+    value["design_id"] = serde_json::json!(id);
+    if let Err(e) = app.run("document.metadata.set", serde_json::json!({"key": META_KEY, "value": value})) {
+        log::warn!("Save As: the copy's design id: {e}");
+    }
+}
+
 /// `craft.simulate` as a script or agent runs it: a study on something else is replaced only with
 /// `replace: true`.
 pub(crate) fn simulate(app: &mut SolveApp, params: &Value) -> Result<Value, String> {
@@ -523,7 +540,13 @@ mod live {
         let state = &app.craft_workspaces.link;
         let t = solidcraft_theme::Tokens::get();
         let mut action = None;
-        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("craft_link_strip").max_rect(full));
+        // At the bottom of the workspace, as a status strip, so the ribbon stays at the top: its
+        // height is the one it had the frame before.
+        let kept = egui::Id::unique("craft_link_strip_height");
+        let before = ui.ctx().data(|d| d.get_temp::<f32>(kept)).unwrap_or(0.0).clamp(0.0, full.height());
+        let place = egui::Rect::from_min_max(egui::pos2(full.left(), full.bottom() - before), egui::pos2(full.right(), full.bottom() + full.height()));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("craft_link_strip").max_rect(place));
+        child.set_clip_rect(ui.clip_rect().intersect(full));
         let frame = egui::Frame::new().fill(t.panel).inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_6 as i8));
         let shown = frame.show(&mut child, |ui| {
             ui.set_width(full.width() - 2.0 * t.space_12);
@@ -562,7 +585,7 @@ mod live {
                     }
                 }
                 let mut on = auto;
-                if ui.checkbox(&mut on, tr!("ui.craft_link.auto")).changed() {
+                if crate::ui_kit::checkbox(ui, tr!("ui.craft_link.auto"), &mut on).changed() {
                     action = Some(Action::Auto(on));
                 }
                 if state.source_open
@@ -600,11 +623,15 @@ mod live {
             }
         });
         let used = shown.response.rect;
-        crate::scenario::publish_rect("craft_link:strip", used);
+        if (used.height() - before).abs() > 0.5 {
+            ui.ctx().data_mut(|d| d.insert_temp(kept, used.height()));
+            ui.ctx().request_repaint();
+        }
+        crate::scenario::publish_rect("craft_link:strip", used.intersect(full));
         if let Some(action) = action {
             run(app, action, &broken);
         }
-        egui::Rect::from_min_max(egui::pos2(full.left(), used.bottom().min(full.bottom())), full.max)
+        egui::Rect::from_min_max(full.min, egui::pos2(full.right(), (full.bottom() - used.height()).max(full.top())))
     }
 
     /// `response`, its rect published as `craft_link:<name>` for scripts and agents to click.

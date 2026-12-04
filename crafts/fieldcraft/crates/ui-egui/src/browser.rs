@@ -1463,8 +1463,12 @@ fn rows(app: &mut ModelApp, ui: &mut egui::Ui, tree: &mut Tree) {
     let stages = reached(app, &checklist);
     let state = |node: &str| mark(&checklist, &stages, node).map_or((None, None), |(st, tip)| (Some(st), Some(tip)));
     let open = |app: &ModelApp, key: &str| app.tree_open.contains(key);
-    let name = app.model_name();
-    let dirty = app.session.is_dirty();
+    // In a host's window the study is part of the host's document: its root is that document,
+    // and whether it is saved is the host's to say (`HostChrome::document`).
+    let (name, dirty) = match app.host.document.clone() {
+        Some(document) => (document, false),
+        None => (app.model_name(), app.session.is_dirty()),
+    };
     draw_row(
         app,
         ui,

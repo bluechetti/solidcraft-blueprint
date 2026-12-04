@@ -12,7 +12,7 @@
     "ui.craft_workspace.pcbcraft": "PCBCraft",
     "ui.craft_workspace.fieldcraft": "FieldCraft",
     "ui.craft_workspace.unavailable_title": "{workspace} isn't available yet",
-    "ui.craft_workspace.camcraft_failed": "CamCraft couldn't start in this window: {reason}",
+    "ui.craft_workspace.camcraft_failed": "Manufacture couldn't start in this window: {reason}",
     "ui.craft_workspace.camcraft_no_gpu": "it needs the window's graphics device, which isn't ready",
     "ui.craft_workspace.not_built": "This build of SolidCraft was made without the Crafts.",
     "ui.craft_workspace.desktop_only": "The Crafts run in the desktop app only.",
@@ -20,6 +20,19 @@
     "ui.craft_workspace.stopped": "It hit an error and was closed, so the rest of SolidCraft keeps working: {reason}",
     "ui.craft_workspace.no_reason": "no reason was given",
     "ui.craft_workspace.open_again": "Open Again",
-    "ui.craft_workspace.back": "Back to Design"
+    "ui.craft_workspace.back": "Back to Design",
+    "Simulate Start Page": "Simulate Start Page",
+    "Simulate Settings…": "Simulate Settings…",
+    "Simulate Help": "Simulate Help",
+    "Write Deck": "Write Deck",
+    "Read Deck…": "Read Deck…",
+    "Electronics Start Page": "Electronics Start Page",
+    "Electronics Settings…": "Electronics Settings…",
+    "Electronics Help": "Electronics Help",
+    "About Electronics": "About Electronics",
+    "Layouts": "Layouts",
+    "New Arrangement": "New Arrangement",
+    "CAM setup": "CAM setup",
+    "Board": "Board"
   }
 }

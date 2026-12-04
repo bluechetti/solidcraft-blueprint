@@ -762,10 +762,25 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                     .on(idle || scanning),
             ];
             items.extend(crate::craft_workspaces::Craft::ALL.into_iter().map(|each| {
-                act(each.action(), each.label(), each.icon())
-                    .with(json!({"workspace":each.id()}))
-                    .key(if craft == Some(each) { "current" } else { "" })
-                    .on(idle || craft == Some(each))
+                // A Craft's modes (Simulate's Prepare … Results, Electronics' Schematic, Board …),
+                // once it is made, are its row's sub-rows: the switcher is the one way to them.
+                let modes: Vec<Item> = crate::craft_workspaces::modes(app, each)
+                    .into_iter()
+                    .map(|(mode, label, current)| {
+                        act(each.action(), &label, each.icon())
+                            .with(json!({"workspace":each.id(), "mode":mode}))
+                            .checked(current && craft == Some(each))
+                            .on(idle || craft == Some(each))
+                    })
+                    .collect();
+                if modes.is_empty() {
+                    act(each.action(), each.label(), each.icon())
+                        .with(json!({"workspace":each.id()}))
+                        .key(if craft == Some(each) { "current" } else { "" })
+                        .on(idle || craft == Some(each))
+                } else {
+                    Item::submenu(each.action(), app.tr_label(each.label()), each.icon(), modes).key(if craft == Some(each) { "current" } else { "" })
+                }
             }));
             items.extend([
                 act("ui.workspace.drawing", "Drawing", "ws_drawing")
@@ -3091,7 +3106,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             || crate::craft_workspaces::Craft::ALL.iter().any(|craft| craft.action() == id)
             || id.starts_with("ui.workspace.plugin:") =>
         {
-            let result = p.get("workspace").and_then(Value::as_str).map_or(Ok(()), |workspace| crate::workspace::enter(app, workspace));
+            let craft_mode = p.get("workspace").and_then(Value::as_str).and_then(crate::craft_workspaces::Craft::from_id).zip(p.get("mode").and_then(Value::as_str));
+            let result = match craft_mode {
+                Some((craft, mode)) => crate::workspace::enter(app, craft.id()).and_then(|()| crate::craft_workspaces::enter_mode(app, craft, mode)),
+                None => p.get("workspace").and_then(Value::as_str).map_or(Ok(()), |workspace| crate::workspace::enter(app, workspace)),
+            };
             if let Err(error) = result {
                 app.set_status(error, true);
             }

@@ -2192,6 +2192,9 @@ fn component_rows_inner(
     if !render {
         features::rows(app, rows, id, &[], d, acts);
     }
+    if id == 0 && !render && !searching {
+        craft_rows(app, rows, d);
+    }
     if id == 0 && !render {
         acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
     }
@@ -2551,6 +2554,21 @@ fn origin_things() -> [(&'static str, &'static str, Option<Thing>); 7] {
 /// X/Y/Z axes and the XY/XZ/YZ planes at the placement's own origin, each with its own eye
 /// and selection reuse. The design's own Origin is the `id == 0` case and keeps its bare
 /// names (#7313).
+/// The Crafts' work under the design (BluePrint Edition): Simulate's study, Manufacture's CAM
+/// setup and Electronics' board, once each is made in this window. A click shows its workspace,
+/// so the design and what was made from it are one tree.
+fn craft_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
+    for (craft, label, icon) in crate::craft_workspaces::documents(app) {
+        let key = format!("craft:{}", craft.id());
+        let r = node_row(rows, Spec { key: &key, ..Default::default() }, Row { depth, icon, label: &label, ..Default::default() });
+        if (r.clicked || r.double)
+            && let Err(e) = crate::workspace::enter(app, craft.id())
+        {
+            app.set_status(e, true);
+        }
+    }
+}
+
 fn origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
     origin_rows_at(app, rows, depth, acts, &[]);
 }

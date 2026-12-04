@@ -167,7 +167,12 @@ pub fn toolbar(app: &mut ModelApp, ui: &mut egui::Ui) {
     host.area(egui::Id::unique("fc_toolbar_workspace")).fixed_pos(cards.workspace.min).show(ui.ctx(), |ui| {
         ui.set_min_size(cards.workspace.size());
         host.paint_background(ui.painter(), frame, cards.workspace);
-        workspace_switcher(app, ui, cards.workspace);
+        // A host's own switcher goes on the card (`HostChrome`).
+        if app.host.chrome {
+            app.host.workspace = Some(cards.workspace);
+        } else {
+            workspace_switcher(app, ui, cards.workspace);
+        }
     });
     host.area(egui::Id::unique("fc_toolbar")).fixed_pos(cards.ribbon.min).show(ui.ctx(), |ui| {
         ui.set_min_size(cards.ribbon.size());
@@ -190,8 +195,13 @@ pub fn toolbar(app: &mut ModelApp, ui: &mut egui::Ui) {
         };
         let row_rect = Rect::from_min_max(r.left_top(), pos2(r.right(), r.top() + TABS_HEIGHT));
         let tabs_out = ribbon::tabs(ui, &row, row_rect);
-        // The command search at the tab row's right end, as SolidCraft's (`SearchPlace::Ribbon`).
-        search_field(app, ui, tabs_out.search, &search_key);
+        // The command search at the tab row's right end, as SolidCraft's (`SearchPlace::Ribbon`);
+        // a host's own search goes there instead (`HostChrome`).
+        if app.host.chrome {
+            app.host.search = Some(tabs_out.search);
+        } else {
+            search_field(app, ui, tabs_out.search, &search_key);
+        }
         app.place("ribbon:search", tabs_out.search);
         for action in tabs_out.actions {
             if let ribbon::TabAction::Select { index, .. } = action

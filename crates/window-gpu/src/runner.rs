@@ -225,7 +225,7 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
         }
     });
     let mut runner =
-        Runner { shared, app: None, create: Some(Box::new(create)), waker, saved_at: Instant::now(), error: None, reset: DeviceReset::default() };
+        Runner { shared, app: None, create: Some(Box::new(create)), waker, saved_at: Instant::now(), error: None, reset: DeviceReset::default(), pending: None };
     event_loop.run_app(&mut runner)?;
     match runner.error.take() {
         Some(error) => Err(error),
@@ -707,6 +707,11 @@ struct Runner<'a> {
     error: Option<RunError>,
     /// The app's requests for a new device ([`Created::reset`]).
     reset: DeviceReset,
+    /// The input a logic-only pass took and no UI pass has seen yet: the events the app's
+    /// [`App::raw_input_hook`] added there (a control request's queued clicks) go to the next
+    /// UI pass, as eframe keeps them (`pending_raw_input`), instead of being dropped with a pass
+    /// that draws no widgets.
+    pending: Option<egui::RawInput>,
 }
 
 impl Runner<'_> {
@@ -751,8 +756,12 @@ impl Runner<'_> {
             raw.viewports = shared.viewports.iter().map(|(id, v)| (*id, v.info.clone())).collect();
             (shared.ctx.clone(), shared.painter.render_state(), raw)
         };
+        // Input an earlier logic pass kept goes first, so the hook sees it in order.
+        prepend_kept(&mut self.pending, &mut raw);
         app.raw_input_hook(&ctx, &mut raw);
         let output = ctx.run_logic(&raw, |ctx| app.logic(ctx, &Frame { render_state: render_state.as_ref() }));
+        // No widget saw this input: the next UI pass gets it (`pending`).
+        self.pending = Some(raw);
         let mut shared = self.shared.borrow_mut();
         if let Some(viewport) = shared.viewports.get_mut(&ViewportId::ROOT)
             && let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut())
@@ -822,6 +831,7 @@ impl Runner<'_> {
         // No borrow is held here: immediate viewports shown by this pass take it.
         let root = id == ViewportId::ROOT;
         if root {
+            prepend_kept(&mut self.pending, &mut input);
             app.raw_input_hook(&ctx, &mut input);
         }
         let close_requested = root && input.viewport().close_requested();
@@ -1011,6 +1021,15 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
     }
 }
 
+/// Put the input a logic-only pass kept (`kept`, taken) before `input`'s own events; `input`'s
+/// time, focus and viewport info win, as eframe's `prepare_raw_input` merges them.
+fn prepend_kept(kept: &mut Option<egui::RawInput>, input: &mut egui::RawInput) {
+    if let Some(mut earlier) = kept.take() {
+        earlier.append(std::mem::take(input));
+        *input = earlier;
+    }
+}
+
 /// Whether a repaint asked for during pass `asked_in` still needs a pass, now that `current`
 /// passes have begun. A request made before the pass that is running, or during it (the pass
 /// count moves on as the pass ends, so the request arrives with `current` one ahead), still does:
@@ -1086,7 +1105,31 @@ mod tests {
 
     use web_time::Instant;
 
-    use super::{DueRepaint, NewSurface, due_repaint, new_surface, paints_without_redraw_request, throttled_repaint_at};
+    use super::{DueRepaint, NewSurface, due_repaint, new_surface, paints_without_redraw_request, prepend_kept, throttled_repaint_at};
+
+    /// A click queued by a control request in a logic-only pass (no widgets) reaches the next UI
+    /// pass, before that pass's own events; the UI pass's time wins. Dropping it lost every
+    /// synthetic click the default runner served (BluePrint P4).
+    #[test]
+    fn a_logic_pass_keeps_its_input_for_the_next_ui_pass() {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(10.0, 10.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (press, release) = (button(true), button(false));
+        let mut kept = Some(egui::RawInput { events: vec![press.clone()], time: Some(1.0), ..Default::default() });
+        let mut input = egui::RawInput { events: vec![release.clone()], time: Some(2.0), ..Default::default() };
+        prepend_kept(&mut kept, &mut input);
+        assert!(kept.is_none(), "taken once");
+        assert_eq!(input.events, vec![press, release.clone()]);
+        assert_eq!(input.time, Some(2.0));
+        let mut none = None;
+        let mut alone = egui::RawInput { events: vec![release.clone()], ..Default::default() };
+        prepend_kept(&mut none, &mut alone);
+        assert_eq!(alone.events, vec![release]);
+    }
 
     /// #24651: a pop-out view window is shown deferred until its window exists, then immediate;
     /// egui still lists it as deferred, without a callback. It must stay immediate, drawn by the

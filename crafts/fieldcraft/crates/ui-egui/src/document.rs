@@ -51,6 +51,8 @@ impl ModelApp {
             viewport,
             // Window: last frame's layout, devices, counters.
             shell: _,
+            // What the host app draws in FieldCraft's place: the host's, not the document's.
+            host: _,
             toolbar_rects: _,
             // Whether this frame's input came from the control channel.
             driven: _,

@@ -1,6 +1,9 @@
 //! BluePrint Edition: the Crafts' workspaces. Manufacture (CamCraft), Electronics (PCBCraft) and
-//! Simulate (FieldCraft) sit in the workspace switcher beside Design and Scan; each shows its
-//! Craft's own interface in the window, below SolidCraft's app bar and the switcher's row.
+//! Simulate (FieldCraft) sit in the workspace switcher beside Design and Scan. Each is drawn as
+//! part of SolidCraft: SolidCraft's switcher stands on the Craft's workspace card (its modes are
+//! the switcher menu's sub-rows), SolidCraft's command search finds its commands (`sim.*`,
+//! `cam.*`, `pcb.*`), its File rows are in SolidCraft's File menu, and Manufacture's ribbon is
+//! drawn by SolidCraft's ribbon from CamCraft's commands.
 //!
 //! A Craft is made the first time its workspace is drawn, never at startup, so a session that
 //! never opens one pays nothing for it. It is kept, with what it holds, until the window closes.
@@ -65,23 +68,6 @@ impl Craft {
         }
     }
 
-    /// The Craft's own name.
-    fn product(self) -> &'static str {
-        match self {
-            Craft::Manufacture => tr!("ui.craft_workspace.camcraft"),
-            Craft::Electronics => tr!("ui.craft_workspace.pcbcraft"),
-            Craft::Simulate => tr!("ui.craft_workspace.fieldcraft"),
-        }
-    }
-
-    fn description(self) -> &'static str {
-        match self {
-            Craft::Manufacture => tr!("ui.workspace_manufacture_description"),
-            Craft::Electronics => tr!("ui.workspace_electronics_description"),
-            Craft::Simulate => tr!("ui.workspace_simulate_description"),
-        }
-    }
-
     fn index(self) -> usize {
         self as usize
     }
@@ -97,6 +83,8 @@ pub(crate) struct State {
     /// Why a Craft was closed (it panicked), by [`Craft::index`], until it is opened again.
     stopped: [Option<String>; 3],
     look: HostLook,
+    /// The ribbon group of Manufacture's opened as a menu, when too narrow to show its buttons.
+    menu: Option<usize>,
     #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
     pub(crate) hosts: hosts::Hosts,
     /// The live link from Design to Simulate (`crate::craft_link`).
@@ -197,7 +185,7 @@ pub(crate) fn run_bar_action(app: &mut SolveApp, id: &str) -> bool {
 /// platform names them.
 #[cfg_attr(not(all(feature = "crafts", not(target_arch = "wasm32"))), expect(dead_code))]
 fn menu_row(id: &str, label: &str, key: &str, icon: &str, enabled: bool) -> crate::ui_kit::Item {
-    let item = crate::ui_kit::Item::action(&format!("{ROW}{id}"), label, icon).on_if(enabled);
+    let item = crate::ui_kit::Item::action(&format!("{ROW}{id}"), solidcraft_ui_text::tr_label(label), icon).on_if(enabled);
     if key.is_empty() { item } else { item.key(&crate::ui_kit::chord_label(key)) }
 }
 
@@ -229,8 +217,11 @@ fn host_can(_app: &SolveApp, _craft: Craft, _id: &str) -> Option<bool> {
 #[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
 fn queue(_app: &mut SolveApp, _craft: Craft, _id: &str) {}
 
-/// The window below the app bar while a Craft's workspace is shown: the switcher's row, then the
-/// Craft. Called from `cad_ui` in place of the design's workspace.
+/// The window below the app bar while a Craft's workspace is shown. A Craft that draws a
+/// ribbon of its own (Simulate, Electronics) gets the whole window, its workspace card left
+/// empty for SolidCraft's switcher, drawn over it here; otherwise (Manufacture, and a Craft's
+/// start page) SolidCraft's ribbon row is drawn first, Manufacture's commands in it. Called from
+/// `cad_ui` in place of the design's workspace.
 pub(crate) fn window(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::panel_runtime::hide_app_host(app);
     crate::dim_view::set_model_drawn(Vec::new());
@@ -239,16 +230,39 @@ pub(crate) fn window(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.shell.browser = None;
     app.shell.history = None;
     app.shell.workspace_panels.clear();
-    if !app.embedded {
+    let ctx = ui.ctx().clone();
+    let shown = active(app);
+    // Where the Craft left its workspace card empty in the frame before.
+    let own_ribbon = shown.and_then(|craft| switcher_slot(app, craft)).is_some();
+    if !app.embedded && !own_ribbon {
         crate::toolbar::toolbar(app, ui);
     }
     let rect = ui.available_rect_before_wrap();
     app.shell.content = Some(rect);
-    let ctx = ui.ctx().clone();
     if rect.is_positive() && rect.is_finite() {
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("craft_workspace").max_rect(rect));
         child.set_clip_rect(ui.clip_rect().intersect(rect));
         show(app, &mut child);
+    }
+    if let Some(craft) = active(app) {
+        let slot = switcher_slot(app, craft);
+        if slot.is_some() != own_ribbon {
+            ctx.request_repaint();
+        }
+        if let Some(card) = slot.filter(|r| r.is_positive() && !app.embedded) {
+            // SolidCraft's switcher on the Craft's own card, over the Craft's frame.
+            egui::Area::new(egui::Id::unique("craft_workspace_switcher"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(card.min)
+                .constrain(false)
+                .show(&ctx, |ui| {
+                    ui.set_clip_rect(card.expand(1.0));
+                    crate::toolbar::workspace_switcher(app, ui, card, false, app.preferences.ribbon_labels, card.height() < 48.0);
+                });
+        }
+        if let Some(search) = search_slot(app, craft) {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("sc_ribbon_search"), search));
+        }
     }
     // What the window publishes for its own controls each frame, as a Craft may have published
     // its own in between.
@@ -256,36 +270,262 @@ pub(crate) fn window(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.preferences.dialog_buttons.publish(&ctx);
     app.preferences.toast_place.publish(&ctx);
     crate::context_menu::show(app, &ctx);
-    // No command search or its box (`shortcut_box`): the Crafts draw the kit's search box under the same id, and its commands
-    // are the design's, not the Craft's.
+    // SolidCraft's command search, the Craft's commands among the design's.
+    crate::shortcut_box::show(app, &ctx);
     crate::prefs::show(app, &ctx);
     crate::app_bar_custom::show(app, &ctx);
     crate::messages::show(app, &ctx);
 }
 
-/// The switcher's row beside the switcher: the Craft's name and what it is for. Returns no tab
-/// click: the Craft's own tabs are in its own interface.
+/// The ribbon beside the switcher while a Craft's workspace has SolidCraft's ribbon row:
+/// Manufacture's machine modes as its tabs and CamCraft's commands as its groups; for a Craft's
+/// start page, just the command search's place. Returns whether a tab was clicked again.
 pub(crate) fn ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) -> Option<bool> {
     let craft = active(app)?;
-    let t = solidcraft_theme::Tokens::get();
-    let painter = ui.painter_at(rect);
-    let left = rect.left() + t.space_12;
-    let product = painter.text(
-        egui::pos2(left, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        craft.product(),
-        egui::FontId::proportional(t.font_label),
-        t.text,
-    );
-    painter.text(
-        egui::pos2(product.right() + t.space_8, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        craft.description(),
-        egui::FontId::proportional(t.font_small),
-        t.text_dim,
-    );
     crate::scenario::publish_rect(&format!("craft_workspace:ribbon:{}", craft.id()), rect);
+    host_ribbon(app, ui, rect, craft)
+}
+
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+fn host_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, craft: Craft) -> Option<bool> {
+    use crate::ribbon;
+    use crate::ui_kit::BackingTooltipExt as _;
+    let t = solidcraft_theme::Tokens::get();
+    let data = app.craft_workspaces.hosts.ribbon(craft).unwrap_or_default();
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("craft-workspace-ribbon").max_rect(rect));
+    child.set_clip_rect(ui.clip_rect().intersect(rect));
+    let ids: Vec<String> = data.tabs.iter().map(|tab| tab.id.clone()).collect();
+    let active_tab = data.tabs.iter().find(|tab| tab.active).map_or(String::new(), |tab| tab.id.clone());
+    let accent = crate::workspace::tab_accent(&t, &app.ui.tab);
+    let tabs = ribbon::Tabs {
+        tabs: data.tabs.iter().map(|tab| ribbon::Tab { id: &tab.id, label: &tab.label, accent, contextual: false, aliases: &[] }).collect(),
+        active: &active_tab,
+        add: None,
+        menu_open_from: &|_| false,
+        search_width: crate::ui_kit::CommandSearch::closed_width(child.ctx(), crate::keymap::display_for(app, "ui.palette").as_deref()),
+        buttons: Vec::new(),
+        floating: crate::ui_kit::Container::for_layout(app.ui.layout, crate::ui_kit::Surface::Panel).floating(),
+        underline: None,
+        handles: CRAFT_TAB_HANDLES,
+    };
+    let row = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), ribbon::TAB_ROW_HEIGHT));
+    let out = ribbon::tabs(&mut child, &tabs, row);
+    child.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("sc_ribbon_search"), out.search));
+    let mut clicked = None;
+    for action in out.actions {
+        if let ribbon::TabAction::Select { index, already } = action {
+            clicked = Some(already);
+            if let Some(id) = ids.get(index).filter(|_| !already) {
+                app.craft_workspaces.hosts.queue(craft, id);
+                child.ctx().request_repaint();
+            }
+        }
+    }
+    if data.groups.is_empty() {
+        return clicked;
+    }
+    let labels = app.preferences.ribbon_labels;
+    let keys: Vec<String> = (0..data.groups.len()).map(|index| format!("{}:{index}", craft.id())).collect();
+    let open = app.craft_workspaces.menu.filter(|group| *group < data.groups.len());
+    let row = ribbon::Row {
+        groups: data
+            .groups
+            .iter()
+            .zip(&keys)
+            .enumerate()
+            .map(|(index, (group, key))| ribbon::Group {
+                key,
+                name: &group.title,
+                label: &group.title,
+                tip: &group.title,
+                buttons: group
+                    .commands
+                    .iter()
+                    .map(|b| ribbon::Button {
+                        id: &b.id,
+                        run: &b.id,
+                        label: &b.label,
+                        name: &b.label,
+                        icon: b.icon,
+                        size: if labels {
+                            ribbon::ButtonSize { width: ribbon::button_width(child.painter(), &b.label), min_width: ribbon::BUTTON_MIN_WIDTH }
+                        } else {
+                            ribbon::ButtonSize { width: 40.0, min_width: 40.0 }
+                        },
+                        planned: false,
+                        enabled: b.enabled,
+                        pressed: false,
+                        exit: false,
+                        split: None,
+                        app_paints: false,
+                        covers: &[],
+                    })
+                    .collect(),
+                cells: Vec::new(),
+                commands: group.commands.iter().map(|b| b.id.as_str()).collect(),
+                icon: group.commands.first().map(|b| b.icon),
+                enabled: true,
+                open: open == Some(index),
+                running: None,
+                more: group.commands.iter().map(|b| crate::ui_kit::Item::action(&b.id, &b.label, b.icon).on_if(b.enabled)).collect(),
+            })
+            .collect(),
+        labels,
+        accent,
+        exit: false,
+        reveal: None,
+        more_tip: solidcraft_ui_text::tr_label("More toolbar panels"),
+        handles: crate::toolbar::RIBBON_HANDLES,
+    };
+    let below = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + ribbon::TAB_ROW_HEIGHT), rect.max);
+    let out = ribbon::show(&mut child, &row, below, &mut |_| None);
+    let all = || data.groups.iter().flat_map(|g| &g.commands);
+    for drawn in &out.buttons {
+        if let Some(button) = data.groups.get(drawn.group).and_then(|g| g.commands.get(drawn.index)) {
+            let _ = drawn.response.clone().backing_on_hover_text(&button.tip);
+        }
+    }
+    let run = |app: &mut SolveApp, id: &str| {
+        if all().any(|b| b.id == id && b.enabled) {
+            app.craft_workspaces.hosts.queue(craft, id);
+            app.craft_workspaces.menu = None;
+        }
+    };
+    for picked in &out.menu_picked {
+        run(app, &picked.id);
+    }
+    for action in &out.actions {
+        match action {
+            ribbon::Action::Run { id, .. } => run(app, id),
+            ribbon::Action::Section { group } | ribbon::Action::Open { group } => {
+                app.craft_workspaces.menu = if app.craft_workspaces.menu == Some(*group) { None } else { Some(*group) };
+            }
+            ribbon::Action::Menu { .. } | ribbon::Action::Drop { .. } => {}
+        }
+    }
+    // A group too narrow to show its buttons opens them as a menu under its label.
+    if let Some((index, group)) = app.craft_workspaces.menu.and_then(|index| Some((index, data.groups.get(index)?)))
+        && let Some(drawn) = out.groups.iter().find(|drawn| drawn.group == index)
+    {
+        let ctx = child.ctx().clone();
+        let popup = child.scope_id().with(("craft-workspace-group-menu", index));
+        let mut items = vec![crate::ui_kit::Item::heading(&group.title)];
+        items.extend(group.commands.iter().map(|b| crate::ui_kit::Item::action(&b.id, &b.label, b.icon).on_if(b.enabled)));
+        let output = crate::ui_kit::Menu::popup(&ctx, popup, crate::ui_kit::MenuAnchor::Rect(drawn.label), &items, open != Some(index));
+        if let Some(picked) = output.picked {
+            run(app, &picked.id);
+        } else if output.close {
+            app.craft_workspaces.menu = None;
+        }
+    }
+    clicked
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+fn host_ribbon(_app: &mut SolveApp, _ui: &mut egui::Ui, _rect: egui::Rect, _craft: Craft) -> Option<bool> {
     None
+}
+
+/// The handles Manufacture's tab row publishes, as the design's publishes `toolbar_tab:*`.
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+const CRAFT_TAB_HANDLES: crate::ribbon::TabHandles<'static> =
+    crate::ribbon::TabHandles { tab: "craft_tab:", tab_rect: "craft_tab_rect:", add: "craft_ribbon:add_tab", action: "craft_ribbon:" };
+
+/// Where the Craft shown left its workspace card empty for SolidCraft's switcher in its last
+/// frame; `None` when it drew no ribbon of its own (Manufacture, a start page).
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+fn switcher_slot(app: &SolveApp, craft: Craft) -> Option<egui::Rect> {
+    app.craft_workspaces.hosts.switcher_slot(craft)
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+fn switcher_slot(_app: &SolveApp, _craft: Craft) -> Option<egui::Rect> {
+    None
+}
+
+/// Where the Craft shown left room for SolidCraft's command search in its last frame.
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+fn search_slot(app: &SolveApp, craft: Craft) -> Option<egui::Rect> {
+    app.craft_workspaces.hosts.search_slot(craft)
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+fn search_slot(_app: &SolveApp, _craft: Craft) -> Option<egui::Rect> {
+    None
+}
+
+/// The mode of the Craft shown (Simulate's Results, Electronics' Board, Manufacture's Milling),
+/// for the switcher's caption.
+pub(crate) fn mode_label(app: &SolveApp) -> Option<String> {
+    let craft = active(app)?;
+    modes(app, craft).into_iter().find(|(_, _, current)| *current).map(|(_, label, _)| label)
+}
+
+/// A Craft's modes, for the switcher menu's sub-rows: id, name and whether it is shown now.
+/// Empty until the Craft is made, for the Crafts whose modes it knows.
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+pub(crate) fn modes(app: &SolveApp, craft: Craft) -> Vec<(String, String, bool)> {
+    app.craft_workspaces.hosts.modes(craft)
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+pub(crate) fn modes(_app: &SolveApp, _craft: Craft) -> Vec<(String, String, bool)> {
+    Vec::new()
+}
+
+/// Show `craft`'s workspace in mode `mode` ([`modes`]), on its next frame.
+pub(crate) fn enter_mode(app: &mut SolveApp, craft: Craft, mode: &str) -> Result<(), String> {
+    enter(app, craft)?;
+    queue(app, craft, &format!("mode:{mode}"));
+    Ok(())
+}
+
+/// The Crafts' commands for SolidCraft's command search, as its rows: id (`sim.<id>`,
+/// `cam.<id>`, `pcb.<id>`), name, icon and the Craft's workspace and group it is found in.
+pub(crate) fn command_rows() -> &'static [crate::shortcut_box::Row] {
+    static ROWS: std::sync::OnceLock<Vec<crate::shortcut_box::Row>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+        {
+            hosts::command_rows()
+        }
+        #[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+        {
+            Vec::new()
+        }
+    })
+}
+
+/// The Craft whose command `id` is ([`command_rows`]), and the Craft's own id for it.
+pub(crate) fn command_of(id: &str) -> Option<(Craft, &str)> {
+    [("sim.", Craft::Simulate), ("cam.", Craft::Manufacture), ("pcb.", Craft::Electronics)]
+        .into_iter()
+        .find_map(|(prefix, craft)| id.strip_prefix(prefix).map(|rest| (craft, rest)))
+        .filter(|_| command_rows().iter().any(|row| row.0 == id))
+}
+
+/// Run a Craft's command from SolidCraft's command search: show its workspace, then start the
+/// command on the Craft's next frame. Whether `id` was a Craft's.
+pub(crate) fn run_command(app: &mut SolveApp, id: &str) -> bool {
+    let Some((craft, own)) = command_of(id) else { return false };
+    let own = own.to_owned();
+    match crate::workspace::enter(app, craft.id()) {
+        Ok(()) => queue(app, craft, &format!("cmd:{own}")),
+        Err(e) => app.set_status(e, true),
+    }
+    true
+}
+
+/// The Crafts' documents as rows under the design in its browser: a Craft made in this window
+/// with work open (a study, a CAM setup, a board). Each is the Craft, its row's name and icon.
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+pub(crate) fn documents(app: &SolveApp) -> Vec<(Craft, String, &'static str)> {
+    app.craft_workspaces.hosts.documents()
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+pub(crate) fn documents(_app: &SolveApp) -> Vec<(Craft, String, &'static str)> {
+    Vec::new()
 }
 
 /// The Craft of the workspace shown, or what keeps it from showing.
@@ -293,7 +533,7 @@ fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let Some(craft) = active(app) else { return };
     crate::scenario::publish_rect(&format!("craft_workspace:{}", craft.id()), ui.max_rect());
     if let Some(reason) = app.craft_workspaces.stopped[craft.index()].clone() {
-        let title = tr!("ui.craft_workspace.stopped_title", craft = craft.product());
+        let title = tr!("ui.craft_workspace.stopped_title", craft = app.tr_label(craft.label()));
         let body = tr!("ui.craft_workspace.stopped", reason = &reason);
         if empty_state(app, ui, craft, &title, &[body.as_str()], Some(tr!("ui.craft_workspace.open_again"))) {
             app.craft_workspaces.stopped[craft.index()] = None;
@@ -381,10 +621,11 @@ fn draw(app: &mut SolveApp, ui: &mut egui::Ui, craft: Craft) {
     let ctx = ui.ctx().clone();
     app.craft_workspaces.look.before(&ctx, &mut app.applied_fonts_language, app.preferences.ui_scale);
     let render = app.plugin_shaders.render_state().cloned();
+    let document = crate::documents::tab_name(app, &app.session);
     let kept = Kept::take(&ctx);
     let state = &mut app.craft_workspaces;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        solidcraft_ui_registry::isolated(|| state.hosts.draw(craft, ui, render.as_ref()))
+        solidcraft_ui_registry::isolated(|| state.hosts.draw(craft, ui, render.as_ref(), &document))
     }));
     kept.restore(&ctx);
     if let Some(rs) = render.as_ref().filter(|_| state.hosts.take_error_handler()) {
@@ -565,8 +806,9 @@ pub(crate) mod hosts {
         manufacture_failed: Option<String>,
         /// A Craft set the device's error handler since this was last read.
         error_handler: bool,
-        /// A File menu row or bar button picked for a Craft, run on its next frame.
-        queued: Option<(Craft, String)>,
+        /// File menu rows, bar buttons, commands and modes picked for a Craft, run in order on
+        /// its next frame.
+        queued: Vec<(Craft, String)>,
     }
 
     impl Hosts {
@@ -607,7 +849,7 @@ pub(crate) mod hosts {
         /// The File menu's rows of `craft`, once it is made.
         pub(super) fn file_rows(&self, craft: Craft) -> Option<Vec<crate::ui_kit::Item>> {
             match craft {
-                Craft::Manufacture => None,
+                Craft::Manufacture => self.manufacture.as_ref().map(|m| m.file_rows()),
                 Craft::Electronics => self.electronics.as_ref().map(|e| e.file_rows()),
                 Craft::Simulate => self.simulate.as_ref().map(|s| s.file_rows()),
             }
@@ -616,14 +858,85 @@ pub(crate) mod hosts {
         /// Whether the bar's `save`, `undo` or `redo` acts on `craft` now, once it is made.
         pub(super) fn can(&self, craft: Craft, id: &str) -> Option<bool> {
             match craft {
-                Craft::Manufacture => None,
+                Craft::Manufacture => self.manufacture.as_ref().map(|m| m.shell.host_can(Manufacture::own_id(id))),
                 Craft::Electronics => self.electronics.as_ref().map(|e| e.app.host_can(id)),
                 Craft::Simulate => self.simulate.as_ref().map(|s| s.can(id)),
             }
         }
 
         pub(super) fn queue(&mut self, craft: Craft, id: &str) {
-            self.queued = Some((craft, id.to_owned()));
+            self.queued.push((craft, id.to_owned()));
+        }
+
+        /// Manufacture's ribbon, once CamCraft is made; the other Crafts draw their own.
+        pub(super) fn ribbon(&self, craft: Craft) -> Option<blueprint_crafts::cam::egui_app::HostRibbon> {
+            match craft {
+                Craft::Manufacture => self.manufacture.as_ref().map(|m| m.shell.host_ribbon()),
+                Craft::Electronics | Craft::Simulate => None,
+            }
+        }
+
+        /// Where the Craft left its workspace card empty for SolidCraft's switcher last frame.
+        pub(super) fn switcher_slot(&self, craft: Craft) -> Option<egui::Rect> {
+            match craft {
+                Craft::Manufacture => None,
+                Craft::Electronics => self.electronics.as_ref().and_then(|e| e.app.host_switcher_rect()),
+                Craft::Simulate => self.simulate.as_ref().and_then(|s| s.app.host.workspace),
+            }
+        }
+
+        /// Where the Craft left room for SolidCraft's command search last frame.
+        pub(super) fn search_slot(&self, craft: Craft) -> Option<egui::Rect> {
+            match craft {
+                Craft::Simulate => self.simulate.as_ref().and_then(|s| s.app.host.search),
+                Craft::Manufacture | Craft::Electronics => None,
+            }
+        }
+
+        /// A Craft's modes: id, name, whether shown now.
+        pub(super) fn modes(&self, craft: Craft) -> Vec<(String, String, bool)> {
+            match craft {
+                Craft::Manufacture => self
+                    .manufacture
+                    .as_ref()
+                    .map(|m| m.shell.host_ribbon().tabs.into_iter().map(|t| (t.id, t.label, t.active)).collect())
+                    .unwrap_or_default(),
+                Craft::Electronics => self
+                    .electronics
+                    .as_ref()
+                    .map(|e| e.app.host_workspaces().into_iter().filter(|w| !w.planned).map(|w| (w.id.to_owned(), w.title.to_owned(), w.current)).collect())
+                    .unwrap_or_default(),
+                Craft::Simulate => {
+                    let shown = self.simulate.as_ref().map(|s| s.app.ui.workspace);
+                    blueprint_crafts::sim_core::engine::catalogue::Workspace::ALL
+                        .into_iter()
+                        .map(|w| (w.label().to_lowercase(), w.label().to_owned(), shown == Some(w)))
+                        .collect()
+                }
+            }
+        }
+
+        /// The Crafts' open work, for the design's browser.
+        pub(super) fn documents(&self) -> Vec<(Craft, String, &'static str)> {
+            let mut out = Vec::new();
+            if let Some(m) = self.manufacture.as_ref() {
+                out.push((Craft::Manufacture, {
+                    let kind = solidcraft_ui_text::tr_label("CAM setup");
+                    m.shell.document_name().map_or_else(|| kind.to_owned(), |n| format!("{kind} · {n}"))
+                }, "cam"));
+            }
+            if let Some(e) = self.electronics.as_ref().filter(|e| !e.app.host_at_home()) {
+                out.push((Craft::Electronics, {
+                    let kind = solidcraft_ui_text::tr_label("Board");
+                    e.app.host_document_name().map_or_else(|| kind.to_owned(), |n| format!("{kind} · {n}"))
+                }, "settings_plug"));
+            }
+            if let Some(s) = self.simulate.as_ref() {
+                let name = s.app.model_name();
+                let kind = solidcraft_ui_text::tr_label("Study");
+                out.push((Craft::Simulate, if name.is_empty() { kind.to_owned() } else { format!("{kind} · {name}") }, "curvature_map"));
+            }
+            out
         }
 
         /// Whether `craft` is drawn without its own app bar, once it is made.
@@ -657,8 +970,10 @@ pub(crate) mod hosts {
             }
         }
 
-        pub(super) fn draw(&mut self, craft: Craft, ui: &mut egui::Ui, render: Option<&egui_wgpu::RenderState>) {
-            let queued = self.queued.take_if(|(queued, _)| *queued == craft).map(|(_, id)| id);
+        pub(super) fn draw(&mut self, craft: Craft, ui: &mut egui::Ui, render: Option<&egui_wgpu::RenderState>, document: &str) {
+            let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queued).into_iter().partition(|(queued, _)| *queued == craft);
+            self.queued = rest;
+            let queued: Vec<String> = mine.into_iter().map(|(_, id)| id).collect();
             match craft {
                 Craft::Manufacture => {
                     if self.manufacture.is_none() && self.manufacture_failed.is_none() {
@@ -672,13 +987,25 @@ pub(crate) mod hosts {
                         }
                     }
                     if let Some(manufacture) = self.manufacture.as_mut() {
+                        for id in &queued {
+                            manufacture.run(id);
+                        }
+                        if !queued.is_empty() {
+                            ui.ctx().request_repaint();
+                        }
                         manufacture.ui(ui);
                     }
                 }
                 Craft::Electronics => {
                     let electronics = self.electronics.get_or_insert_with(|| Box::new(Electronics::new(ui.ctx(), render)));
-                    if let Some(id) = queued {
-                        electronics.app.run_host_action(&id, ui.ctx());
+                    for id in &queued {
+                        if let Some(mode) = id.strip_prefix("mode:") {
+                            electronics.app.enter_host_workspace(ui.ctx(), mode);
+                        } else if let Some(command) = id.strip_prefix("cmd:") {
+                            electronics.app.run_host_command(command, ui.ctx());
+                        } else {
+                            electronics.app.run_host_action(id, ui.ctx());
+                        }
                     }
                     electronics.ui(ui);
                 }
@@ -687,8 +1014,9 @@ pub(crate) mod hosts {
                         self.error_handler = render.is_some();
                         Box::new(Simulate::new(ui.ctx(), render))
                     });
-                    if let Some(id) = queued {
-                        simulate.run(&id);
+                    simulate.app.host.document = Some(document.to_owned());
+                    for id in &queued {
+                        simulate.run(id);
                         ui.ctx().request_repaint();
                     }
                     simulate.ui(ui);
@@ -706,9 +1034,45 @@ pub(crate) mod hosts {
     impl Manufacture {
         fn new(ctx: &egui::Context, render: Option<&egui_wgpu::RenderState>) -> Result<Manufacture, String> {
             let render = render.ok_or_else(|| tr!("ui.craft_workspace.camcraft_no_gpu").to_owned())?;
-            let shell = blueprint_crafts::cam::egui_app::EmbeddedShell::new(render, ctx)?;
+            let mut shell = blueprint_crafts::cam::egui_app::EmbeddedShell::new(render, ctx)?;
+            // Its menu bar and ribbon are SolidCraft's File menu and ribbon row.
+            shell.set_host_chrome(true);
             log::info!("Manufacture: CamCraft made");
             Ok(Manufacture { shell })
+        }
+
+        /// CamCraft's id for the bar's `save`, `undo` and `redo`; any other id is CamCraft's.
+        fn own_id(id: &str) -> &str {
+            match id {
+                "save" => "file.save",
+                "undo" => "edit.undo",
+                "redo" => "edit.redo",
+                other => other,
+            }
+        }
+
+        /// CamCraft's File menu as SolidCraft's File menu rows.
+        fn file_rows(&self) -> Vec<crate::ui_kit::Item> {
+            self.shell
+                .host_file_rows()
+                .into_iter()
+                .map(|row| match row {
+                    Some(c) => super::menu_row(&c.id, &c.label, &c.shortcut, c.icon, c.enabled),
+                    None => crate::ui_kit::Item::sep(),
+                })
+                .collect()
+        }
+
+        /// Run a queued row, bar button, command (`cmd:`) or machine mode (`mode:`).
+        fn run(&mut self, id: &str) {
+            let own = if let Some(command) = id.strip_prefix("cmd:") {
+                command.to_owned()
+            } else if let Some(mode) = id.strip_prefix("mode:") {
+                if mode.starts_with("mode.") { mode.to_owned() } else { format!("mode.{mode}") }
+            } else {
+                Self::own_id(id).to_owned()
+            };
+            self.shell.run_host(&own);
         }
 
         fn ui(&mut self, ui: &mut egui::Ui) {
@@ -745,7 +1109,7 @@ pub(crate) mod hosts {
                     return crate::ui_kit::Item::sep();
                 }
                 if row.children.is_empty() {
-                    return super::menu_row(row.id, &row.label, row.shortcut, row.icon, row.enabled);
+                    return super::menu_row(&row.id, &row.label, row.shortcut, row.icon, row.enabled);
                 }
                 let children = row.children.into_iter().map(item).collect();
                 crate::ui_kit::Item::submenu(&format!("{}{}", super::ROW, row.id), &row.label, row.icon, children)
@@ -773,6 +1137,8 @@ pub(crate) mod hosts {
             let mut app = blueprint_crafts::sim::ModelApp::new(Default::default());
             // SolidCraft's bar is the window's: FieldCraft's File menu and buttons are in it.
             app.embedded = true;
+            // Its workspace switcher and search box are SolidCraft's.
+            app.host.chrome = true;
             let chooser = Chooser::default();
             app.services.pick_file = Some(chooser.service());
             // The window's pass has no depth buffer: FieldCraft draws its model offscreen, with
@@ -791,7 +1157,7 @@ pub(crate) mod hosts {
             let row = super::menu_row;
             let app = &self.app;
             let mut rows = vec![
-                row("start", "FieldCraft Start Page", "", "home", true),
+                row("start", "Simulate Start Page", "", "home", true),
                 Item::sep(),
                 row("file.new", "New", "Ctrl+N", "new", true),
                 row("file.open", "Open…", "Ctrl+O", "open", true),
@@ -810,19 +1176,26 @@ pub(crate) mod hosts {
                 row("file.save_packed", "Save With Geometry Embedded…", "", "save", geometry),
                 Item::sep(),
                 row("deck.read", "Read Deck…", "", "import", true),
+                Item::submenu(&format!("{}deck.write", super::ROW), "Write Deck", "export", Self::deck_rows()),
                 row("file.script", "Run Script…", "", "open", true),
                 row("file.recover", "Recover…", "", "restore", true),
                 Item::sep(),
-                row("settings", "FieldCraft Settings…", "", "settings", true),
+                row("settings", "Simulate Settings…", "", "settings", true),
             ]);
             let mut help = vec![row("help.report_bug", "Report a Bug…", "", "bug_report", true)];
-            if app.updates_available() {
-                help.push(row("help.check_updates", "Check for Updates", "", "help", true));
-                help.push(row("help.reinstall", "Reinstall FieldCraft…", "", "help", true));
-            }
             help.push(row("help.crash_reports", "Crash Reports…", "", "help", true));
-            rows.push(Item::submenu(&format!("{}help", super::ROW), "FieldCraft Help", "help", help));
+            rows.push(Item::submenu(&format!("{}help", super::ROW), "Simulate Help", "help", help));
             rows
+        }
+
+        /// FieldCraft's deck writers (Solve > Decks), as rows of File > Write Deck.
+        fn deck_rows() -> Vec<crate::ui_kit::Item> {
+            use blueprint_crafts::sim_core::engine::catalogue::{CATALOGUE, Tab};
+            CATALOGUE
+                .iter()
+                .filter(|c| c.tab == Tab::Solve && c.panel == "Decks" && c.command().is_some())
+                .map(|c| super::menu_row(&format!("deck.write.{}", c.id), c.label, "", "export", true))
+                .collect()
         }
 
         /// Whether the bar's `save`, `undo` or `redo` would act now, as FieldCraft's bar has them.
@@ -844,6 +1217,18 @@ pub(crate) mod hosts {
             let app = &mut self.app;
             if let Some(path) = id.strip_prefix("file.recent.").and_then(|i| i.parse::<usize>().ok()).and_then(|i| app.recent.paths.get(i).cloned()) {
                 app.open_path(&path);
+                return;
+            }
+            if let Some(command) = id.strip_prefix("cmd:").or_else(|| id.strip_prefix("deck.write.")) {
+                if let Err(e) = app.start(command) {
+                    log::info!("Simulate: {command}: {e}");
+                }
+                return;
+            }
+            if let Some(mode) = id.strip_prefix("mode:") {
+                if let Some(w) = blueprint_crafts::sim_core::engine::catalogue::Workspace::ALL.into_iter().find(|w| w.label().eq_ignore_ascii_case(mode)) {
+                    app.ui.select_workspace(w);
+                }
                 return;
             }
             match id {
@@ -873,6 +1258,28 @@ pub(crate) mod hosts {
             self.app.logic(ui.ctx());
             self.app.ui(ui);
         }
+    }
+
+    /// The Crafts' commands for SolidCraft's command search ([`super::command_rows`]): their
+    /// strings are made once and kept for the window's life.
+    pub(super) fn command_rows() -> Vec<crate::shortcut_box::Row> {
+        fn keep(s: String) -> &'static str {
+            Box::leak(s.into_boxed_str())
+        }
+        let mut rows = Vec::new();
+        let simulate = solidcraft_ui_text::tr_label("Simulate");
+        for c in blueprint_crafts::sim_core::engine::catalogue::CATALOGUE.iter().filter(|c| c.command().is_some()) {
+            rows.push((keep(format!("sim.{}", c.id)), c.label, Craft::Simulate.icon(), Some((simulate, c.panel))));
+        }
+        let manufacture = solidcraft_ui_text::tr_label("Manufacture");
+        for (c, place) in blueprint_crafts::cam::egui_app::EmbeddedShell::host_commands(None) {
+            rows.push((keep(format!("cam.{}", c.id)), keep(c.label), c.icon, Some((manufacture, place))));
+        }
+        let electronics = solidcraft_ui_text::tr_label("Electronics");
+        for (id, title) in blueprint_crafts::pcb::PcbApp::host_commands() {
+            rows.push((keep(format!("pcb.{id}")), title, Craft::Electronics.icon(), Some((electronics, ""))));
+        }
+        rows
     }
 
     /// FieldCraft's file chooser service, answered by SolidCraft's: FieldCraft asks during its
@@ -1028,6 +1435,36 @@ mod tests {
         assert_eq!(bar_action(&h.app, "save"), Some(true), "the new project can be saved");
     }
 
+    /// BluePrint Edition, one app: SolidCraft's command search finds the Crafts' commands from
+    /// Design and picking one shows its workspace; a Craft's modes are the switcher menu's
+    /// sub-rows and its caption; its work is a row under the design in the browser; no Craft's
+    /// name is on its File rows.
+    #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+    #[test]
+    fn crafts_share_the_search_the_switcher_and_the_tree() {
+        let mut h = crate::scenario::Harness::new();
+        h.frames(2);
+        assert!(command_rows().iter().any(|r| r.0.starts_with("sim.")), "Simulate's commands");
+        assert!(command_rows().iter().any(|r| r.0.starts_with("cam.")), "Manufacture's commands");
+        assert!(command_rows().iter().any(|r| r.0.starts_with("pcb.")), "Electronics' commands");
+        let rows = crate::shortcut_box::search(&h.app, "mesh");
+        let sim = rows.iter().find(|r| r.0.starts_with("sim.")).expect("Design's search finds a Simulate command");
+        assert!(crate::shortcut_box::search(&h.app, "cam.file.save").iter().any(|r| r.0 == "cam.file.save"));
+        assert!(run_command(&mut h.app, sim.0), "a Craft's command");
+        h.frames(3);
+        assert_eq!(active(&h.app), Some(Craft::Simulate), "picking it shows Simulate");
+        assert_eq!(modes(&h.app, Craft::Simulate).len(), 4, "Prepare, Model, Analysis, Results");
+        enter_mode(&mut h.app, Craft::Simulate, "results").unwrap();
+        h.frames(3);
+        assert_eq!(mode_label(&h.app).as_deref(), Some("Results"), "the switcher's caption is the mode");
+        let menu = crate::toolbar::file_rows(&h.app);
+        let labels: Vec<_> = menu.iter().map(|row| row.label.clone()).collect();
+        assert!(labels.iter().all(|l| !l.contains("FieldCraft")), "no Craft's name on the File rows: {labels:?}");
+        h.call("ui.workspace", serde_json::json!({"workspace": "design"}));
+        h.frames(2);
+        assert!(documents(&h.app).iter().any(|(craft, ..)| *craft == Craft::Simulate), "the study is under the design");
+    }
+
     /// BluePrint Edition: with the window's GPU, CamCraft is made the first time Manufacture is
     /// drawn and shows its own interface, not the empty state; it is kept, with its document,
     /// when the workspace is left and shown again when it is entered again.
@@ -1061,6 +1498,12 @@ mod tests {
         assert!(built(&h.app, Craft::Manufacture), "made on first entry");
         assert_eq!(h.app.craft_workspaces.stopped[Craft::Manufacture.index()], None, "it drew without a panic");
         assert!(h.widget(tr!("ui.craft_workspace.back")).is_none(), "CamCraft's interface, not the empty state");
+        // Its ribbon and File menu are SolidCraft's, from CamCraft's commands.
+        let ribbon = app_hosts(&mut h.app).ribbon(Craft::Manufacture).expect("CamCraft's ribbon");
+        assert!(ribbon.tabs.iter().any(|t| t.active), "a machine mode is shown: {:?}", ribbon.tabs);
+        assert!(!ribbon.groups.is_empty());
+        assert!(crate::toolbar::file_rows(&h.app).iter().any(|row| row.id == "craft:file.save"));
+        assert_eq!(mode_label(&h.app).as_deref(), ribbon.tabs.iter().find(|t| t.active).map(|t| t.label.as_str()));
         h.call("ui.workspace", serde_json::json!({"workspace": "design"}));
         h.frames(2);
         assert_eq!(active(&h.app), None);

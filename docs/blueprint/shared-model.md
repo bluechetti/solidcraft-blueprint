@@ -135,8 +135,9 @@ The SolidCraft half is meant to be shared. Only the receiving end differs betwee
    B-rep is handed over as is. RFC 0001's `.craftx` is still for separate apps.
 2. **The permanent id is in the design's metadata.** Paths move, and `Session::document_id` lasts
    one session only. The first send writes the id, which is an undo step and makes the design
-   dirty. Save As keeps the id, so a copy would link too. "Save as copy gets a new id" is a
-   follow-up.
+   dirty. Save As gives the copy a new id (one undo step, saved with the copy), so the copy is a
+   design of its own: studies linked to the original stay linked to the original file, and
+   the copy links only to what is sent from it. Save keeps the id.
 3. **Asking before replacing, not adding.** FieldCraft holds one design per study. Sending
    another body while a non-empty study is open asks to replace it (a programmatic call needs
    `replace: true`). Sending the same linked body again updates it. Multi-body studies come from

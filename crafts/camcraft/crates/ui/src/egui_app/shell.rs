@@ -66,6 +66,21 @@ impl Tab {
     }
 }
 
+thread_local! {
+    /// The host app draws the menu bar and the ribbon (BluePrint Edition's Manufacture).
+    static HOST_CHROME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Leave the menu bar and the ribbon to the host app, which shows them in its own chrome from
+/// `panes::host` (on), or draw them (off, the default).
+pub(crate) fn set_host_chrome(on: bool) {
+    HOST_CHROME.with(|h| h.set(on));
+}
+
+fn host_chrome() -> bool {
+    HOST_CHROME.with(std::cell::Cell::get)
+}
+
 /// The whole shell for one egui pass: keyboard shortcuts, the ribbon and
 /// status strips, and the three-leaf dock. Shared by the live frame (draw)
 /// and the frame tests (tests.rs) so the two can never disagree about
@@ -108,18 +123,21 @@ pub(crate) fn shell_layout(
     // The View door's checkmarks read the dock as it stands; a toggle the
     // door files lands right after the ribbon, before the dock lays out.
     dock.settle(state);
-    // #4484: the menu bar over the ribbon, read from the same command table.
-    egui::Panel::top("menu_bar")
-        .frame(egui::Frame::NONE)
-        .exact_size(panes::menu_bar_h(&pal))
-        .show(ui, |ui| panes::menu_bar(ui, &mut *state, &pal));
-    egui::Panel::top("ribbon")
-        .frame(egui::Frame::NONE)
-        .exact_size(theme::ribbon_h(&pal))
-        .show(ui, |ui| {
-            let _s = crate::frame_cost::span("ui/ribbon");
-            panes::ribbon(ui, &mut *state, &pal, icons);
-        });
+    // #4484: the menu bar over the ribbon, read from the same command table. A host that draws
+    // the chrome (`set_host_chrome`) shows both in its own, from `panes::host`.
+    if !host_chrome() {
+        egui::Panel::top("menu_bar")
+            .frame(egui::Frame::NONE)
+            .exact_size(panes::menu_bar_h(&pal))
+            .show(ui, |ui| panes::menu_bar(ui, &mut *state, &pal));
+        egui::Panel::top("ribbon")
+            .frame(egui::Frame::NONE)
+            .exact_size(theme::ribbon_h(&pal))
+            .show(ui, |ui| {
+                let _s = crate::frame_cost::span("ui/ribbon");
+                panes::ribbon(ui, &mut *state, &pal, icons);
+            });
+    }
     dock.settle(state);
     egui::Panel::bottom("status")
         .frame(egui::Frame::NONE)

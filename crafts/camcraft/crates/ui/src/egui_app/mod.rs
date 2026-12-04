@@ -306,7 +306,7 @@ pub(crate) mod shell_window;
 #[cfg(not(target_arch = "wasm32"))]
 mod shell_embedded;
 #[cfg(not(target_arch = "wasm32"))]
-pub use shell_embedded::EmbeddedShell;
+pub use shell_embedded::{EmbeddedShell, HostCommand, HostGroup, HostRibbon, HostTab};
 // #31: the browser shell - eframe's web runner over a canvas; wasm32 only.
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod shell_web;

@@ -5468,9 +5468,15 @@ impl SolveApp {
             if !self.preferences.workspace_follows_view || workspace::focused_sketch(self).is_some() {
                 sketch_construction::claim_typed_length(self, ctx);
             }
-            // A Craft's workspace takes the keys for the Craft's own shortcuts.
+            // A Craft's workspace takes the keys for the Craft's own shortcuts, but the command
+            // search's, which finds the Craft's commands too.
             if !self.embedded && craft_workspaces::active(self).is_none() {
                 toolbar::shortcuts(self, ctx);
+            } else if !self.embedded
+                && !self.ui.palette_open
+                && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K)))
+            {
+                self.start("ui.palette");
             }
         }
         if let Some(delay) = recovery_ui::tick(self, ctx) {

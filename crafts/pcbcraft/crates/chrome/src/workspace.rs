@@ -20,6 +20,26 @@ const WORKSPACE_WIDTH: f32 = 88.0;
 const WORKSPACE_COMPACT_WIDTH: f32 = 120.0;
 const RIBBON_COMPACT_WIDTH: f32 = 1000.0;
 
+thread_local! {
+    /// A host app draws the workspace switcher (SolidCraft: BluePrint Edition): the ribbon leaves
+    /// the workspace card empty and notes where it is ([`host_switcher`]).
+    static HOST_SWITCHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Where the workspace card was left for the host this frame.
+    static HOST_SWITCHER_RECT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+}
+
+/// Leave the workspace card to a host app's own switcher (`on`), or draw PCBcraft's (off, the
+/// default). Clears the card's last place.
+pub fn set_host_switcher(on: bool) {
+    HOST_SWITCHER.with(|h| h.set(on));
+    HOST_SWITCHER_RECT.with(|r| r.set(None));
+}
+
+/// Where the ribbon left the workspace card for the host's switcher since [`set_host_switcher`].
+pub fn host_switcher() -> Option<Rect> {
+    HOST_SWITCHER_RECT.with(std::cell::Cell::get)
+}
+
 /// Compact ribbons promote working tools while retaining planned controls in their group menus.
 pub fn ribbon_is_compact(ui: &Ui) -> bool {
     ui.clip_rect().width() < RIBBON_COMPACT_WIDTH
@@ -570,7 +590,19 @@ pub fn ribbon_with_controls(
                         }
                     });
                 });
-                if let Some(mut rect) = workspace_rect {
+                if let Some(mut rect) = workspace_rect
+                    && HOST_SWITCHER.with(std::cell::Cell::get)
+                {
+                    // The host's switcher goes on an empty card of the same size.
+                    rect.max.y = ribbon_card.response.rect.bottom();
+                    let mut workspace_ui =
+                        ui.new_child(egui::UiBuilder::new().id_salt("workspace_card").max_rect(rect).layout(Layout::top_down(Align::Min)));
+                    let shown = card(ui.ctx(), t.space_8).show(&mut workspace_ui, |ui| ui.allocate_space(ui.available_size()));
+                    if compact_shell {
+                        paint_dividers(ui.painter(), rect, Dividers { right: true, ..Dividers::default() });
+                    }
+                    HOST_SWITCHER_RECT.with(|r| r.set(Some(shown.response.rect)));
+                } else if let Some(mut rect) = workspace_rect {
                     rect.max.y = ribbon_card.response.rect.bottom();
                     let mut workspace_ui =
                         ui.new_child(egui::UiBuilder::new().id_salt("workspace_card").max_rect(rect).layout(Layout::top_down(Align::Min)));
