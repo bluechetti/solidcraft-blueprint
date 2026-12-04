@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- BluePrint upstream sync, nightly at 03:30 on the Pro. Install:
+     cp scripts/sync/com.bluechetti.bp-sync-nightly.plist ~/Library/LaunchAgents/
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.bluechetti.bp-sync-nightly.plist
+     Run now: launchctl kickstart gui/$(id -u)/com.bluechetti.bp-sync-nightly -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.bluechetti.bp-sync-nightly</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/bluechetti/Projects/SolidCraft-BluePrint/scripts/sync/nightly.sh</string>
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>3</integer>
+        <key>Minute</key>
+        <integer>30</integer>
+    </dict>
+    <key>AbandonProcessGroup</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>/Users/bluechetti/solidcraft-jobs/bp-sync-launchd.out</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/bluechetti/solidcraft-jobs/bp-sync-launchd.out</string>
+</dict>
+</plist>
