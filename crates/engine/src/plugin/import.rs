@@ -491,6 +491,7 @@ pub fn import_dialog(
     }
     if let Some(grants) = session.plugin_state.grants.get(&package.manifest.id)
         && grants.package_hash.as_deref() != Some(approval)
+        && bundled::grants(&session.plugin_state, &package.manifest.id, approval).is_none()
     {
         return Err(HostError::PermissionDenied { permission: "stored plugin grants need re-approval for this package".into() }.into());
     }

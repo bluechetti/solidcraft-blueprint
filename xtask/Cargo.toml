@@ -18,4 +18,7 @@ syn = { workspace = true, features = ["visit"] }
 toml = { workspace = true }
 # `plugin-examples --run`: wraps a module as a component, as `wasm-tools component new` does.
 wit-component = { version = "0.254", default-features = false }
+# `bundle-plugins`: stubs for the wasm-bindgen imports of a bundled plugin's module, and its imports.
+wasm-encoder = "0.254"
+wasmparser = "0.254"
 zip = { workspace = true }

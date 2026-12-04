@@ -263,10 +263,12 @@ impl AppState {
     /// A new session's plugin state: the process's plugins folder ([`configure_process_plugins`]),
     /// and when the process keeps grants between runs, one that reads and writes its grant store.
     pub fn for_process() -> Self {
-        match PROCESS_PLUGINS.get() {
+        let mut state = match PROCESS_PLUGINS.get() {
             Some((plugins, keep)) => Self { plugins_dir: plugins.clone(), stored: keep.then(Default::default), ..Default::default() },
             None => Self::default(),
-        }
+        };
+        bundled::apply(&mut state);
+        state
     }
 
     /// Take in grants another program stored or revoked since this session last looked. Nothing
@@ -275,12 +277,15 @@ impl AppState {
     /// The store is read with the app's own authority, whatever the caller's file scope: what the
     /// user approved for a plugin applies whoever calls it, so an agent confined to its folders
     /// runs a plugin with its approvals, not with none. Writes still need the caller's scope.
+    /// The plugins bundled with the app are approved here too ([`bundled`]), whatever the store says.
     pub fn refresh_stored(&mut self) {
-        let Some(dir) = self.plugins_dir().filter(|_| self.stored.is_some()) else { return };
-        if let Some(synced) = self.stored.as_mut() {
+        if let Some(dir) = self.plugins_dir().filter(|_| self.stored.is_some())
+            && let Some(synced) = self.stored.as_mut()
+        {
             let grants = &mut self.grants;
             solidcraft_io::vfs::scoped(None, || synced.refresh(&dir, grants));
         }
+        bundled::apply(self);
     }
 
     /// Delete plugin `id`'s record from the store, when this session keeps its grants there, even
@@ -632,16 +637,15 @@ pub fn with_installed<T>(session: &Session, folder: &str, read: impl FnOnce() ->
 
 /// The ceilings a package runs under: the app's, raised to the fuel and memory the user approved
 /// for this exact manifest and component at install. A grant for another package hash raises nothing.
+/// A plugin bundled with the app has its approval whether or not the session took it in yet.
 pub fn host_limits_for(session: &Session, id: &str, approval: &str) -> HostLimits {
     let mut limits = session.plugin_limits;
-    if let Some(fuel) =
-        session.plugin_state.grants.get(id).filter(|grants| grants.package_hash.as_deref() == Some(approval)).and_then(|grants| grants.fuel)
-    {
+    let bundled = bundled::grants(&session.plugin_state, id, approval);
+    let approved = session.plugin_state.grants.get(id).filter(|grants| grants.package_hash.as_deref() == Some(approval)).or(bundled.as_ref());
+    if let Some(fuel) = approved.and_then(|grants| grants.fuel) {
         limits.max_fuel = limits.max_fuel.max(fuel.min(MAX_APPROVED_FUEL));
     }
-    if let Some(memory) =
-        session.plugin_state.grants.get(id).filter(|grants| grants.package_hash.as_deref() == Some(approval)).and_then(|grants| grants.memory_mib)
-    {
+    if let Some(memory) = approved.and_then(|grants| grants.memory_mib) {
         limits.max_memory_mib = limits.max_memory_mib.max(memory.min(MAX_MEMORY_MIB));
     }
     limits
@@ -1041,6 +1045,7 @@ fn run_package(
     }
 }
 
+pub mod bundled;
 pub mod check;
 mod events;
 mod export;

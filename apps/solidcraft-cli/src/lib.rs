@@ -303,6 +303,8 @@ pub fn run() -> ExitCode {
     }
     // Compiled plugins are kept in the per-user cache folder, as the desktop app keeps them.
     solidcraft_engine::plugin::configure_compile_cache();
+    // The plugins that come with the app (BluePrint: Dutchman) are installed and approved first.
+    solidcraft_engine::plugin::bundled::install_bundled();
     // The command, wrapped in solidcore-ops' per-call kernel profiler when a kernel profile
     // file is named (feature `solidcore-profile`).
     #[cfg(feature = "solidcore-profile")]

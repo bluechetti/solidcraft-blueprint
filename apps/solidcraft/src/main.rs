@@ -1820,6 +1820,9 @@ fn main() -> eframe::Result {
     solidcraft_cli::install_kernel();
     // A large importer plugin compiles once per version, not at the first file of every session.
     solidcraft_engine::plugin::configure_compile_cache();
+    // The plugins that come with the app (BluePrint: Dutchman) are installed and approved, off
+    // the start-up path: unpacking a large importer takes a moment.
+    std::thread::Builder::new().name("bundled-plugins".into()).spawn(solidcraft_engine::plugin::bundled::install_bundled).ok();
     solidcraft_ui_egui::i18n::install();
     solidcraft_look::install_tables();
     solidcraft_ui_egui::workspace::install_tabs();

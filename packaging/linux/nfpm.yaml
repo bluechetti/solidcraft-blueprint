@@ -75,6 +75,10 @@ contents:
   - src: ${STAGE}/usr/lib/solidcraft/SolidCraft.sym.gz
     dst: /usr/lib/solidcraft/SolidCraft.sym.gz
     file_info: { mode: 0644 }
+  # The bundled plugins (empty when package.sh could not build them).
+  - src: ${STAGE}/usr/lib/solidcraft/bundled-plugins/
+    dst: /usr/lib/solidcraft/bundled-plugins/
+    type: tree
   - src: ${STAGE}/usr/share/
     dst: /usr/share/
     type: tree

@@ -342,6 +342,37 @@ On desktop, send `plugin.install` and `plugin.remove` as separate `engine.execut
 `engine.batch` and `engine.script` refuse these external file operations before any earlier step runs.
 Direct requests use a worker to keep the window responsive.
 
+## Bundled plugins
+
+A plugin can ship with the app instead of being installed by the user. BluePrint Edition ships
+Dutchman (`crafts/dutchman`), so Fusion, Inventor, SolidWorks and FreeCAD files and Onshape bundles
+open with **File > Open**, drag-and-drop or `doc.open` straight away.
+
+At startup the app and the command line read each `.zip` in the bundled-plugins folder: the one
+`SOLIDCRAFT_BUNDLED_PLUGINS` names (empty: none), else `bundled-plugins/` beside the program, else
+`../Resources/bundled-plugins/` in a macOS app, else `/usr/lib/solidcraft/bundled-plugins/` on Linux.
+The macOS and Linux packaging scripts put it there (`cargo xtask bundle-plugins --into`); a
+package built without it gets a loud warning, not a failure. Unchanged packages are skipped
+quickly at the next start: a marker in the plugins folder's hidden `.bundled/` folder records each
+`.zip`'s size, time and hash. Each package goes through the same checks as any
+`.zip` and is installed into the plugins folder, or installed again when the installed copy has
+another version or other files. A bundled plugin:
+
+- is approved as its manifest asks, with no prompt: its command groups, fuel and `input_folder`,
+  and its `memory_mib` up to half the computer's memory (and the 4096 MiB Wasm32 limit), past the
+  user's Max plugin memory. Folder permissions are not granted: a folder field still needs the
+  user's choice;
+- has that approval only for the exact package installed: a copy changed by hand is not trusted,
+  and is replaced at the next start;
+- can be turned off in **Preferences > Plugins**, but `plugin.remove` refuses it;
+- keeps its approval after `plugin.revoke`: it is approved again the next time it is used.
+  Turning it off is the lasting switch.
+
+Third-party plugins are unchanged: they ask, and run under the user's ceilings.
+`cargo xtask bundle-plugins` builds the Dutchman package (`dutchman-plugin.zip`) into
+`target/bundled-plugins/` and `target/release/bundled-plugins/`; `--into DIR` copies it into an app
+bundle as well. A debug build finds it with `SOLIDCRAFT_BUNDLED_PLUGINS=target/bundled-plugins`.
+
 ## Headless use
 
 `solidcraft-cli` (`run`, `exec`, `eval` and the other local commands) and `solidcraft-cli mcp --headless`

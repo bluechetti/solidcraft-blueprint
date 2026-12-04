@@ -7,6 +7,7 @@ mod app_geometry;
 mod app_icons;
 mod assets;
 mod book;
+mod bundle_plugins;
 mod ci;
 mod external_corpus;
 mod fast;
@@ -193,6 +194,10 @@ commands:
                   and side commands for test/ci and splits each binary's test threads and action
                   matrix workers across the binaries in flight; explicit RUST_TEST_THREADS and
                   ACTION_MATRIX_JOBS overrides still win
+  bundle-plugins [--no-build] [--into DIR]
+                  build the plugins BluePrint ships with (Dutchman, crafts/dutchman) for
+                  wasm32-unknown-unknown and package them as the app installs them at startup:
+                  target/bundled-plugins/ and target/release/bundled-plugins/ (and DIR)
   wasm            cargo check every library crate and the web app for wasm32-unknown-unknown
   web-offline [DIR]
                   write the web build's service worker (sw.js: offline use, updates); run by
@@ -286,6 +291,7 @@ fn main() -> ExitCode {
         Some("ci") => ci::run(&root(), &rest),
         Some("fast") => fast::run(&root(), &rest),
         Some("plugin-examples") => plugin_examples::run(&root(), rest.contains(&"--run")),
+        Some("bundle-plugins") => bundle_plugins::run(&root(), &rest),
         Some("plugin-ui") => cmd_plugin_ui(),
         Some("wasm") => cmd_wasm(),
         Some("web-offline") => web_offline::run(&root(), rest.first().copied()),

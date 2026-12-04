@@ -73,6 +73,12 @@ install -Dm755 "$BIN/solidcraft" "$STAGE/usr/bin/solidcraft"
 install -Dm755 "$BIN/solidcraft-cli-bundle" "$STAGE/usr/bin/solidcraft-cli"
 strip "$STAGE/usr/bin/solidcraft" "$STAGE/usr/bin/solidcraft-cli" 2>/dev/null || true
 install -Dm644 "$WORK/index/SolidCraft.sym.gz" "$STAGE/usr/lib/solidcraft/SolidCraft.sym.gz"
+# The plugins BluePrint ships with (Dutchman), which the app installs and approves at startup
+# (docs/plugins.md, "Bundled plugins"). Without them the app still works, minus their importers.
+mkdir -p "$STAGE/usr/lib/solidcraft/bundled-plugins"
+if ! (cd "$ROOT" && cargo xtask bundle-plugins --into "$STAGE/usr/lib/solidcraft/bundled-plugins"); then
+  echo "::warning::NO BUNDLED PLUGINS in the Linux packages: cargo xtask bundle-plugins failed (is the wasm32-unknown-unknown target installed?). They cannot open Fusion, Inventor, SolidWorks or FreeCAD files." >&2
+fi
 install -Dm644 "$ROOT/assets/platforms/linux/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 # solidcraft:// links: a hidden entry of their own, so the visible one opens files as it always has.
 install -Dm644 "$ROOT/assets/platforms/linux/$APP_ID.workshop-links.desktop" "$STAGE/usr/share/applications/$APP_ID.workshop-links.desktop"

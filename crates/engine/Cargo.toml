@@ -150,6 +150,8 @@ rustc-demangle = "0.1"
 # Shared GitHub fetches for plugin installation and desktop updates.
 ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# Physical memory: a bundled plugin may use up to half of it (src/plugin/bundled.rs).
+sysinfo = { workspace = true }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
 craft-plugin-wasm = { workspace = true, features = ["test-support"] }

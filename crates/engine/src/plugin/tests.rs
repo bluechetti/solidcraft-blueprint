@@ -5489,6 +5489,137 @@ mod importers {
         assert!(!record.exists() && !plugins.join("smp").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    /// An importer package asking for 1024 MiB, over the 128 MiB a third-party plugin gets, and for
+    /// the folder of the file it opens.
+    fn large_importer_zip(id: &str, version: &str, component: &[u8]) -> Vec<u8> {
+        let mut m = importer_manifest(id, &["smp"], true);
+        m["version"] = json!(version);
+        m["runtime"]["limits"]["memory_mib"] = json!(1024);
+        solidcraft_io::safe_zip::write(&[("plugin.json", m.to_string().as_bytes()), ("importer.wasm", component)]).unwrap()
+    }
+    fn fixture_component() -> Vec<u8> {
+        let (package, version) = API.split_once('@').unwrap();
+        wat::parse_str(include_str!("importer_fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version)).unwrap()
+    }
+    fn approval_of(plugins: &Path, id: &str) -> String {
+        read_package(&plugins.join(id).to_string_lossy()).unwrap().approval
+    }
+
+    /// A bundled importer is installed and approved without a prompt: it opens a file that reads
+    /// the folder beside it, with the memory its manifest asks for. It can be turned off, not removed.
+    /// The same package installed as a third-party plugin still asks, and keeps the user's ceiling.
+    #[test]
+    fn a_bundled_importer_opens_files_without_consent_and_with_its_memory() {
+        let (_, root) = installed("bundled", &[]);
+        let plugins = root.join("plugins");
+        let component = fixture_component();
+        assert!((1024..=MAX_MEMORY_MIB).contains(&bundled::memory_ceiling_mib()));
+        let installed = bundled::install_package(&plugins, &large_importer_zip("built-in", "1", &component)).unwrap();
+        assert_eq!(installed, ("built-in".to_string(), bundled::Outcome::Installed));
+        assert!(bundled::is_bundled(&plugins, "built-in") && !bundled::is_bundled(&root.join("elsewhere"), "built-in"));
+        put(&root, "part.bin", &design());
+        let assembly = put(&root, "assembly.smp", b"S");
+
+        // No approval, no prompt: a new session uses it at once, and its own grants say so.
+        let mut s = Session::default();
+        s.plugin_state.plugins_dir = Some(plugins.clone());
+        let approval = approval_of(&plugins, "built-in");
+        assert_eq!(host_limits_for(&s, "built-in", &approval).max_memory_mib, 1024);
+        assert_eq!(s.execute("doc.open", &json!({"path": assembly})).unwrap()["bodies"], 1);
+        let grants = &s.plugin_state.grants["built-in"];
+        assert_eq!((grants.package_hash.as_deref(), grants.memory_mib, grants.input_folder), (Some(approval.as_str()), Some(1024), true));
+        // A stale record for another package of that id gives way to the bundled one.
+        let mut stale = Session::default();
+        stale.plugin_state.plugins_dir = Some(plugins.clone());
+        stale.plugin_state.grants.insert("built-in".into(), Grants { package_hash: Some("0".repeat(64)), ..Default::default() });
+        assert_eq!(stale.execute("doc.open", &json!({"path": assembly})).unwrap()["bodies"], 1);
+
+        // Turned off it claims nothing; it is never removed.
+        s.disabled_plugins.insert("built-in".into());
+        assert!(importer_for(&s, &assembly, None).unwrap().is_none());
+        s.disabled_plugins.clear();
+        let refused = s.execute("plugin.remove", &json!({"id": "built-in", "remove_user_data": false})).unwrap_err();
+        assert!(refused.to_string().contains("comes with SolidCraft"), "{refused}");
+        assert!(plugins.join("built-in/plugin.json").is_file());
+
+        // The same package from a user's .zip: installed without approvals it gets 128 MiB and
+        // neither the memory nor the folder it asks for.
+        let third = put(&root, "third.zip", &large_importer_zip("third-party", "1", &component));
+        s.execute("plugin.install", &json!({"path": third})).unwrap();
+        let approval = approval_of(&plugins, "third-party");
+        assert_eq!(host_limits_for(&s, "third-party", &approval).max_memory_mib, HostLimits::default().max_memory_mib);
+        let error = s.execute("doc.open", &json!({"path": assembly, "format": "third-party.convert"})).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::OverCeiling { limit, .. }) if limit == "memory_mib"), "{error}");
+        assert!(s.plugin_state.grants.get("third-party").is_none_or(|g| g.memory_mib.is_none() && !g.input_folder));
+        s.execute("plugin.remove", &json!({"id": "third-party", "remove_user_data": false})).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A bundled package is installed again when its version changes, or when the installed copy
+    /// is not the bundled files; the approval follows the package now installed.
+    #[test]
+    fn a_bundled_plugin_is_refreshed_when_its_version_or_files_change() {
+        let (_, root) = installed("bundled-refresh", &[]);
+        let plugins = root.join("plugins");
+        let component = fixture_component();
+        let first = large_importer_zip("refreshed", "1.0.0", &component);
+        assert_eq!(bundled::install_package(&plugins, &first).unwrap().1, bundled::Outcome::Installed);
+        assert_eq!(bundled::install_package(&plugins, &first).unwrap().1, bundled::Outcome::Current);
+        let old = approval_of(&plugins, "refreshed");
+
+        let second = large_importer_zip("refreshed", "1.1.0", &component);
+        assert_eq!(bundled::install_package(&plugins, &second).unwrap().1, bundled::Outcome::Refreshed);
+        assert_eq!(install::installed(&plugins, "refreshed").map(|(_, v)| v).as_deref(), Some("1.1.0"));
+        let new = approval_of(&plugins, "refreshed");
+        assert_ne!(old, new);
+        let mut s = Session::default();
+        s.plugin_state.plugins_dir = Some(plugins.clone());
+        assert_eq!(host_limits_for(&s, "refreshed", &new).max_memory_mib, 1024);
+        assert_eq!(host_limits_for(&s, "refreshed", &old).max_memory_mib, HostLimits::default().max_memory_mib, "the old package is not approved");
+        assert_eq!(s.execute("doc.open", &json!({"path": put(&root, "one.smp", &design())})).unwrap()["bodies"], 1);
+
+        // A component changed by hand is not trusted, and the bundled one goes back.
+        let mut changed = component.clone();
+        changed.extend([0, 4, 3, b'n', b'e', b'w']);
+        std::fs::write(plugins.join("refreshed/importer.wasm"), &changed).unwrap();
+        assert_ne!(approval_of(&plugins, "refreshed"), new);
+        assert_eq!(host_limits_for(&s, "refreshed", &approval_of(&plugins, "refreshed")).max_memory_mib, HostLimits::default().max_memory_mib);
+        assert_eq!(bundled::install_package(&plugins, &second).unwrap().1, bundled::Outcome::Refreshed);
+        assert_eq!(approval_of(&plugins, "refreshed"), new);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A bundled `.zip` unchanged since the last start is neither unpacked nor installed again: its
+    /// marker matches on size and time, or else on its hash. A missing install or a new package is.
+    #[test]
+    fn a_bundled_zip_unchanged_since_the_last_start_is_skipped() {
+        let (_, root) = installed("bundled-marker", &[]);
+        let plugins = root.join("plugins");
+        let zip = root.join("files/marked.zip");
+        let component = fixture_component();
+        std::fs::write(&zip, large_importer_zip("marked", "1", &component)).unwrap();
+        let run = || bundled::install_bundled_zip(&plugins, &zip).unwrap().1;
+        assert_eq!(run(), bundled::Outcome::Installed);
+        assert!(plugins.join(".bundled/marked.zip.json").is_file());
+        assert_eq!(run(), bundled::Outcome::Current);
+        // The same bytes with another time: the hash says it is the same package.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&zip).unwrap().set_modified(later).unwrap();
+        assert_eq!(run(), bundled::Outcome::Current);
+        assert_eq!(run(), bundled::Outcome::Current);
+        // The installed copy is gone: installed again, whatever the marker says.
+        std::fs::remove_dir_all(plugins.join("marked")).unwrap();
+        assert_eq!(run(), bundled::Outcome::Installed);
+        // A new package: installed in place of the old one, and approved.
+        std::fs::write(&zip, large_importer_zip("marked", "2", &component)).unwrap();
+        assert_eq!(run(), bundled::Outcome::Refreshed);
+        let mut s = Session::default();
+        s.plugin_state.plugins_dir = Some(plugins.clone());
+        assert_eq!(host_limits_for(&s, "marked", &approval_of(&plugins, "marked")).max_memory_mib, 1024);
+        assert!(s.execute("plugin.list", &json!({})).unwrap()["plugins"].as_array().unwrap().len() == 1, "the marker folder is no plugin");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// Exporter plugins: an export slot writes the open design as a file of an extension it claims.

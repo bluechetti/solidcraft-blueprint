@@ -218,6 +218,11 @@ for arch in "${archs[@]}"; do
 done
 mkdir -p "$APP/Contents/Resources/Licenses"
 copy_docs "$APP/Contents/Resources/Licenses"
+# The plugins BluePrint ships with (Dutchman), which the app installs and approves at startup
+# (docs/plugins.md, "Bundled plugins"). Without them the app still works, minus their importers.
+if ! (cd "$ROOT" && cargo xtask bundle-plugins --into "$APP/Contents/Resources/bundled-plugins"); then
+  echo "::warning::NO BUNDLED PLUGINS in $APP: cargo xtask bundle-plugins failed (is the wasm32-unknown-unknown target installed?). This package cannot open Fusion, Inventor, SolidWorks or FreeCAD files." >&2
+fi
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" "$ROOT/assets/platforms/macos/Info.plist.in" >"$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' >"$APP/Contents/PkgInfo"

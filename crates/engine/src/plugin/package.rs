@@ -109,7 +109,11 @@ pub fn remove(s: &mut Session, id: &str, remove_user_data: bool) -> Result<Remov
     if !valid_id(id) {
         return Err(invalid("invalid plugin id"));
     }
-    let path = root(s)?.join(id);
+    let plugins = root(s)?;
+    if bundled::is_bundled(&plugins, id) {
+        return Err(invalid(format!("`{id}` comes with SolidCraft and can't be removed; turn it off instead")));
+    }
+    let path = plugins.join(id);
     check(&path)?;
     let meta = std::fs::symlink_metadata(&path).map_err(io)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
