@@ -12,6 +12,12 @@ publish = false
 camcraft-ui = { path = "../../crafts/camcraft/crates/ui" }
 pcbcraft-app = { path = "../../crafts/pcbcraft/crates/app" }
 fieldcraft-ui-egui = { path = "../../crafts/fieldcraft/crates/ui-egui" }
+# FieldCraft's engine, geometry, file and model crates: the live link from Design to Simulate
+# (crates/ui-egui/src/craft_link.rs) hands bodies over and reads the study's link through them.
+fieldcraft-engine = { path = "../../crafts/fieldcraft/crates/engine" }
+fieldcraft-geometry = { path = "../../crafts/fieldcraft/crates/geometry" }
+fieldcraft-io = { path = "../../crafts/fieldcraft/crates/io" }
+fieldcraft-model = { path = "../../crafts/fieldcraft/crates/model" }
 dutchman-solidcraft = { path = "../../crafts/dutchman/crates/dutchman-solidcraft" }
 
 [lints]

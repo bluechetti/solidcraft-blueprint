@@ -459,6 +459,14 @@ pub fn face_name_exact(b: &ModelBody, index: usize) -> bool {
     names(b).verified(index)
 }
 
+/// The names of the faces merged into face `index` (a coplanar join keeps one name and these as
+/// aliases): a reference by one of them is to a face that is now part of this one. For another
+/// app that keeps picks by name and re-resolves them when the body changes (SolidCraft:
+/// BluePrint Edition's link to Simulate), which reports such a pick as merged.
+pub fn face_aliases(b: &ModelBody, index: usize) -> Vec<String> {
+    names(b).info.get(index).map(|f| f.aliases.clone()).unwrap_or_default()
+}
+
 /// What a face a fillet or chamfer made (a round, a chamfer face or a corner patch: named
 /// `F<feature>:blend(<edge>)`) meets across one of its seams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

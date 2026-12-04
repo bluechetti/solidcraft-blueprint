@@ -38,6 +38,7 @@ mod compare_picture;
 mod compare_picture_tests;
 mod component;
 mod component_clone;
+mod craft_link;
 mod component_clone_assembly;
 mod construct;
 mod construct_auto;
@@ -781,6 +782,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(notes::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
+    v.extend(craft_link::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());
     v.extend(clipboard::COMMANDS.iter());
     v.extend(sketch_clipboard::COMMANDS.iter());

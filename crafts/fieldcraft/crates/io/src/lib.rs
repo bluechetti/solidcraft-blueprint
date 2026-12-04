@@ -39,6 +39,7 @@ pub mod codec;
 pub mod external;
 pub mod fs;
 pub mod gmsh;
+pub mod link;
 pub mod memory;
 pub mod mesh;
 pub mod migrate;
@@ -295,6 +296,10 @@ pub struct Geometry {
     /// in that order).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub meshes: Vec<SourceFile>,
+    /// The design open in SolidCraft the geometry is taken from in memory, in place of a design
+    /// file (SolidCraft: BluePrint Edition; []). Written only by the embedded app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<link::DesignLink>,
 }
 
 /// Most items a view hides.

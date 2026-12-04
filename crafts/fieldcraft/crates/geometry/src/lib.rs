@@ -24,6 +24,7 @@ mod edges;
 pub mod face_split;
 pub mod features;
 pub mod formats;
+pub mod linked;
 pub mod partition;
 pub mod sample;
 #[cfg(feature = "scripts")]

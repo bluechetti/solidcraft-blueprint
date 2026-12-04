@@ -2520,6 +2520,10 @@ pub const TAG: &[Field] = &[
 pub const EXPORT_STEP: &[Field] =
     &[path("path", "STEP file", true).help("Save the current bodies with their CAD and geometry set names to a new .step or .stp file.").req()];
 
+/// `geometry.link`: the bodies come from SolidCraft, so only what becomes of the model is asked.
+pub const LINK_DESIGN: &[Field] = &[choice("model", "Model", &[("keep", "Keep the current model"), ("new", "Start a new model")])
+    .help("Keep the current model with the linked bodies, or start a new one.")
+    .def("\"keep\"")];
 pub const OPEN_DESIGN: &[Field] = &[
     path("path", "Design", false).help("The SolidCraft, STEP or IGES file to open.").req(),
     choice("model", "Model", &[("keep", "Keep the current model"), ("new", "Start a new model")])

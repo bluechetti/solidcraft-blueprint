@@ -919,6 +919,8 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) ->
         "ui.status_fixture" => wrap(crate::viewport_status_fixture::control(app, p)),
         "ui.gpu_fixture" => ui_gpu_fixture(app, p),
         "ui.workspace" => with(p, |q| ui_workspace(app, q)),
+        // BluePrint Edition: a FieldCraft command on Simulate's study (`craft_link::execute`).
+        "simulate.execute" => wrap(crate::craft_link::execute(app, p)),
         "ui.library" => match crate::parts_library::control(app, p) {
             Ok(v) => ok(v),
             Err(e) => err(e),

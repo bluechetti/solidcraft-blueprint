@@ -463,6 +463,9 @@ pub struct Session {
     /// neither journalled, saved with the model nor undone; a file replacing the session keeps
     /// them. The desktop app keeps them in its preferences and applies them to the device.
     pub spacemouse: fieldcraft_spacemouse::DevicePrefs,
+    /// Bodies a host (SolidCraft: BluePrint Edition) handed over in memory, until `geometry.link`
+    /// takes them ([`cmd::link`]). Not an edit: neither journalled, saved nor undone.
+    pub link_inbox: Option<Arc<cmd::link::Delivery>>,
 }
 
 impl Session {
@@ -471,6 +474,13 @@ impl Session {
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         // An id from hostile input is not echoed in full.
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.chars().take(100).collect()))?;
+        // A study linked to a design whose edit took away a face it names is not solved until
+        // that face is picked again or what names it removed (`cmd::link`).
+        if solver_diagnostic::is_solve(spec.id)
+            && let Some(why) = cmd::link::refusal(self)
+        {
+            return Err(EngineError::Params(why));
+        }
         let timer = usage::Timer::start(self.origin);
         let elements = self.model.elements().len();
         let progress = solver_diagnostic::is_solve(id).then(|| {

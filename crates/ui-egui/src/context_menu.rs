@@ -1489,6 +1489,13 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     {
         v.insert(at + 1, act("ui.rename", "Rename Selected Bodies", "rename").key("F2").with(json!({ "bodies": list })));
     }
+    // BluePrint Edition: the body to Simulate, linked (a body's menu: one body; a part's takes all of its).
+    if one
+        && let Some(item) = crate::craft_link::menu_item(app, json!({ "body": bodies.first() }))
+        && let Some(at) = v.iter().position(|i| i.id == "ui.properties")
+    {
+        v.insert(at + 1, item);
+    }
     // Beside Remove, which adds a step hiding the bodies: this takes them out of their Frame Member.
     if let Some(item) = remove_tube_item(app, bodies)
         && let Some(at) = v.iter().position(|i| i.id == "solid.remove")
@@ -2010,6 +2017,11 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     own.push(Item::sep());
     own.push(act("ui.rename", "Rename", "rename").key("F2").with(json!({ "component": id })));
     own.push(act("ui.properties", "Properties", "measure").with(json!({ "component": id })));
+    if !bodies.is_empty()
+        && let Some(item) = crate::craft_link::menu_item(app, json!({ "component": id }))
+    {
+        own.push(item);
+    }
     if id == 0 {
         own.push(act("ui.designProperties", "Design Properties", "settings"));
     }
@@ -3269,6 +3281,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         // carry) goes to the status line: nothing else would show why the menu changed nothing.
         "component.link_mode" if item.params.is_some() => crate::linked_source::change_mode(app, p),
         "body.remove_history" => remove_history(app, p),
+        "craft.simulate" => crate::craft_link::simulate_interactive(app, p),
         id if item.params.is_some() => {
             let _ = app.run(id, p);
         }

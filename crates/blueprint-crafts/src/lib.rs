@@ -6,6 +6,13 @@
 pub use camcraft_ui as cam;
 pub use dutchman_solidcraft as import;
 pub use fieldcraft_ui_egui as sim;
+/// FieldCraft below its interface, for the live link from Design to Simulate.
+pub mod sim_core {
+    pub use fieldcraft_engine as engine;
+    pub use fieldcraft_geometry as geometry;
+    pub use fieldcraft_io as io;
+    pub use fieldcraft_model as model;
+}
 pub use pcbcraft_app as pcb;
 
 /// The Crafts in this build, in the order the workspace switcher shows them.

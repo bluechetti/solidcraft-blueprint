@@ -58,6 +58,7 @@ pub mod spacemouse_driver;
 pub(crate) mod stitch;
 mod supports;
 mod symmetry;
+pub mod link;
 mod tags;
 mod typed_path;
 pub mod update;
@@ -80,6 +81,7 @@ pub static ALL: &[CommandSpec] = &[
     library::LIST,
     library::ADD,
     geometry::OPEN,
+    link::LINK,
     step::EXPORT,
     geometry::BODIES,
     geometry::FEATURES,

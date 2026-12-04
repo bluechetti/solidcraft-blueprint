@@ -2847,6 +2847,20 @@ impl ModelApp {
         self.save_prefs_at(web_time::Instant::now());
     }
 
+    /// Whether a study linked to a design takes the design's changes as they are made (the
+    /// setting [`files::Prefs::link_auto_update`]; only a host that links designs reads it).
+    pub fn link_auto_update(&self) -> bool {
+        self.prefs.link_auto_update
+    }
+
+    /// Set [`ModelApp::link_auto_update`], and keep it with the other settings.
+    pub fn set_link_auto_update(&mut self, on: bool) {
+        if self.prefs.link_auto_update != on {
+            self.prefs.link_auto_update = on;
+            self.save_prefs();
+        }
+    }
+
     fn save_prefs_at(&mut self, now: web_time::Instant) {
         if self.capturing {
             return;

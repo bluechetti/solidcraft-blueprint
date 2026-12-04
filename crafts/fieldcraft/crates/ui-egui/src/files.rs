@@ -394,6 +394,9 @@ pub struct Prefs {
     /// and the others are kept; a section that is no object at all reads as the defaults.
     #[serde(deserialize_with = "known_or_default")]
     pub spacemouse: fieldcraft_spacemouse::DevicePrefs,
+    /// A study linked to a design (SolidCraft: BluePrint Edition's Simulate) takes the design's
+    /// changes as they are made, instead of waiting for Update; never during a solve or meshing.
+    pub link_auto_update: bool,
 }
 
 /// Raw JSON text kept unparsed by [`Prefs`] so malformed numbers or unknown schemas inside
@@ -468,6 +471,7 @@ impl Default for Prefs {
             show_discord_button: true,
             panel_layout: None,
             spacemouse: fieldcraft_spacemouse::DevicePrefs::default(),
+            link_auto_update: false,
         }
     }
 }

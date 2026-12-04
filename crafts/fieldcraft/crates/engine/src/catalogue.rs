@@ -924,7 +924,8 @@ pub static CATALOGUE: &[Capability] = &[
 /// the command line, scripts, the control channel and MCP still run them. The crash test is a
 /// developer's check of crash reporting, refused without `FIELDCRAFT_CRASH_TEST=1` and a crash
 /// with it (docs/crash-reports.md).
-pub static UNLISTED: &[&str] = &["diagnostics.crash_test"];
+/// `geometry.link` takes the bodies SolidCraft: BluePrint Edition hands over: its Simulate runs it.
+pub static UNLISTED: &[&str] = &["diagnostics.crash_test", "geometry.link"];
 
 /// The catalogue entry with this id.
 pub fn find(id: &str) -> Option<&'static Capability> {

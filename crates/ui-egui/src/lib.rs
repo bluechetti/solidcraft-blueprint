@@ -58,6 +58,7 @@ mod control_joint_pose;
 mod control_params;
 pub mod control_switch;
 /// BluePrint Edition: the Manufacture, Electronics and Simulate workspaces, each a Craft's own UI.
+pub(crate) mod craft_link;
 pub(crate) mod craft_workspaces;
 pub mod crash_ui;
 mod cut_bodies;
@@ -2130,6 +2131,10 @@ impl SolveApp {
         if solidcraft_engine::panels::commands::is_command(id) {
             return self.run_panel_command(id, &params).map_err(solidcraft_engine::panels::commands::error_text);
         }
+        // Simulate is the window's (BluePrint Edition): the engine's own refuses headless calls.
+        if id == "craft.simulate" {
+            return craft_link::simulate(self, &params);
+        }
         // Reading which designs are open is no file operation: it answers while one runs.
         if id == "document.list" {
             return documents::command(self, id, &params);
@@ -3132,6 +3137,11 @@ impl SolveApp {
         }
         if id == "ui.palette" {
             shortcut_box::open(self, None);
+            return;
+        }
+        // Command search's or a key's Simulate: the selection goes, asking before it replaces a study.
+        if id == "craft.simulate" {
+            craft_link::simulate_interactive(self, Value::Null);
             return;
         }
         timeline::stop_playback(self);

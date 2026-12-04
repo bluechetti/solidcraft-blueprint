@@ -33,6 +33,7 @@ fn sample() -> ModelFile {
     let geometry = Geometry {
         design: Some(SourceFile::of("parts/plate.solidcraft", b"design bytes").unwrap()),
         meshes: vec![SourceFile::of("/abs/tet.3mf", b"3mf bytes").unwrap()],
+        link: None,
     };
     let journal =
         vec![("mesh.node.add".to_string(), json!({"label": 1, "xyz": [0, 0, 0]})), ("model.units".to_string(), json!({"system": "mm-t-s-N-MPa"}))];

@@ -1,0 +1,775 @@
+//! BluePrint Edition: the live link from Design to Simulate (docs/blueprint/shared-model.md).
+//!
+//! **Simulate** on a body or a part (the browser's menu, command search, `craft.simulate` over MCP)
+//! hands FieldCraft the design's own evaluated B-rep in memory, with every face's persistent name
+//! (an `exact: false` one too) and the names merged into it, and switches to Simulate. FieldCraft
+//! takes them with `geometry.link` (`crafts/fieldcraft/crates/engine/src/cmd/link.rs`) and keeps a
+//! link to the design in the study: the design's permanent id (kept in the design's metadata under
+//! [`META_KEY`]), the bodies, the revision and content hash taken, and the design's path as a hint.
+//!
+//! While Simulate is shown the linked bodies are compared with the design whenever the design's
+//! revision moves ([`tick`]): a different content hash shows "Design changed: update geometry"
+//! above FieldCraft ([`strip`]), and Update (or FieldCraft's *Update automatically* setting, never
+//! during a solve or meshing) hands the bodies over again. FieldCraft re-resolves its picks by name
+//! (exact, merged, split, by geometry or missing), refuses to solve while one is missing, and the
+//! strip lists each missing one with Re-pick and Remove. The meshing that made the old mesh runs
+//! again with FieldCraft's own mesher.
+//!
+//! A study opened again is linked again as soon as the design with its id is open. Show in Design
+//! goes back to the bodies; the browser badges each body that has a live study ([`badge`]).
+
+use serde_json::Value;
+
+use crate::SolveApp;
+
+/// The design metadata key BluePrint Edition keeps its data under: `{"design_id": "…"}`.
+pub(crate) const META_KEY: &str = "org.solidcraft.blueprint";
+
+/// The permanent id of `session`'s design, once a body of it was sent to a Craft.
+pub(crate) fn design_id(session: &solidcraft_engine::Session) -> Option<String> {
+    let id = session.doc.metadata.get(META_KEY)?.get("design_id")?.as_str()?;
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+/// `craft.simulate` as a script or agent runs it: a study on something else is replaced only with
+/// `replace: true`.
+pub(crate) fn simulate(app: &mut SolveApp, params: &Value) -> Result<Value, String> {
+    send(app, params, false)
+}
+
+/// Simulate from a menu, a key or command search: a study on something else asks first, in
+/// Simulate. Errors go to the status line.
+pub(crate) fn simulate_interactive(app: &mut SolveApp, params: Value) {
+    if let Err(why) = send(app, &params, true) {
+        app.set_status(why, true);
+    }
+}
+
+/// The context menu's Simulate for `bodies` (`component`: a part's row).
+pub(crate) fn menu_item(app: &SolveApp, params: Value) -> Option<crate::ui_kit::Item> {
+    if !available() {
+        return None;
+    }
+    Some(crate::context_menu::cmd(app, "craft.simulate", "Simulate").with(params))
+}
+
+/// The Crafts are in this build.
+const fn available() -> bool {
+    cfg!(all(feature = "crafts", not(target_arch = "wasm32")))
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+fn send(_app: &mut SolveApp, _params: &Value, _ask: bool) -> Result<Value, String> {
+    Err(tr!("ui.craft_workspace.not_built").to_owned())
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+pub(crate) fn execute(_app: &mut SolveApp, _p: &Value) -> Result<Value, String> {
+    Err(tr!("ui.craft_workspace.not_built").to_owned())
+}
+
+/// The badge on a body's browser row when a live study is linked to it.
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+pub(crate) fn badge(_app: &SolveApp, _body: &str) -> Option<crate::ui_kit::IconBadge<'static>> {
+    None
+}
+
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+pub(crate) use live::{State, badge, execute, send, strip, tick};
+#[cfg(all(test, feature = "crafts", not(target_arch = "wasm32")))]
+pub(crate) use live::{answer_replace, remove_first, repick_first, update_now};
+
+/// The link's state in a window without the Crafts.
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+#[derive(Default)]
+pub(crate) struct State;
+
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+mod live {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::Arc;
+
+    use blueprint_crafts::sim::ModelApp;
+    use blueprint_crafts::sim_core::engine::cmd::link::{Broken, Delivery, broken};
+    use blueprint_crafts::sim_core::geometry::linked::{LinkedBody, LinkedFace, linked_design};
+    use blueprint_crafts::sim_core::io::link::{DesignLink, LinkedBody as BodyId};
+    use blueprint_crafts::sim_core::model::{Entity, GeometryRef};
+    use serde_json::{Value, json};
+    use sha2::{Digest as _, Sha256};
+    use solidcraft_engine::Sel;
+    use solidcraft_engine::doc::ModelBody;
+
+    use super::{META_KEY, design_id};
+    use crate::SolveApp;
+
+    /// What the link is doing in this window.
+    #[derive(Default)]
+    pub(crate) struct State {
+        /// Bodies to hand over on Simulate's next frame (Simulate is made on its first frame).
+        outbox: Option<Outgoing>,
+        /// Bodies waiting for the answer to "replace the study open in Simulate?".
+        asking: Option<Outgoing>,
+        /// The source design's tab and revision the linked bodies were last compared at.
+        checked: Option<(String, u64)>,
+        /// The linked bodies differ from the design's now.
+        changed: bool,
+        /// The source design is open in a tab.
+        source_open: bool,
+        /// A body the link takes is gone from the design.
+        gone: Option<String>,
+        /// Meshing to run again after the bodies changed, one job at a time.
+        remesh: VecDeque<(String, Value)>,
+        /// What the last hand-over did, for the strip: the picks to check, and its error.
+        last: Option<Taken>,
+    }
+
+    /// What `geometry.link` replied, as the strip shows it.
+    #[derive(Default, Clone)]
+    struct Taken {
+        /// The reply itself.
+        reply: Value,
+        /// Picks that held, by outcome.
+        counts: BTreeMap<String, usize>,
+        /// Picks to check: split or found by geometry (owner, face, outcome, what it names now).
+        check: Vec<(String, String, String, Vec<String>)>,
+        error: Option<String>,
+    }
+
+    #[cfg(test)]
+    impl State {
+        /// `geometry.link`'s last reply.
+        pub(crate) fn last_reply(&self) -> Option<&Value> {
+            self.last.as_ref().map(|l| &l.reply).filter(|r| !r.is_null())
+        }
+
+        pub(crate) fn changed(&self) -> bool {
+            self.changed
+        }
+
+        pub(crate) fn asking(&self) -> bool {
+            self.asking.is_some()
+        }
+    }
+
+    /// The strip's Update.
+    #[cfg(test)]
+    pub(crate) fn update_now(app: &mut SolveApp) -> Result<(), String> {
+        update(app)
+    }
+
+    /// The strip's Replace (`yes`) or Cancel.
+    #[cfg(test)]
+    pub(crate) fn answer_replace(app: &mut SolveApp, yes: bool) {
+        run(app, if yes { Action::Replace } else { Action::Cancel }, &[]);
+    }
+
+    /// The strip's Re-pick on the first broken pick.
+    #[cfg(test)]
+    pub(crate) fn repick_first(app: &mut SolveApp) -> Result<(), String> {
+        let b = sim_ref(app).map(|s| broken(&s.session)).unwrap_or_default();
+        repick(app, b.first().ok_or("nothing broken")?)
+    }
+
+    /// The strip's Remove on the first broken pick.
+    #[cfg(test)]
+    pub(crate) fn remove_first(app: &mut SolveApp) -> Result<(), String> {
+        let b = sim_ref(app).map(|s| broken(&s.session)).unwrap_or_default();
+        remove(app, b.first().ok_or("nothing broken")?)
+    }
+
+    /// Bodies gathered from a design, ready for FieldCraft.
+    pub(crate) struct Outgoing {
+        bodies: Vec<LinkedBody>,
+        aliases: BTreeMap<String, BTreeMap<String, String>>,
+        link: DesignLink,
+        /// `keep` (the same bodies again: re-resolve) or `new` (a new study).
+        model: &'static str,
+    }
+
+    /// FieldCraft's app, once Simulate was shown.
+    fn sim(app: &mut SolveApp) -> Option<&mut ModelApp> {
+        app.craft_workspaces.hosts.simulate_app()
+    }
+
+    fn sim_ref(app: &SolveApp) -> Option<&ModelApp> {
+        app.craft_workspaces.hosts.simulate_ref()
+    }
+
+    /// The open tab (as `documents::open_sessions` counts them) whose design has id `id`.
+    fn source(app: &SolveApp, id: &str) -> Option<usize> {
+        crate::documents::open_sessions(app).iter().position(|s| design_id(s).as_deref() == Some(id))
+    }
+
+    /// The body of `world` the link's `id` names: by name when its feature agrees, else the one
+    /// body its feature made (renamed since), else by name.
+    fn find<'a>(world: &'a solidcraft_engine::doc::ModelState, id: &BodyId) -> Option<&'a ModelBody> {
+        let named = world.body(&id.name);
+        if let (Some(b), Some(f)) = (named, id.feature)
+            && b.feature == f
+        {
+            return Some(b);
+        }
+        if let Some(f) = id.feature {
+            let mut made = world.bodies.iter().filter(|b| b.feature == f);
+            if let (Some(one), None) = (made.next(), made.next()) {
+                return Some(one);
+            }
+        }
+        named
+    }
+
+    /// The bodies `ids` of `session`'s design as FieldCraft takes them (named as the link names
+    /// them), the names merged into their faces, and their content hash.
+    #[expect(clippy::type_complexity)]
+    fn gather(
+        session: &solidcraft_engine::Session,
+        ids: &[BodyId],
+    ) -> Result<(Vec<LinkedBody>, BTreeMap<String, BTreeMap<String, String>>, String), String> {
+        let world = crate::open_meshing::session_world(session);
+        let mut hash = Sha256::new();
+        let mut bodies = Vec::with_capacity(ids.len());
+        let mut aliases = BTreeMap::new();
+        for id in ids {
+            let b = find(&world, id).ok_or_else(|| format!("the design has no body `{}` any more", id.name))?;
+            let names = solidcraft_engine::doc::naming::face_names(b);
+            let count = b.body.face_count();
+            if names.len() != count {
+                return Err(format!("body `{}` has {count} faces but {} names", b.name, names.len()));
+            }
+            let faces: Vec<LinkedFace> = (0..count)
+                .map(|i| LinkedFace {
+                    name: names[i].clone(),
+                    exact: solidcraft_engine::doc::naming::face_name_exact(b, i),
+                    aliases: solidcraft_engine::doc::naming::face_aliases(b, i),
+                })
+                .collect();
+            let merged: BTreeMap<String, String> =
+                faces.iter().flat_map(|f| f.aliases.iter().map(move |a| (a.clone(), f.name.clone()))).collect();
+            if !merged.is_empty() {
+                aliases.insert(id.name.clone(), merged);
+            }
+            hash.update(id.name.as_bytes());
+            hash.update([0]);
+            hash.update(solidcraft_kernel::encode_native_body(&b.body).map_err(|e| format!("body `{}`: {e}", b.name))?);
+            for f in &faces {
+                hash.update(f.name.as_bytes());
+                hash.update([u8::from(f.exact)]);
+            }
+            let color = session.doc.model_body_look(b).map(|l| l.color);
+            bodies.push(LinkedBody { name: id.name.clone(), body: b.body.clone(), faces, color });
+        }
+        let hash = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Ok((bodies, aliases, hash))
+    }
+
+    /// The link to `session`'s design (id `id`) for `bodies`, with their hash.
+    fn link_for(app: &SolveApp, session: &solidcraft_engine::Session, id: &str, bodies: Vec<BodyId>, hash: String) -> DesignLink {
+        DesignLink {
+            app: "solidcraft".into(),
+            source_id: id.to_owned(),
+            design: crate::documents::tab_name(app, session),
+            bodies,
+            revision: session.revision.to_string(),
+            hash,
+            path: session.path.clone(),
+            places: BTreeMap::new(),
+        }
+    }
+
+    /// The study open in Simulate has nothing in it yet.
+    fn empty(sim: &ModelApp) -> bool {
+        let s = &sim.session;
+        s.design.is_none() && s.surfaces.is_empty() && s.model.nodes().is_empty() && s.model.sets().is_empty()
+    }
+
+    /// The study open in Simulate is linked to these bodies of design `id`.
+    fn linked_to(sim: &ModelApp, id: &str, bodies: &[BodyId]) -> bool {
+        sim.session.sources.link.as_ref().is_some_and(|l| l.source_id == id && l.bodies == bodies)
+    }
+
+    /// The bodies `craft.simulate`'s parameters name: a body, a part's bodies, or the selection.
+    fn targets(app: &SolveApp, p: &solidcraft_engine::schema::craft_link::CraftSimulateParams) -> Result<Vec<String>, String> {
+        let world = crate::open_meshing::session_world(&app.session);
+        let exists = |n: &String| world.body(n).is_some() && !app.session.body_removed_later(n);
+        let names = if let Some(body) = &p.body {
+            if !exists(body) {
+                return Err(format!("the design has no body `{body}`"));
+            }
+            vec![body.clone()]
+        } else if let Some(part) = p.component {
+            if !app.session.doc.parts.contains_key(&part) && part != 0 {
+                return Err(format!("the design has no part {part}"));
+            }
+            crate::context_menu::component_bodies(app, part)
+        } else {
+            let mut names: Vec<String> = Vec::new();
+            for sel in app.session.selected_items().unwrap_or_default() {
+                let name = match sel {
+                    Sel::Body { name } => name,
+                    Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => body,
+                    _ => continue,
+                };
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            if names.is_empty()
+                && let Some(part) = crate::dialogs_part_size::selected_component(app)
+            {
+                names = crate::context_menu::component_bodies(app, part);
+            }
+            names
+        };
+        let names: Vec<String> = names.into_iter().filter(exists).collect();
+        if names.is_empty() {
+            return Err(tr!("ui.craft_link.nothing").to_owned());
+        }
+        Ok(names)
+    }
+
+    /// The design's permanent id, made (one undo step) the first time a body of it is sent.
+    fn ensure_id(app: &mut SolveApp) -> Result<String, String> {
+        if let Some(id) = design_id(&app.session) {
+            return Ok(id);
+        }
+        let seed = || solidcraft_engine::doc::ids::IdSource::from_entropy().seed();
+        let id = format!("{:016x}{:016x}", seed(), seed());
+        let mut value = app.session.doc.metadata.get(META_KEY).filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+        value["design_id"] = json!(id);
+        app.run("document.metadata.set", json!({"key": META_KEY, "value": value}))?;
+        Ok(id)
+    }
+
+    pub(crate) fn send(app: &mut SolveApp, params: &Value, ask: bool) -> Result<Value, String> {
+        let p: solidcraft_engine::schema::craft_link::CraftSimulateParams =
+            serde_json::from_value(if params.is_null() { json!({}) } else { params.clone() }).map_err(|e| format!("craft.simulate: {e}"))?;
+        let names = targets(app, &p)?;
+        let world = crate::open_meshing::session_world(&app.session);
+        let ids: Vec<BodyId> = names.iter().map(|n| BodyId { name: n.clone(), feature: world.body(n).map(|b| b.feature) }).collect();
+        // Gathered before the id is made: a body that cannot be sent leaves the design as it was.
+        gather(&app.session, &ids)?;
+        let id = ensure_id(app)?;
+        let (bodies, aliases, hash) = gather(&app.session, &ids)?;
+        let faces = bodies.iter().map(|b| b.faces.len()).sum::<usize>();
+        let link = link_for(app, &app.session, &id, ids.clone(), hash);
+        let (same, empty) = sim_ref(app).map_or((false, true), |s| (linked_to(s, &id, &ids), empty(s)));
+        let model = if same { "keep" } else { "new" };
+        let out = Outgoing { bodies, aliases, link, model };
+        let reply = json!({
+            "body": names[0],
+            "bodies": names,
+            "faces": faces,
+            "design_id": id,
+            "model": if same { "kept" } else { "new" },
+        });
+        if !same && !empty && !p.replace.unwrap_or(false) {
+            if !ask {
+                return Err(tr!("ui.craft_link.replace_refused").to_owned());
+            }
+            crate::workspace::enter(app, "simulate")?;
+            app.craft_workspaces.link.asking = Some(out);
+            return Ok(reply);
+        }
+        crate::workspace::enter(app, "simulate")?;
+        let state = &mut app.craft_workspaces.link;
+        state.asking = None;
+        state.outbox = Some(out);
+        state.checked = None;
+        Ok(reply)
+    }
+
+    /// Hand `out` to FieldCraft: a new study first when it replaces one.
+    fn deliver(sim: &mut ModelApp, state: &mut State, out: Outgoing) -> Result<Value, String> {
+        if out.model == "new" && !empty(sim) {
+            sim.run("file.new", json!({}))?;
+        }
+        let remesh = if out.model == "keep" { sim.mesh_history() } else { Vec::new() };
+        let design = linked_design(&out.link.design, out.bodies).map_err(|e| e.to_string())?;
+        sim.session.link_inbox = Some(Arc::new(Delivery { design, aliases: out.aliases, link: out.link }));
+        let reply = sim.run("geometry.link", json!({"model": out.model}));
+        sim.session.link_inbox = None;
+        let reply = reply?;
+        state.remesh = remesh.into();
+        state.changed = false;
+        state.last = Some(taken(&reply));
+        Ok(reply)
+    }
+
+    fn taken(reply: &Value) -> Taken {
+        let mut t = Taken { reply: reply.clone(), ..Taken::default() };
+        for o in reply["outcomes"].as_array().into_iter().flatten() {
+            let outcome = o["outcome"].as_str().unwrap_or_default().to_owned();
+            *t.counts.entry(outcome.clone()).or_default() += 1;
+            if matches!(outcome.as_str(), "split" | "geometry" | "merged") {
+                let now = o["now"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+                t.check.push((o["owner"].as_str().unwrap_or_default().to_owned(), o["face"].as_str().unwrap_or_default().to_owned(), outcome, now));
+            }
+        }
+        t
+    }
+
+    /// Hand the linked bodies over again from the design, as it is now.
+    fn update(app: &mut SolveApp) -> Result<(), String> {
+        let Some(link) = sim_ref(app).and_then(|s| s.session.sources.link.clone()) else { return Ok(()) };
+        let Some(tab) = source(app, &link.source_id) else {
+            return Err(tr!("ui.craft_link.not_open", design = &link.design));
+        };
+        let session = crate::documents::open_sessions(app)[tab];
+        let (bodies, aliases, hash) = gather(session, &link.bodies)?;
+        let out = Outgoing { bodies, aliases, link: link_for(app, session, &link.source_id, link.bodies.clone(), hash), model: "keep" };
+        app.craft_workspaces.link.outbox = Some(out);
+        app.craft_workspaces.link.checked = None;
+        Ok(())
+    }
+
+    /// Each Simulate frame, before FieldCraft draws: hand bodies over, compare the linked
+    /// bodies with the design, link a reopened study again, update automatically, and remesh.
+    pub(crate) fn tick(app: &mut SolveApp) {
+        if let Some(out) = app.craft_workspaces.link.outbox.take() {
+            let cw = &mut app.craft_workspaces;
+            match cw.hosts.simulate_app() {
+                Some(sim) => {
+                    if let Err(why) = deliver(sim, &mut cw.link, out) {
+                        sim.set_status(why.clone(), true);
+                        cw.link.last = Some(Taken { error: Some(why), ..Taken::default() });
+                    }
+                }
+                // Simulate is made on its first frame: hand over on the next.
+                None => cw.link.outbox = Some(out),
+            }
+        }
+        let Some(link) = sim_ref(app).and_then(|s| s.session.sources.link.clone()) else {
+            let state = &mut app.craft_workspaces.link;
+            (state.changed, state.source_open, state.gone, state.checked) = (false, false, None, None);
+            return;
+        };
+        let tab = source(app, &link.source_id);
+        app.craft_workspaces.link.source_open = tab.is_some();
+        let Some(tab) = tab else { return };
+        let session = crate::documents::open_sessions(app)[tab];
+        let key = (session.document_id.clone(), session.revision);
+        let linked = sim_ref(app).is_some_and(|s| s.session.design.is_some());
+        if app.craft_workspaces.link.checked.as_ref() != Some(&key) {
+            let (changed, gone) = match gather(session, &link.bodies) {
+                Ok((_, _, hash)) => (hash != link.hash, None),
+                Err(why) => (true, Some(why)),
+            };
+            let state = &mut app.craft_workspaces.link;
+            (state.changed, state.gone, state.checked) = (changed || !linked, gone, Some(key));
+        }
+        if !linked {
+            // A study opened again has the link but no geometry yet.
+            app.craft_workspaces.link.changed = true;
+        }
+        let state = &app.craft_workspaces.link;
+        let idle = sim_ref(app).is_some_and(|s| s.busy().is_none());
+        let auto = sim_ref(app).is_some_and(ModelApp::link_auto_update);
+        // A study opened again (no geometry yet) links again by itself; a changed design waits
+        // for Update unless the setting says otherwise. Never while FieldCraft meshes or solves.
+        if state.changed && state.gone.is_none() && idle && (auto || !linked) && state.outbox.is_none() {
+            if let Err(why) = update(app) {
+                app.craft_workspaces.link.last = Some(Taken { error: Some(why), ..Taken::default() });
+            }
+            return;
+        }
+        let cw = &mut app.craft_workspaces;
+        if let Some(sim) = cw.hosts.simulate_app()
+            && sim.busy().is_none()
+            && let Some((command, params)) = cw.link.remesh.pop_front()
+            && let Err(why) = sim.start_job(&command, params)
+        {
+            sim.set_status(format!("{command}: {why}"), true);
+            cw.link.remesh.clear();
+        }
+    }
+
+    /// The badge on body `body`'s browser row: a live study takes it (a warning badge once the
+    /// design changed since).
+    pub(crate) fn badge(app: &SolveApp, body: &str) -> Option<crate::ui_kit::IconBadge<'static>> {
+        let link = sim_ref(app)?.session.sources.link.as_ref()?;
+        if design_id(&app.session).as_deref() != Some(link.source_id.as_str()) || !link.bodies.iter().any(|b| b.name == body) {
+            return None;
+        }
+        let t = solidcraft_theme::Tokens::get();
+        let changed = app.craft_workspaces.link.changed;
+        let (fill, ink) = if changed { (t.warning, t.on_accent) } else { (t.selected_bg, t.accent) };
+        Some(crate::ui_kit::IconBadge { glyph: "curvature_map", fill, ink, outlined: false })
+    }
+
+    /// What the strip's buttons asked for.
+    enum Action {
+        Replace,
+        Cancel,
+        Update,
+        Auto(bool),
+        ShowInDesign,
+        OpenDesign(String),
+        Repick(usize),
+        Remove(usize),
+    }
+
+    /// The strip above FieldCraft in Simulate: the link's state and its buttons. Returns the
+    /// rest of `ui`'s rect, for FieldCraft.
+    pub(crate) fn strip(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Rect {
+        let full = ui.max_rect();
+        let asking = app.craft_workspaces.link.asking.as_ref().map(|o| (o.link.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>().join(", "), o.link.design.clone()));
+        let link = sim_ref(app).and_then(|s| s.session.sources.link.clone());
+        if asking.is_none() && link.is_none() {
+            return full;
+        }
+        let broken: Vec<Broken> = sim_ref(app).map(|s| broken(&s.session)).unwrap_or_default();
+        let busy = sim_ref(app).and_then(ModelApp::busy).map(str::to_owned);
+        let auto = sim_ref(app).is_some_and(ModelApp::link_auto_update);
+        let state = &app.craft_workspaces.link;
+        let t = solidcraft_theme::Tokens::get();
+        let mut action = None;
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("craft_link_strip").max_rect(full));
+        let frame = egui::Frame::new().fill(t.panel).inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_6 as i8));
+        let shown = frame.show(&mut child, |ui| {
+            ui.set_width(full.width() - 2.0 * t.space_12);
+            if let Some((bodies, design)) = &asking {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(tr!("ui.craft_link.replace_ask", bodies = bodies, design = design)).color(t.text));
+                    if published(crate::ui_kit::button(ui, tr!("ui.craft_link.replace"), crate::ui_kit::Button::Primary), "replace").clicked() {
+                        action = Some(Action::Replace);
+                    }
+                    if crate::ui_kit::button(ui, tr!("ui.craft_link.cancel"), crate::ui_kit::Button::Normal).clicked() {
+                        action = Some(Action::Cancel);
+                    }
+                });
+            }
+            let Some(link) = &link else { return };
+            let bodies = link.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ");
+            ui.horizontal(|ui| {
+                let (icon, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                crate::icons::paint_icon(ui.painter(), icon, "link", 1.0);
+                ui.label(egui::RichText::new(tr!("ui.craft_link.linked", bodies = &bodies, design = &link.design)).color(t.text));
+                if !state.source_open {
+                    ui.label(egui::RichText::new(tr!("ui.craft_link.not_open", design = &link.design)).color(t.warning));
+                    if let Some(path) = &link.path
+                        && crate::ui_kit::button(ui, tr!("ui.craft_link.open_design"), crate::ui_kit::Button::Normal).clicked()
+                    {
+                        action = Some(Action::OpenDesign(path.clone()));
+                    }
+                } else if let Some(gone) = &state.gone {
+                    ui.label(egui::RichText::new(gone).color(t.error));
+                } else if state.changed {
+                    let text = if busy.is_some() { tr!("ui.craft_link.changed_busy") } else { tr!("ui.craft_link.changed") };
+                    ui.label(egui::RichText::new(text).color(t.warning).strong());
+                    let can = busy.is_none();
+                    if published(crate::ui_kit::button(ui, tr!("ui.craft_link.update"), crate::ui_kit::Button::Enabled(can)), "update").clicked() && can {
+                        action = Some(Action::Update);
+                    }
+                }
+                let mut on = auto;
+                if ui.checkbox(&mut on, tr!("ui.craft_link.auto")).changed() {
+                    action = Some(Action::Auto(on));
+                }
+                if state.source_open
+                    && published(crate::ui_kit::button(ui, tr!("ui.craft_link.show_in_design"), crate::ui_kit::Button::Normal), "show_in_design").clicked()
+                {
+                    action = Some(Action::ShowInDesign);
+                }
+            });
+            if let Some(error) = state.last.as_ref().and_then(|l| l.error.as_ref()) {
+                ui.label(egui::RichText::new(error).color(t.error));
+            }
+            if !broken.is_empty() {
+                ui.label(egui::RichText::new(tr!("ui.craft_link.broken_title")).color(t.error).strong());
+            }
+            for (i, b) in broken.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(b.message()).color(t.error));
+                    if b.set.is_some()
+                        && published(crate::ui_kit::button(ui, tr!("ui.craft_link.repick"), crate::ui_kit::Button::Normal), &format!("repick:{i}")).clicked()
+                    {
+                        action = Some(Action::Repick(i));
+                    }
+                    if published(crate::ui_kit::button(ui, tr!("ui.craft_link.remove"), crate::ui_kit::Button::DangerOutlined), &format!("remove:{i}")).clicked() {
+                        action = Some(Action::Remove(i));
+                    }
+                });
+            }
+            for (owner, face, outcome, now) in state.last.iter().flat_map(|l| l.check.iter()) {
+                let text = match outcome.as_str() {
+                    "split" => tr!("ui.craft_link.check_split", owner = owner, face = face, now = &now.join(", ")),
+                    "merged" => tr!("ui.craft_link.check_merged", owner = owner, face = face, now = &now.join(", ")),
+                    _ => tr!("ui.craft_link.check_geometry", owner = owner, face = face, now = &now.join(", ")),
+                };
+                ui.label(egui::RichText::new(text).color(t.warning));
+            }
+        });
+        let used = shown.response.rect;
+        crate::scenario::publish_rect("craft_link:strip", used);
+        if let Some(action) = action {
+            run(app, action, &broken);
+        }
+        egui::Rect::from_min_max(egui::pos2(full.left(), used.bottom().min(full.bottom())), full.max)
+    }
+
+    /// `response`, its rect published as `craft_link:<name>` for scripts and agents to click.
+    fn published(response: egui::Response, name: &str) -> egui::Response {
+        crate::scenario::publish_rect(&format!("craft_link:{name}"), response.rect);
+        response
+    }
+
+    /// `simulate.execute {command, params?}` (the control channel, so scripts and agents reach
+    /// Simulate as they reach Design): a FieldCraft command on Simulate's study, or `link.status`:
+    /// the link, whether the design changed, and the broken picks.
+    pub(crate) fn execute(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
+        let command = p.get("command").and_then(Value::as_str).ok_or("simulate.execute takes command: a FieldCraft command id")?.to_owned();
+        let params = p.get("params").cloned().unwrap_or_else(|| json!({}));
+        if command == "link.status" {
+            let state = &app.craft_workspaces.link;
+            let (changed, source_open, gone) = (state.changed, state.source_open, state.gone.clone());
+            let last = state.last.as_ref().map(|l| l.reply.clone());
+            let s = sim_ref(app).ok_or_else(|| tr!("ui.craft_link.no_link").to_owned())?;
+            return Ok(json!({
+                "link": s.session.sources.link,
+                "changed": changed,
+                "source_open": source_open,
+                "gone": gone,
+                "busy": s.busy(),
+                "broken": broken(&s.session).iter().map(Broken::json).collect::<Vec<_>>(),
+                "last": last,
+                // The strip's buttons as last drawn, by name: their centres, to click.
+                "buttons": crate::scenario::rects("craft_link:")
+                    .into_iter()
+                    .map(|(name, r)| (name, json!([r.center().x, r.center().y])))
+                    .collect::<serde_json::Map<_, _>>(),
+            }));
+        }
+        let sim = sim(app).ok_or("Simulate isn't made yet: show the Simulate workspace first")?;
+        sim.run(&command, params)
+    }
+
+    fn run(app: &mut SolveApp, action: Action, broken: &[Broken]) {
+        let result = match action {
+            Action::Replace => {
+                let state = &mut app.craft_workspaces.link;
+                if let Some(mut out) = state.asking.take() {
+                    out.model = "new";
+                    state.outbox = Some(out);
+                    state.checked = None;
+                }
+                Ok(())
+            }
+            Action::Cancel => {
+                app.craft_workspaces.link.asking = None;
+                Ok(())
+            }
+            Action::Update => update(app),
+            Action::Auto(on) => {
+                if let Some(sim) = sim(app) {
+                    sim.set_link_auto_update(on);
+                }
+                Ok(())
+            }
+            Action::ShowInDesign => show_in_design(app),
+            Action::OpenDesign(path) => {
+                app.open_path_async(&path);
+                Ok(())
+            }
+            Action::Repick(i) => broken.get(i).map_or(Ok(()), |b| repick(app, b)),
+            Action::Remove(i) => broken.get(i).map_or(Ok(()), |b| remove(app, b)),
+        };
+        if let Err(why) = result {
+            app.craft_workspaces.link.last = Some(Taken { error: Some(why), ..Taken::default() });
+        }
+    }
+
+    /// Show the linked bodies in Design: the design's tab, the bodies selected.
+    fn show_in_design(app: &mut SolveApp) -> Result<(), String> {
+        let link = sim_ref(app).and_then(|s| s.session.sources.link.clone()).ok_or_else(|| tr!("ui.craft_link.no_link").to_owned())?;
+        let tab = source(app, &link.source_id).ok_or_else(|| tr!("ui.craft_link.not_open", design = &link.design))?;
+        let document = crate::documents::open_sessions(app)[tab].document_id.clone();
+        crate::workspace::enter(app, "design")?;
+        if app.session.document_id != document {
+            app.run("document.activate", json!({"document_id": document}))?;
+        }
+        let world = crate::open_meshing::session_world(&app.session);
+        let items: Vec<Value> =
+            link.bodies.iter().filter_map(|id| find(&world, id)).map(|b| json!({"type": "body", "name": b.name})).collect();
+        app.run("select.set", json!({"items": items}))?;
+        Ok(())
+    }
+
+    /// The set `b` names its face in, as `model.set.edit` takes it, with `geometry` in place of
+    /// its members.
+    fn set_with(sim: &ModelApp, name: &str, geometry: Vec<GeometryRef>) -> Result<Value, String> {
+        let set = sim.session.model.sets().get(name).ok_or_else(|| format!("no set `{name}`"))?;
+        let mut set = set.clone();
+        set.geometry = geometry;
+        let mut v = serde_json::to_value(&set).map_err(|e| e.to_string())?;
+        v["name"] = json!(name);
+        Ok(v)
+    }
+
+    /// Put the faces picked in FieldCraft's view in place of `b`'s missing face.
+    fn repick(app: &mut SolveApp, b: &Broken) -> Result<(), String> {
+        let sim = sim(app).ok_or_else(|| tr!("ui.craft_link.no_link").to_owned())?;
+        let set = b.set.clone().ok_or_else(|| tr!("ui.craft_link.repick_no_set").to_owned())?;
+        let picked: Vec<GeometryRef> = sim
+            .pick
+            .selection
+            .items()
+            .iter()
+            .filter_map(|i| match i {
+                blueprint_crafts::sim::selection::Item::Geometry(g) if matches!(g.entity, Entity::Face(_)) => Some(g.clone()),
+                _ => None,
+            })
+            .collect();
+        if picked.is_empty() {
+            return Err(tr!("ui.craft_link.repick_nothing").to_owned());
+        }
+        let mut geometry: Vec<GeometryRef> = sim.session.model.sets().get(&set).map(|s| s.geometry.clone()).unwrap_or_default();
+        geometry.retain(|g| *g != b.reference);
+        for g in picked {
+            if !geometry.contains(&g) {
+                geometry.push(g);
+            }
+        }
+        let params = set_with(sim, &set, geometry)?;
+        sim.run("model.set.edit", params)?;
+        Ok(())
+    }
+
+    /// Take `b`'s missing face out of its set; a set it was all of goes, with the loads and
+    /// boundary conditions on it.
+    fn remove(app: &mut SolveApp, b: &Broken) -> Result<(), String> {
+        let sim = sim(app).ok_or_else(|| tr!("ui.craft_link.no_link").to_owned())?;
+        let Some(set) = b.set.clone() else {
+            return Err(tr!("ui.craft_link.remove_no_set", owner = &b.owner));
+        };
+        let mut geometry: Vec<GeometryRef> = sim.session.model.sets().get(&set).map(|s| s.geometry.clone()).unwrap_or_default();
+        geometry.retain(|g| *g != b.reference);
+        let others = sim.session.model.sets().get(&set).is_some_and(|s| !s.nodes.is_empty() || !s.elements.is_empty() || !s.faces.is_empty());
+        if !geometry.is_empty() || others {
+            let params = set_with(sim, &set, geometry)?;
+            sim.run("model.set.edit", params)?;
+            return Ok(());
+        }
+        for user in &b.users {
+            let (command, name) = if let Some(n) = quoted(user, "load ") {
+                ("model.load.delete", n)
+            } else if let Some(n) = quoted(user, "boundary condition ") {
+                ("model.boundary_condition.delete", n)
+            } else {
+                return Err(tr!("ui.craft_link.remove_used", owner = &b.owner, user = user));
+            };
+            sim.run(command, json!({"name": name}))?;
+        }
+        sim.run("model.set.delete", json!({"name": set}))?;
+        Ok(())
+    }
+
+    /// `name` of `` kind`name` ``.
+    fn quoted<'a>(text: &'a str, kind: &str) -> Option<&'a str> {
+        text.strip_prefix(kind)?.strip_prefix('`')?.strip_suffix('`')
+    }
+}
+
+#[cfg(test)]
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+#[path = "craft_link_tests.rs"]
+mod tests;

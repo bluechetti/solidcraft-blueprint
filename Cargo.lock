@@ -900,6 +900,10 @@ version = "0.54.0"
 dependencies = [
  "camcraft-ui",
  "dutchman-solidcraft",
+ "fieldcraft-engine",
+ "fieldcraft-geometry",
+ "fieldcraft-io",
+ "fieldcraft-model",
  "fieldcraft-ui-egui",
  "pcbcraft-app",
 ]

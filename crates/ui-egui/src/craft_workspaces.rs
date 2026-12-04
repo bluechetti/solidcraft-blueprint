@@ -98,7 +98,9 @@ pub(crate) struct State {
     stopped: [Option<String>; 3],
     look: HostLook,
     #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
-    hosts: hosts::Hosts,
+    pub(crate) hosts: hosts::Hosts,
+    /// The live link from Design to Simulate (`crate::craft_link`).
+    pub(crate) link: crate::craft_link::State,
 }
 
 /// The Craft's workspace shown, if one is.
@@ -312,9 +314,33 @@ fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     retry(app, craft);
                 }
             }
-            None => draw(app, ui, craft),
+            None => match link_strip(app, ui, craft) {
+                // Simulate under the live link's strip (`crate::craft_link`).
+                Some(rest) if rest != ui.max_rect() => {
+                    let mut below = ui.new_child(egui::UiBuilder::new().id_salt("craft_workspace_below_link").max_rect(rest));
+                    below.set_clip_rect(ui.clip_rect().intersect(rest));
+                    draw(app, &mut below, craft);
+                }
+                _ => draw(app, ui, craft),
+            },
         },
     }
+}
+
+/// Simulate's live link to the design: hand bodies over, follow the design, and draw its strip
+/// at the top of `ui`. Returns the rest of the rect, for the Craft.
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+fn link_strip(app: &mut SolveApp, ui: &mut egui::Ui, craft: Craft) -> Option<egui::Rect> {
+    if craft != Craft::Simulate {
+        return None;
+    }
+    crate::craft_link::tick(app);
+    Some(crate::craft_link::strip(app, ui))
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+fn link_strip(_app: &mut SolveApp, _ui: &mut egui::Ui, _craft: Craft) -> Option<egui::Rect> {
+    None
 }
 
 /// Why `craft` could not be made in this window, until it is tried again.
@@ -527,11 +553,11 @@ impl Kept {
 
 /// The Crafts themselves, made on first draw.
 #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
-mod hosts {
+pub(crate) mod hosts {
     use super::Craft;
 
     #[derive(Default)]
-    pub(super) struct Hosts {
+    pub(crate) struct Hosts {
         electronics: Option<Box<Electronics>>,
         simulate: Option<Box<Simulate>>,
         manufacture: Option<Box<Manufacture>>,
@@ -612,7 +638,16 @@ mod hosts {
 
         #[cfg(test)]
         pub(super) fn simulate(&mut self) -> Option<&mut blueprint_crafts::sim::ModelApp> {
+            self.simulate_app()
+        }
+
+        /// FieldCraft's app, once Simulate was shown: the live link hands it bodies.
+        pub(crate) fn simulate_app(&mut self) -> Option<&mut blueprint_crafts::sim::ModelApp> {
             self.simulate.as_mut().map(|s| &mut s.app)
+        }
+
+        pub(crate) fn simulate_ref(&self) -> Option<&blueprint_crafts::sim::ModelApp> {
+            self.simulate.as_ref().map(|s| &s.app)
         }
 
         /// Open the file chooser a Craft asked for in its frame, with SolidCraft's services.

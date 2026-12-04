@@ -3889,6 +3889,11 @@ fn entry_row(
             emphasis,
             status: e.defect.as_ref().map(|_| Status::Warning),
             status_tip: e.defect.as_ref(),
+            // BluePrint Edition: a live study in Simulate takes this body.
+            icon_badge: match &e.sel {
+                Some(Sel::Body { name }) if folder == "bodies" => crate::craft_link::badge(app, name),
+                _ => None,
+            },
             ..Default::default()
         },
     );

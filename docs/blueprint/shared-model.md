@@ -1,0 +1,159 @@
+# The shared model: Design to Simulate (and next, Manufacture and Electronics)
+
+Status: built for Simulate (FieldCraft) in BluePrint Edition. Manufacture (CamCraft) and
+Electronics (PCBCraft) follow the same shape.
+
+RFC 0001 (`docs/rfcs/0001-craft-bridge.md`) plans a bridge between separate apps through an
+exchange file. BluePrint Edition runs the Crafts in SolidCraft's own process, on the same kernel
+crates (the workspace's `[patch]` points them at `crates/kernel`), so the bridge doesn't need a
+file. The design's evaluated B-rep is handed over in memory. The rest of the RFC still applies:
+permanent ids, a link record, change detection by content hash, and the §4 re-resolution outcomes.
+
+## Data flow
+
+```
+SolidCraft Design                                   FieldCraft (Simulate workspace)
+-----------------                                   -------------------------------
+browser body/part  --"Simulate"-->  craft.simulate
+                                   (crates/ui-egui/src/craft_link.rs)
+  ModelBody { body: kernel::Body, feature }  --+
+  naming::face_names / face_name_exact /       |  Outgoing { bodies, aliases, DesignLink }
+          face_aliases (per B-rep face)        |
+  doc.metadata["org.solidcraft.blueprint"]     |
+          .design_id                           v
+                                   next Simulate frame:
+                                   session.link_inbox = Delivery
+                                   run("geometry.link", {model: keep|new})
+                                       linked_design()   (fieldcraft-geometry/linked.rs)
+                                       re-resolve picks  (fieldcraft-engine/cmd/link.rs)
+                                       sources.link = DesignLink   (saved in the study)
+                                   remesh with FieldCraft's mesher (mesh_history())
+```
+
+Nothing is written to disk to hand bodies over. The B-rep is cloned, which shares its geometry.
+FieldCraft tessellates and meshes it with its own mesher, just as it does a design it opens from a
+file.
+
+## Ids
+
+| What | Id | Where it lives |
+|---|---|---|
+| Design | `design_id`: 16 random bytes in hex, made on the first send | the design's metadata, key `org.solidcraft.blueprint` (`{"design_id": …}`), saved in the `.sc`. One undo step, `document.metadata.set` |
+| Body | name, plus the feature that made it (`ModelBody.feature`) | `DesignLink.bodies[]` |
+| Face | SolidCraft's persistent face name (`F12:top`, `F12:side#2`), with `exact` and aliases | FieldCraft `GeometryRef { body, entity: Face(name) }` in sets |
+| Revision | `Session::revision` of the design when taken (opaque) | `DesignLink.revision` |
+| Content | SHA-256 of each linked body's native encoding and its face names, in order | `DesignLink.hash` |
+| Path | the design file's path when taken, a hint only | `DesignLink.path` |
+
+The study's link (`fieldcraft-io` `link::DesignLink`) is saved in the study's `geometry.link`
+field. A linked study keeps no design file (`geometry.design` is empty): its geometry comes from
+the link.
+
+A body renamed in Design is found by its feature. The study keeps its own name for it, so its
+picks still resolve.
+
+## Update trigger
+
+1. Whenever the source design's revision changes and Simulate is shown, the linked bodies' hash
+   is computed again. A different hash means the design changed. Edits to other bodies, metadata,
+   view or selection leave the hash alone.
+2. When it changes, Simulate shows **Design changed: update geometry** with an **Update** button.
+   With FieldCraft's setting *Update automatically* (`Prefs.link_auto_update`) on, the update
+   runs by itself.
+3. An update never starts while FieldCraft is busy (meshing or solving: `ModelApp::busy()`). It
+   waits until the job ends. A solve started after the design changed still runs on the geometry
+   it has, and the banner stays up.
+4. When the study is opened again (from a file, or after Simulate was closed), it is linked again
+   as soon as the design with that `design_id` is open in any tab. If no open tab has it, the
+   strip says so and offers **Open design** at the path hint.
+
+## Re-resolution (RFC 0001 §4)
+
+`geometry.link` with `model: keep` resolves each face reference the model has on a linked body,
+in this order:
+
+| Outcome | Test | What happens |
+|---|---|---|
+| exact | the name is a face of the body, and its `exact` flag is set | the pick stays |
+| by geometry | the name is there but `exact: false` (SolidCraft named it from geometry), or `names::reconcile` found it where the mesh lies | the pick stays, flagged *check this* |
+| split | no face has the name, but pieces do (`strip_piece(piece) == name`) | sets take every piece, flagged |
+| merged | no face has the name, but a face lists it as an alias, or the name is a piece of a face that is whole again | the name moves to that face (`rename_entity`), noted |
+| missing | none of the above | the reference stays in its set. The load or BC is **broken** |
+
+Broken picks:
+- They are never dropped. The set keeps the reference.
+- `cmd::link::broken()` lists each one: the definitions acting through it (loads, BCs), the face
+  and body, and where the face was (its area centroid in mm when last taken, kept in
+  `DesignLink.places`).
+- `Session::execute` refuses every `solve.*` command while any are broken, and the message names
+  each one.
+- The strip lists them with **Re-pick** (replace the face with the faces picked in FieldCraft's
+  view) and **Remove** (drop the face from the set, or delete the load or BC when the face was all
+  it had).
+
+Re-mesh: after an update that kept the model, the meshing commands that made the old mesh
+(`ModelApp::mesh_history()`) run again with FieldCraft's own mesher, one background job at a time.
+
+## UI states (the strip above FieldCraft in Simulate)
+
+| State | Shown |
+|---|---|
+| no link | nothing (FieldCraft as it was) |
+| replace? | "FieldCraft has a study open. Replace it with `Body` from `Design`?" **Replace** / **Cancel** |
+| linked, current | link icon, "Linked to `Body` in `Design`", *Update automatically*, **Show in Design** |
+| changed | as above, plus "Design changed: update geometry" and **Update** |
+| updating while busy | "Design changed: updates when meshing or the solve ends" |
+| design not open | "`Design` isn't open" **Open design** (path hint) |
+| broken | one row per broken pick: what, face, body, where it was; **Re-pick** **Remove** |
+| flagged | after an update, a row per split / by-geometry pick: "check this" |
+
+In Design, the browser badges each body row that has a live study (a warning badge once the
+design has changed since the study took it). **Show in Design** switches to Design, shows the
+design's tab and selects the bodies.
+
+## Extending to CamCraft, then PCBCraft
+
+The SolidCraft half is meant to be shared. Only the receiving end differs between Crafts.
+
+- `craft_link.rs` gathers an `Outgoing` (bodies, names, aliases, `DesignLink`) per Craft. The
+  design id, body ids, hash and change detection are the same for all three.
+- Each Craft implements the same contract: a `link_inbox` plus a `*.link` command that takes the
+  bodies, re-resolves by the §4 table, stores `DesignLink`, reports outcomes and broken picks,
+  and refuses its "run" step while picks are broken.
+- CamCraft (Manufacture): the run step is posting G-code. A broken pick keeps its old toolpath for
+  viewing and refuses to post (RFC §4). Toolpaths regenerate where FieldCraft re-meshes. CamCraft
+  has no embedded command layer yet (its UI doesn't build against ui-kit v0.54), so this waits on
+  that.
+- PCBCraft (Electronics): two directions. The enclosure outline and mount points go Design to
+  PCB the same way (sketch-level names instead of faces). The board comes back PCB to Design as a
+  linked body, the way Insert Design links are made.
+- `DesignLink.app` names the source app, so a link from another app can be added later.
+
+## Decisions
+
+1. **In memory, not an exchange file.** Everything runs in one process on one kernel, so the
+   B-rep is handed over as is. RFC 0001's `.craftx` is still for separate apps.
+2. **The permanent id is in the design's metadata.** Paths move, and `Session::document_id` lasts
+   one session only. The first send writes the id, which is an undo step and makes the design
+   dirty. Save As keeps the id, so a copy would link too. "Save as copy gets a new id" is a
+   follow-up.
+3. **Asking before replacing, not adding.** FieldCraft holds one design per study. Sending
+   another body while a non-empty study is open asks to replace it (a programmatic call needs
+   `replace: true`). Sending the same linked body again updates it. Multi-body studies come from
+   sending a part (component): its bodies go together.
+4. **One live study per body.** It's the study open in Simulate. A saved study is linked again
+   when it is opened.
+5. **"Changed" means the content hash changed, not the revision.** Edits elsewhere in the design
+   don't ask for an update.
+6. **Updates never run mid-job.** Auto-update waits for `busy()` to clear. A solve already
+   running finishes on the old geometry.
+7. **Missing picks block solves in the engine, not the UI.** The refusal is in
+   `Session::execute`, so scripts, MCP and the journal all meet it. It applies only to studies
+   with a link, so standalone FieldCraft is unchanged.
+8. **A linked study has no feature graph or defeaturing.** The design stays SolidCraft's.
+   `history` is `None` for linked bodies.
+9. **The link format is additive.** `geometry.link` is written only for linked studies. FieldCraft
+   builds older than this one refuse to open a linked study (`deny_unknown_fields`) rather than
+   lose its link.
+10. **`geometry.link` isn't in FieldCraft's catalogue.** It needs a host to hand bodies over, so
+    it's listed as unlisted. It is still a journalled, undoable command.

@@ -297,6 +297,7 @@ impl Session {
         let geometry = Geometry {
             design: self.sources.design.as_ref().map(stored).transpose()?,
             meshes: self.sources.meshes.iter().map(stored).collect::<fieldcraft_io::Result<_>>()?,
+            link: self.sources.link.clone(),
         };
         let copies = if keep.geometry { self.geometry_copies()? } else { Vec::new() };
         let external_view = match (external, self.external_view.as_ref()) {
@@ -363,7 +364,8 @@ impl Session {
                 fieldcraft_model::Model::default()
             }
         };
-        let mut sources = Geometry::default();
+        // A linked study keeps its link; its geometry comes from the design open in SolidCraft.
+        let mut sources = Geometry { link: file.geometry.link.clone(), ..Geometry::default() };
         let mut design: Option<Arc<Design>> = None;
         // A packed file's copies of its geometry files, used where a file is missing.
         let embedded: BTreeMap<String, Arc<Vec<u8>>> = file.embedded.into_iter().map(|(sha, b)| (sha, Arc::new(b))).collect();

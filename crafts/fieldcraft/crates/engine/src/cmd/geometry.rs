@@ -155,11 +155,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// How the model's geometry references fit a design about to become the geometry.
-struct Fit {
+pub(super) struct Fit {
     /// Whether the design (or an imported surface) has a body the model refers to; for a model
     /// that refers to none, whether it is empty or its previous design shares a body with this
     /// one. `false` means the model is of another part.
-    related: bool,
+    pub(super) related: bool,
     /// Bodies the mesh is tagged with that neither the design nor a surface has.
     mesh_bodies: Vec<String>,
     /// Sets naming a body or a face that is not there.
@@ -169,7 +169,7 @@ struct Fit {
 }
 
 /// The `stale` object of geometry.open and file.open: what of the model the design does not have.
-fn stale_json(fit: &Fit, names: &super::names::Report) -> Value {
+pub(super) fn stale_json(fit: &Fit, names: &super::names::Report) -> Value {
     json!({"mesh_bodies": fit.mesh_bodies, "sets": fit.sets, "seeds": fit.seeds, "references": names.json()["references"]})
 }
 
@@ -181,7 +181,7 @@ pub(super) fn opened_stale(s: &Session, names: &super::names::Report) -> Value {
     }
 }
 
-fn fit(s: &Session, design: &Design) -> Fit {
+pub(super) fn fit(s: &Session, design: &Design) -> Fit {
     let has = |body: &str| design.body(body).is_some() || s.surfaces.iter().any(|t| t.name == body);
     let resolves = |r: &GeometryRef| match (&r.entity, design.body(&r.body)) {
         (Entity::Face(face), Some(b)) => b.faces().iter().any(|f| &f.name == face),

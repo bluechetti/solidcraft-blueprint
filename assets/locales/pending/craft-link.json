@@ -1,0 +1,29 @@
+{
+  "en": {
+    "cmd.craft.simulate": "Simulate",
+    "ui.craft_link.nothing": "Select a body or part to send to Simulate",
+    "ui.craft_link.replace_refused": "Simulate has a study open on other geometry: pass replace: true to replace it with these bodies",
+    "ui.craft_link.replace_ask": "Simulate has a study open. Replace it with {bodies} from {design}? Its unsaved changes are lost.",
+    "ui.craft_link.replace": "Replace",
+    "ui.craft_link.cancel": "Cancel",
+    "ui.craft_link.linked": "Linked to {bodies} in {design}",
+    "ui.craft_link.not_open": "{design} isn't open: open it to update the geometry",
+    "ui.craft_link.open_design": "Open Design",
+    "ui.craft_link.changed": "Design changed: update geometry",
+    "ui.craft_link.changed_busy": "Design changed: the geometry updates when this job ends",
+    "ui.craft_link.update": "Update",
+    "ui.craft_link.auto": "Update automatically",
+    "ui.craft_link.show_in_design": "Show in Design",
+    "ui.craft_link.broken_title": "Faces the design no longer has. Solving waits until each is picked again or removed:",
+    "ui.craft_link.repick": "Re-pick from Selection",
+    "ui.craft_link.remove": "Remove",
+    "ui.craft_link.check_split": "Check this: {owner} named {face}, now split; it takes every piece ({now})",
+    "ui.craft_link.check_merged": "Check this: {owner} named {face}, now merged into {now}",
+    "ui.craft_link.check_geometry": "Check this: {owner} names {face}, found by geometry ({now})",
+    "ui.craft_link.no_link": "This study isn't linked to a design",
+    "ui.craft_link.repick_no_set": "Only a face in a set can be picked again here",
+    "ui.craft_link.repick_nothing": "Pick the faces to use in the view first",
+    "ui.craft_link.remove_no_set": "{owner} isn't a set: edit it to remove the face",
+    "ui.craft_link.remove_used": "{owner} is used by {user}: remove the face there"
+  }
+}
