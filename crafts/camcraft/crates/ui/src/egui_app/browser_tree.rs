@@ -64,6 +64,17 @@ pub(crate) enum Leaf {
     Entry(String),
 }
 
+/// An empty folder's placeholder row: `(no tools yet)`; drawn by a host, in its voice, a plain
+/// sentence (`No tools yet`).
+pub(super) fn placeholder(text: &str) -> String {
+    if super::shell::host_chrome() {
+        let mut chars = text.chars();
+        chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+    } else {
+        format!("({text})")
+    }
+}
+
 /// Append one tree row and its parallel leaf. `icon` is the bundled glyph
 /// for the row's subject, `None` for headers (and the setup radio).
 #[allow(clippy::too_many_arguments)]
@@ -187,7 +198,7 @@ pub(crate) fn browser_rows(state: &State) -> (Vec<painted::Row>, Vec<Leaf>) {
             .filter_map(|(name, e)| model::tool_of(&state.world, &e).map(|t| (name, t)))
             .collect();
         if tools.is_empty() {
-            push_row(&mut rows, &mut leaves, "(no tools yet)".into(), String::new(), painted::Kind::Section, None, false, true, 1, Leaf::Section);
+            push_row(&mut rows, &mut leaves, placeholder("no tools yet"), String::new(), painted::Kind::Section, None, false, true, 1, Leaf::Section);
         }
         for (name, tool) in tools {
             let suffix = format!("Ø{} {}", tool.diameter, kind_name(tool.kind));
@@ -230,7 +241,7 @@ fn setup_children(
     // Operations first - the core CAM workflow stays near the top.
     push_row(rows, leaves, "Operations".to_owned(), count(ops.len(), "operation"), painted::Kind::Section, Some(Icon::OpGroup), false, false, depth, Leaf::SetupOps(name.to_owned()));
     if ops.is_empty() {
-        push_row(rows, leaves, "(no operations yet)".into(), String::new(), painted::Kind::Section, None, false, true, depth + 1, Leaf::Section);
+        push_row(rows, leaves, placeholder("no operations yet"), String::new(), painted::Kind::Section, None, false, true, depth + 1, Leaf::Section);
     }
     for (key, entity) in &ops {
         if camcraft_app::program_entry::is_entry(w, entity) {

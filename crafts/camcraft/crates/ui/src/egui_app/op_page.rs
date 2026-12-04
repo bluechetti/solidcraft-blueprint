@@ -12,6 +12,7 @@
 //! material, strings or layouts consulted).
 
 use egui::{RichText, ScrollArea, Ui};
+use solidcraft_ui_kit::BackingTooltipExt as _;
 
 use camcraft_app::model;
 use camcraft_app::operation::{self, OpStatus};
@@ -40,6 +41,10 @@ const BAR_RESERVE: f32 = 120.0;
 /// nothing is selected (M9.1): the kind comes from the button you
 /// pressed, so this page points at the doors that press it.
 pub(super) fn no_operation_page(ui: &mut Ui) {
+    if super::shell::host_chrome() {
+        host_empty_page(ui);
+        return;
+    }
     ui.add_space(8.0);
     ui.heading("No operation selected");
     ui.add_space(4.0);
@@ -51,6 +56,23 @@ pub(super) fn no_operation_page(ui: &mut Ui) {
     list_row(ui, "3. Pick geometry, adjust parameters, then Generate and Simulate.");
     ui.add_space(8.0);
     ui.small("Tip: keep the Browser and Properties panes open while you work.");
+}
+
+/// The same empty page in the host's empty-state style (BluePrint Edition): a centred icon, a
+/// heading and one dim line on how to begin.
+fn host_empty_page(ui: &mut Ui) {
+    let t = solidcraft_theme::Tokens::get();
+    ui.add_space((ui.available_height() * 0.18).max(t.space_24));
+    ui.vertical_centered(|ui| {
+        ui.set_max_width((ui.available_width() - 2.0 * t.space_16).max(t.space_24));
+        let (icon, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+        solidcraft_ui_kit::icons::paint_ink(ui.painter(), icon, "cam", t.text_dim);
+        ui.add_space(t.space_12);
+        ui.label(RichText::new("No operation selected").size(t.font_heading).color(t.text).strong());
+        ui.add_space(t.space_8);
+        let line = "Select an operation in the Browser to edit it, or add one from the ribbon.";
+        ui.label(RichText::new(line).size(t.font_body).color(t.text_dim));
+    });
 }
 
 pub(super) fn operation_page(ui: &mut Ui, state: &mut State, name: &str, pal: &Tokens) {
@@ -279,7 +301,7 @@ fn needs_review_banner(ui: &mut Ui, state: &mut State, target: &str) {
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(warn, format!("Needs review: {}", notes.join("; ")));
             if button(ui, "Mark reviewed")
-                .on_hover_text("Clear the migration review warning so this operation can post")
+                .backing_on_hover_text("Clear the migration review warning so this operation can post")
                 .clicked()
             {
                 state.pending.push_back(CommandKind::MarkOperationReviewed(target.to_owned()));
@@ -304,7 +326,7 @@ fn actions(ui: &mut Ui, state: &mut State, target: &str, live: Option<&Operation
             Some(p) => {
                 let text = egui::RichText::new(&msg).color(inks.error).underline();
                 let r = super::error_text::error_rich(ui, text, &msg, true);
-                if r.on_hover_text(REFUSAL_LINK_HINT).clicked() {
+                if r.backing_on_hover_text(REFUSAL_LINK_HINT).clicked() {
                     crate::actions::frame_at(state, p);
                 }
             }

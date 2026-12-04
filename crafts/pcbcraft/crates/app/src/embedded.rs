@@ -247,6 +247,18 @@ impl PcbApp {
         pcbcraft_chrome::theme::is_dark()
     }
 
+    /// What PCBCraft's status bar says, for the host's status bar: each item's text and whether it
+    /// is an error, then the pointer's grid coordinates ([`crate::host_status`]).
+    pub fn host_status(&self) -> (Vec<(String, bool)>, Option<&str>) {
+        (self.host_notes.texts(), self.host_notes.pointer())
+    }
+
+    /// Whether the host's status bar is on and shows [`Self::host_status`]; otherwise PCBCraft
+    /// paints it along the canvas's bottom edge. Call before each frame.
+    pub fn set_host_status_bar(&mut self, shown: bool) {
+        self.host_notes.on_host_bar = shown;
+    }
+
     /// The project's revision: it moves with every edit.
     pub fn host_revision(&self) -> u64 {
         self.session.revision()

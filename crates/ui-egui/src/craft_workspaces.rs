@@ -110,6 +110,18 @@ pub(crate) fn active(app: &SolveApp) -> Option<Craft> {
     app.craft_workspaces.active
 }
 
+/// What Electronics' status says, while it is the workspace shown: the status bar shows it at its
+/// left end, where PCBCraft's own bar was (`crate::status_bar`).
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+pub(crate) fn electronics_status(app: &SolveApp) -> Option<(Vec<(String, bool)>, Option<String>)> {
+    (active(app) == Some(Craft::Electronics)).then(|| app.craft_workspaces.hosts.electronics_status()).flatten()
+}
+
+#[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
+pub(crate) fn electronics_status(_app: &SolveApp) -> Option<(Vec<(String, bool)>, Option<String>)> {
+    None
+}
+
 /// Whether `craft` has been made in this window.
 #[cfg(test)]
 pub(crate) fn built(app: &SolveApp, craft: Craft) -> bool {
@@ -251,6 +263,9 @@ pub(crate) fn window(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !app.embedded && !own_ribbon {
         crate::toolbar::toolbar(app, ui);
     }
+    // The status bar along the window's bottom, as in Design, when it is on: Electronics' status
+    // shows at its left end (`electronics_status`).
+    crate::status_bar::show(app, ui);
     let rect = ui.available_rect_before_wrap();
     app.shell.content = Some(rect);
     if rect.is_positive() && rect.is_finite() {
@@ -358,11 +373,12 @@ fn host_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, craft: C
                     .map(|b| ribbon::Button {
                         id: &b.id,
                         run: &b.id,
-                        label: &b.label,
+                        // The short label shows on the button; the full one names it.
+                        label: &b.short,
                         name: &b.label,
                         icon: b.icon,
                         size: if labels {
-                            ribbon::ButtonSize { width: ribbon::button_width(child.painter(), &b.label), min_width: ribbon::BUTTON_MIN_WIDTH }
+                            ribbon::ButtonSize { width: ribbon::button_width(child.painter(), &b.short), min_width: ribbon::BUTTON_MIN_WIDTH }
                         } else {
                             ribbon::ButtonSize { width: 40.0, min_width: 40.0 }
                         },
@@ -659,7 +675,12 @@ fn draw(app: &mut SolveApp, ui: &mut egui::Ui, craft: Craft) {
     let render = app.plugin_shaders.render_state().cloned();
     let document = crate::documents::tab_name(app, &app.session);
     let kept = Kept::take(&ctx);
+    let status_bar = crate::status_bar::shown(app);
     let state = &mut app.craft_workspaces;
+    // PCBCraft's status goes to the status bar while it is on, else over its canvas.
+    if let Some(pcb) = state.hosts.electronics_app() {
+        pcb.set_host_status_bar(status_bar);
+    }
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         solidcraft_ui_registry::isolated(|| state.hosts.draw(craft, ui, render.as_ref(), &document))
     }));
@@ -972,6 +993,15 @@ pub(crate) mod hosts {
         /// CamCraft's shell, once Manufacture is made.
         pub(crate) fn manufacture_shell(&mut self) -> Option<&mut blueprint_crafts::cam::egui_app::EmbeddedShell> {
             self.manufacture.as_mut().map(|m| &mut m.shell)
+        }
+
+        /// What PCBCraft's status bar says, once Electronics is made: its notes (each text, and
+        /// whether it is an error) and the pointer's grid coordinates.
+        pub(crate) fn electronics_status(&self) -> Option<(Vec<(String, bool)>, Option<String>)> {
+            self.electronics.as_ref().map(|e| {
+                let (notes, pointer) = e.app.host_status();
+                (notes, pointer.map(str::to_owned))
+            })
         }
 
         /// PCBCraft, once Electronics is made.

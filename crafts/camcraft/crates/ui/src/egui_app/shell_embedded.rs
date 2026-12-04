@@ -36,6 +36,16 @@ pub use super::panes::host::{HostCommand, HostGroup, HostRibbon, HostTab};
 use super::workspace::Workspace;
 use super::{gpu, home, icons, theme, ui_scale, view_pass, world};
 
+/// CamCraft is drawn by a host (BluePrint Edition): its 3D view stands on the host's view - the
+/// host's background behind a transparent clear, and the host's grid inks.
+static HOSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a host draws CamCraft in its own window ([`EmbeddedShell::new`]).
+#[must_use]
+pub fn hosted() -> bool {
+    HOSTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// CamCraft inside a host's window. Made once, then [`EmbeddedShell::ui`]
 /// every frame the host shows it; dropping it ends the document (the host
 /// asks first with [`EmbeddedShell::has_unsaved_changes`]).
@@ -95,6 +105,7 @@ impl EmbeddedShell {
         let view_tex =
             rs.renderer.write().register_native_texture(&rs.device, view.color_view(), wgpu::FilterMode::Linear);
         ui_scale::set_host_owned(true);
+        HOSTED.store(true, std::sync::atomic::Ordering::Relaxed);
         theme::apply(ctx);
         let eye_rx = spawn_eye(rs.device.clone(), ctx.clone());
         let stock_eye = if eye_rx.is_some() {

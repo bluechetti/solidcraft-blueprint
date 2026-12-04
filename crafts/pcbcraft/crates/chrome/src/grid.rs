@@ -5,6 +5,7 @@
 //! points snap; it never rescales the drawing or moves anything already placed.
 
 use std::{fmt, ops::RangeInclusive};
+use solidcraft_ui_kit::BackingTooltipExt as _;
 
 use egui::{Color32, Painter, Pos2, Rect, RichText, Stroke, Ui, pos2};
 
@@ -202,7 +203,7 @@ pub fn opacity_control(ui: &mut Ui, opacity_percent: &mut u8) -> bool {
     let slider = egui::Slider::new(opacity_percent, OPACITY_RANGE).step_by(f64::from(OPACITY_STEP)).suffix("%");
     ui.add(slider).accessible_name("Grid opacity");
     if crate::controls::enabled_button(ui, *opacity_percent != OPACITY_DEFAULT, "Reset")
-        .on_hover_text(format!("Back to {OPACITY_DEFAULT}%"))
+        .backing_on_hover_text(format!("Back to {OPACITY_DEFAULT}%"))
         .clicked()
     {
         *opacity_percent = OPACITY_DEFAULT;
@@ -231,7 +232,6 @@ pub fn spacing_menu(
     unit: Unit,
     style: Style,
 ) -> bool {
-    let t = Tokens::get();
     let before = *spacing_nm;
     let current = spacing_label(*spacing_nm, unit);
     let mut text = if every > 1 && style != Style::Off {
@@ -244,7 +244,7 @@ pub fn spacing_menu(
         text.push_str(" · snap off");
     }
     let caption = text.replace(&format!(" {}", unit.symbol()), "");
-    let response = solidcraft_ui_kit::text_button(ui, &caption, true).on_hover_text("Grid spacing and snapping of the focused view (N, Shift+N)");
+    let response = solidcraft_ui_kit::text_button(ui, &caption, true).backing_on_hover_text("Grid spacing and snapping of the focused view (N, Shift+N)");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &text));
     let field_id = response.id.with("custom_spacing");
     egui::Popup::menu(&response)
@@ -253,61 +253,81 @@ pub fn spacing_menu(
         // The button sits on the bottom edge, so the menu rises from it, right-aligned.
         .align(egui::RectAlign::TOP_END)
         .align_alternatives(&[egui::RectAlign::TOP_START, egui::RectAlign::TOP])
-        .show(|ui| {
-            // A fixed width, as Help has: rows fill what they are given, and messages wrap in it.
-            ui.set_width(t.control_height * 8.0);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            if MenuItem::new("Snap to grid").toggle(*snap).show(ui) {
-                *snap = !*snap;
-            }
-            menu::separator(ui);
-            for &preset in presets {
-                let label = spacing_label(preset, unit);
-                let label = if preset == default_nm { format!("{label} (default)") } else { label };
-                if MenuItem::new(&label).choice(*spacing_nm == preset).show(ui) {
-                    *spacing_nm = preset;
-                }
-            }
-            if !presets.contains(spacing_nm) {
-                MenuItem::new(&format!("{current} (custom)")).choice(true).show(ui);
-            }
-            menu::separator(ui);
-            let (mut draft, mut error) = ui.data(|d| d.get_temp::<(String, Option<String>)>(field_id)).unwrap_or_default();
-            let inset = egui::Margin { left: t.space_8 as i8, right: t.space_8 as i8, top: 0, bottom: t.space_4 as i8 };
-            egui::Frame::new().inner_margin(inset).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = t.space_4;
-                ui.horizontal(|ui| {
-                    let label = ui.label(RichText::new("Custom").size(t.font_label));
-                    let field = egui::TextEdit::singleline(&mut draft).hint_text("20 mil or 0.5 mm").desired_width(t.control_height * 4.0);
-                    let field = ui.add(field).labelled_by(label.id);
-                    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if field.changed() {
-                        error = None;
-                    }
-                    if crate::controls::button(ui, RichText::new("Apply").size(t.font_label)).clicked() || entered {
-                        match parse_spacing(&draft, unit) {
-                            Ok(nm) => {
-                                *spacing_nm = nm;
-                                draft.clear();
-                                error = None;
-                                ui.close();
-                            }
-                            Err(e) => error = Some(e.to_string()),
-                        }
-                    }
-                });
-                if let Some(error) = &error {
-                    ui.add(egui::Label::new(crate::shell::error(error.as_str())).wrap());
-                }
-                // Some pins fall between the snap points; they still take wires when clicked.
-                if *spacing_nm > 0 && default_nm % *spacing_nm != 0 {
-                    let hint = format!("Pins are on {}; wire to them by clicking the pin.", spacing_label(default_nm, unit));
-                    ui.add(egui::Label::new(crate::shell::dim(hint)).wrap());
-                }
-            });
-            ui.data_mut(|d| d.insert_temp(field_id, (draft, error)));
-        });
+        .show(|ui| spacing_rows(ui, spacing_nm, snap, presets, default_nm, unit, field_id));
     *spacing_nm != before
+}
+
+/// The Grid menu as the host's navigation bar opens it (BluePrint Edition): the spacing rows, then
+/// the units. Whether the spacing changed; `unit` changes in place.
+pub fn host_menu(ui: &mut Ui, spacing_nm: &mut i64, snap: &mut bool, presets: &[i64], default_nm: i64, unit: &mut Unit) -> bool {
+    let before = *spacing_nm;
+    let field_id = ui.scope_id().with("host_grid_custom_spacing");
+    spacing_rows(ui, spacing_nm, snap, presets, default_nm, *unit, field_id);
+    menu::separator(ui);
+    for choice in [Unit::Mil, Unit::Mm] {
+        if MenuItem::new(choice.symbol()).choice(*unit == choice).show(ui) {
+            *unit = choice;
+        }
+    }
+    *spacing_nm != before
+}
+
+/// The rows of the grid menu: snapping, the presets, and a custom spacing field.
+fn spacing_rows(ui: &mut Ui, spacing_nm: &mut i64, snap: &mut bool, presets: &[i64], default_nm: i64, unit: Unit, field_id: egui::Id) {
+    let t = Tokens::get();
+    let current = spacing_label(*spacing_nm, unit);
+    // A fixed width, as Help has: rows fill what they are given, and messages wrap in it.
+    ui.set_width(t.control_height * 8.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if MenuItem::new("Snap to grid").toggle(*snap).show(ui) {
+        *snap = !*snap;
+    }
+    menu::separator(ui);
+    for &preset in presets {
+        let label = spacing_label(preset, unit);
+        let label = if preset == default_nm { format!("{label} (default)") } else { label };
+        if MenuItem::new(&label).choice(*spacing_nm == preset).show(ui) {
+            *spacing_nm = preset;
+        }
+    }
+    if !presets.contains(spacing_nm) {
+        MenuItem::new(&format!("{current} (custom)")).choice(true).show(ui);
+    }
+    menu::separator(ui);
+    let (mut draft, mut error) = ui.data(|d| d.get_temp::<(String, Option<String>)>(field_id)).unwrap_or_default();
+    let inset = egui::Margin { left: t.space_8 as i8, right: t.space_8 as i8, top: 0, bottom: t.space_4 as i8 };
+    egui::Frame::new().inner_margin(inset).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = t.space_4;
+        ui.horizontal(|ui| {
+            let label = ui.label(RichText::new("Custom").size(t.font_label));
+            let field = egui::TextEdit::singleline(&mut draft).hint_text("20 mil or 0.5 mm").desired_width(t.control_height * 4.0);
+            let field = ui.add(field).labelled_by(label.id);
+            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if field.changed() {
+                error = None;
+            }
+            if crate::controls::button(ui, RichText::new("Apply").size(t.font_label)).clicked() || entered {
+                match parse_spacing(&draft, unit) {
+                    Ok(nm) => {
+                        *spacing_nm = nm;
+                        draft.clear();
+                        error = None;
+                        ui.close();
+                    }
+                    Err(e) => error = Some(e.to_string()),
+                }
+            }
+        });
+        if let Some(error) = &error {
+            ui.add(egui::Label::new(crate::shell::error(error.as_str())).wrap());
+        }
+        // Some pins fall between the snap points; they still take wires when clicked.
+        if *spacing_nm > 0 && default_nm % *spacing_nm != 0 {
+            let hint = format!("Pins are on {}; wire to them by clicking the pin.", spacing_label(default_nm, unit));
+            ui.add(egui::Label::new(crate::shell::dim(hint)).wrap());
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(field_id, (draft, error)));
 }
 
 /// The preset after `spacing_nm` in `presets` (finer when `finer`, else coarser), wrapping at

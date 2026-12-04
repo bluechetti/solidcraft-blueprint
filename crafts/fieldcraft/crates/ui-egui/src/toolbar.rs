@@ -112,6 +112,21 @@ fn badge(p: &egui::Painter, t: &Tokens, whole: Rect, m: &str) {
 const WHOLE_LABEL_MAX: f32 = 2.0 * ribbon::BUTTON_MAX_WIDTH;
 
 /// Whether `label` shows whole (two lines at most, nothing cut) on a button `width` wide.
+/// A command's label on its ribbon button: the labels the ribbon cut short take a shorter
+/// wording; the full label stays the button's name, its tooltip and its menu row.
+fn short(label: &'static str) -> &'static str {
+    match label {
+        "Delaunay Points" => "From Points",
+        "Partitioned Mesh" => "Split Mesh",
+        "Extrude to Surface" => "Extrude to Face",
+        "Mark Bad Elements" => "Mark Bad",
+        "Tag Geometry" => "Tag",
+        "Export Netgen Mesh" => "Export Netgen",
+        "Octree Hex" => "Octree",
+        other => other,
+    }
+}
+
 fn label_whole(painter: &egui::Painter, label: &str, width: f32) -> bool {
     let shown: String = ribbon::button_lines(painter, label, width - ribbon::BUTTON_LABEL_PADDING).concat();
     shown.chars().filter(|c| !c.is_whitespace()).eq(label.chars().filter(|c| !c.is_whitespace()))
@@ -229,7 +244,7 @@ pub fn toolbar(app: &mut ModelApp, ui: &mut egui::Ui) {
                 // A group is as wide as its buttons; its label (and its arrow) must fit under them,
                 // so a short group's buttons widen to its label ("Boundary Conditions" over one
                 // button would run into the next group's label).
-                let widths: Vec<f32> = shown.iter().map(|c| button_width(&painter, c.label)).collect();
+                let widths: Vec<f32> = shown.iter().map(|c| button_width(&painter, short(c.label))).collect();
                 let k = solidcraft_theme::Tokens::get();
                 let label = painter.layout_no_wrap(panel.to_string(), kit::type_face::semibold(k.font_caption), k.text_dim).size().x;
                 let need = label + LABEL_ROOM;
@@ -246,7 +261,7 @@ pub fn toolbar(app: &mut ModelApp, ui: &mut egui::Ui) {
                         .map(|(c, width)| ribbon::Button {
                             id: c.id,
                             run: c.id,
-                            label: c.label,
+                            label: short(c.label),
                             name: c.label,
                             icon: c.id,
                             size: ribbon::ButtonSize { width: width + extra, min_width: ribbon::BUTTON_MIN_WIDTH + extra },

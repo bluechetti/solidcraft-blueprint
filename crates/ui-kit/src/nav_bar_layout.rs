@@ -24,10 +24,29 @@ pub struct BarLayout {
 /// and each slot's label or menu value `label_width` wide. Drop menu values, then labels, before
 /// moving a suffix into More. All rectangles use logical UI points.
 pub fn measure(content: Rect, prefs: &NavigationBar, shown: impl Fn(&Slot) -> bool, label_width: impl Fn(&Slot) -> f32) -> BarLayout {
-    measure_row(content, prefs, shown, label_width, false)
+    measure_row(content, prefs, shown, label_width, false, navigation_bar::catalogue())
 }
 
-fn measure_row(content: Rect, prefs: &NavigationBar, shown: impl Fn(&Slot) -> bool, label_width: impl Fn(&Slot) -> f32, editing: bool) -> BarLayout {
+/// [`measure`] with `prefs`'s slots looked up in `slots` rather than the installed catalogue: a
+/// bar of an embedded tool's own, drawn in a window whose host installed its catalogue first.
+pub fn measure_in(
+    content: Rect,
+    prefs: &NavigationBar,
+    slots: &'static [Slot],
+    shown: impl Fn(&Slot) -> bool,
+    label_width: impl Fn(&Slot) -> f32,
+) -> BarLayout {
+    measure_row(content, prefs, shown, label_width, false, slots)
+}
+
+fn measure_row(
+    content: Rect,
+    prefs: &NavigationBar,
+    shown: impl Fn(&Slot) -> bool,
+    label_width: impl Fn(&Slot) -> f32,
+    editing: bool,
+    catalogue: &'static [Slot],
+) -> BarLayout {
     let metrics = NavigationMetrics::for_size(prefs.size);
     let button = prefs.size.points();
     let inset = NAV_BORDER + NAV_PADDING;
@@ -38,7 +57,7 @@ fn measure_row(content: Rect, prefs: &NavigationBar, shown: impl Fn(&Slot) -> bo
         return result;
     }
     let slots: Vec<_> =
-        prefs.slots.iter().take(navigation_bar::MAX_SLOTS).filter_map(|id| navigation_bar::find(id)).filter(|slot| shown(slot)).collect();
+        prefs.slots.iter().take(navigation_bar::MAX_SLOTS).filter_map(|id| catalogue.iter().find(|slot| slot.id == id)).filter(|slot| shown(slot)).collect();
     if slots.is_empty() {
         return result;
     }
@@ -129,7 +148,7 @@ fn measure_row(content: Rect, prefs: &NavigationBar, shown: impl Fn(&Slot) -> bo
 /// including those the canvas would hide.
 pub fn editor_layout(stage: Rect, prefs: &NavigationBar, label_width: impl Fn(&Slot) -> f32) -> BarLayout {
     let virtual_canvas = Rect::from_min_size(stage.min, vec2(8192.0, NAV_STAGE_HEIGHT));
-    let mut bar = measure_row(virtual_canvas, prefs, |_| true, label_width, true);
+    let mut bar = measure_row(virtual_canvas, prefs, |_| true, label_width, true, navigation_bar::catalogue());
     if !bar.rect.is_positive() {
         let metrics = NavigationMetrics::for_size(prefs.size);
         bar.rect = Rect::from_min_size(stage.min, vec2(metrics.button + 2.0 * (NAV_PADDING + NAV_BORDER), metrics.height()));

@@ -6,6 +6,7 @@ use egui::{
 };
 
 use solidcraft_ui_kit::LayoutMode;
+use solidcraft_ui_kit::BackingTooltipExt as _;
 
 use crate::{Tokens, fonts, menu::CheckKind};
 
@@ -511,7 +512,7 @@ pub fn ribbon_with_controls(
                                 }
                             }
                             if wide {
-                                crate::controls::enabled_button(ui, false, "+").on_disabled_hover_text("Ribbon customization is not available yet.");
+                                crate::controls::enabled_button(ui, false, "+").backing_on_disabled_hover_text("Ribbon customization is not available yet.");
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let show_quick = tabs.get(*tab) != Some(&"View")
@@ -689,7 +690,7 @@ fn workspace_tile(ui: &mut Ui, workspace: &str, icon: WorkspaceIcon, height: f32
         vec![tip + vec2(-arm, -arm / 2.0 * direction), tip + vec2(0.0, arm / 2.0 * direction), tip + vec2(arm, -arm / 2.0 * direction)],
         Stroke::new(1.2, t.text_dim),
     ));
-    response.on_hover_text("Choose workspace")
+    response.backing_on_hover_text("Choose workspace")
 }
 
 /// Keep a picker in its native viewport when several hosts draw the same ribbon.
@@ -980,9 +981,9 @@ fn tree_row_control(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option
         crate::automation::publish(ui, &response, handle);
     }
     let fold_clicked = fold.is_some_and(|fold| fold.clicked());
-    let response = if row.tip.is_empty() { response } else { response.on_hover_text(row.tip) };
+    let response = if row.tip.is_empty() { response } else { response.backing_on_hover_text(row.tip) };
     let icon_clicked = icon_response.as_ref().is_some_and(|response| response.clicked());
-    let icon = icon_response.map(|icon| icon.on_hover_text(format!("Change color for layer {}", row.label)));
+    let icon = icon_response.map(|icon| icon.backing_on_hover_text(format!("Change color for layer {}", row.label)));
     TreeResponse { clicked: response.clicked() && !fold_clicked && !icon_clicked, icon, icon_clicked, fold: fold_clicked, response }
 }
 
@@ -1181,7 +1182,7 @@ pub fn ribbon_group_with_popups(
             paint_icon(ui.painter(), tool.icon, pos2(button.whole.center().x, button.whole.top() + 16.0), RIBBON_TOOL_ICON, t, tool.enabled);
             button.response.widget_info(|| WidgetInfo::selected(Role::Button, tool.enabled && ui.is_enabled(), tool.active, tool.description));
             popup(ui, button.index, &button.response);
-            button.response.on_hover_text(tool.description);
+            button.response.backing_on_hover_text(tool.description);
         }
     }
     if let Some(group) = output.groups.first() {
@@ -1220,7 +1221,7 @@ pub fn layer_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T
         describe_scroll_viewport(ui);
         for (option, name, color) in options {
             let text = layer_choice_label(ui, name);
-            let response = ui.selectable_value(value, *option, text).on_hover_text(*name);
+            let response = ui.selectable_value(value, *option, text).backing_on_hover_text(*name);
             layer_choice_patch(ui, response.rect, *color);
         }
     });
@@ -1514,6 +1515,9 @@ pub(super) fn drag_grip(ui: &mut Ui, header: Rect) {
 /// A floating card's header: its title on the left and a chevron on the right, one button that
 /// collapses or expands the card and is labelled for that.
 fn card_header(ui: &mut Ui, title: &str, collapsed: bool) -> Response {
+    if HOST_SWITCHER.with(std::cell::Cell::get) {
+        return host_card_header(ui, title, collapsed);
+    }
     let t = Tokens::get();
     let (id, rect) = ui.allocate_space(vec2(ui.available_width(), FLOATING_HEADER));
     let response = panel_header_control(ui, id, rect, title, false);
@@ -1526,7 +1530,28 @@ fn card_header(ui: &mut Ui, title: &str, collapsed: bool) -> Response {
     } else {
         solidcraft_ui_kit::icons::paint_ink_flipped(ui.painter(), icon, "chevron", t.text_dim);
     }
-    response.on_hover_text(format!("{action} {title}"))
+    response.backing_on_hover_text(format!("{action} {title}"))
+}
+
+/// Embedded in BluePrint Edition, a floating card's header as the Layers and Properties cards
+/// have it, which is SolidCraft's: the title in the panel heading face, and the kit's panel
+/// disclosure on the right, which collapses or expands the card.
+fn host_card_header(ui: &mut Ui, title: &str, collapsed: bool) -> Response {
+    let t = Tokens::get();
+    let action = if collapsed { "Expand" } else { "Collapse" };
+    let response = ui
+        .horizontal(|ui| {
+            let width = (ui.available_width() - 22.0 - ui.spacing().item_spacing.x).max(1.0);
+            let (_, rect) = ui.allocate_space(vec2(width, FLOATING_HEADER));
+            let font = fonts::interface_heading(ui, t.font_body);
+            let label = rect.with_min_x(rect.left() + t.space_4);
+            ui.painter().with_clip_rect(ui.clip_rect().intersect(label)).text(label.left_center(), Align2::LEFT_CENTER, title, font, t.text);
+            let (id, rect) = ui.allocate_space(vec2(22.0, FLOATING_HEADER));
+            solidcraft_ui_kit::panel_host_disclosure(ui, id, rect, &format!("{action} {title}"), ui.is_enabled(), collapsed, true)
+        })
+        .inner;
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(!collapsed));
+    response
 }
 
 /// Plain panel titles have no hover fill or tooltip of their own. The caller supplies one
@@ -1579,7 +1604,7 @@ fn card_contents(ui: &mut Ui, title: &str, max_body_height: f32, closable: bool,
                 close.clicked()
             };
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(Label::new(RichText::new(title).font(FontId::proportional(t.font_label))).truncate()).on_hover_text(title);
+                ui.add(Label::new(RichText::new(title).font(FontId::proportional(t.font_label))).truncate()).backing_on_hover_text(title);
             });
             close
         })

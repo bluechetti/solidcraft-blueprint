@@ -10,6 +10,7 @@
 //! maintainer's per-node behaviour (#343); no HSMWorks material consulted.
 
 use egui::{Rect, Sense, Ui, Vec2};
+use solidcraft_ui_kit::BackingTooltipExt as _;
 
 use camcraft_app::{model, setup};
 
@@ -71,14 +72,14 @@ pub fn browser(ui: &mut Ui, state: &mut State, pal: &Tokens, icons: Option<&Icon
                     ui.separator();
                     if ui
                         .button("Expand all")
-                        .on_hover_text("Open the Setup, Models and Tools sections")
+                        .backing_on_hover_text("Open the Setup, Models and Tools sections")
                         .clicked()
                     {
                         expand_all(state);
                     }
                     if ui
                         .button("Collapse all")
-                        .on_hover_text("Close the Setup, Models and Tools sections")
+                        .backing_on_hover_text("Close the Setup, Models and Tools sections")
                         .clicked()
                     {
                         collapse_all(state);
@@ -140,12 +141,63 @@ pub fn browser(ui: &mut Ui, state: &mut State, pal: &Tokens, icons: Option<&Icon
             }
             _ => None,
         };
+        // Drawn by a host, every other row has a menu too: its own (`row_menu`).
+        let row_menu = ui.scope_id().with("host_row_menu");
+        if target.is_none() && super::shell::host_chrome() && !matches!(leaves.get(ix), None | Some(Leaf::Section)) {
+            let at = ui.input(|i| i.pointer.interact_pos()).unwrap_or_else(|| rect.left_top());
+            ui.data_mut(|d| d.insert_temp(row_menu, (ix, at)));
+        } else {
+            ui.data_mut(|d| d.remove::<(usize, egui::Pos2)>(row_menu));
+        }
         state.tree_menu = target.filter(|target| state.tree_menu.as_ref() != Some(target));
         state.retype_confirm = None;
     }
+    row_menu(ui, state, &rows, &leaves);
     super::tree_menu::tree_menu(ui, state, pal, rect, &leaves);
     super::model_group_menu::tree_picker(ui, state, pal, rect, &leaves);
     ui.allocate_rect(rect, Sense::hover());
+}
+
+/// A host's menu for a row with no menu of its own: Open, Make active for a setup, and Hide or
+/// Show for a row with an eye. Open at the row the right click landed on until a row is picked,
+/// a press lands elsewhere, or Escape.
+fn row_menu(ui: &mut Ui, state: &mut State, rows: &[painted::Row], leaves: &[Leaf]) {
+    let id = ui.scope_id().with("host_row_menu");
+    let Some((ix, at)) = ui.data(|d| d.get_temp::<(usize, egui::Pos2)>(id)) else { return };
+    let (Some(row), Some(leaf)) = (rows.get(ix), leaves.get(ix).cloned()) else {
+        ui.data_mut(|d| d.remove::<(usize, egui::Pos2)>(id));
+        return;
+    };
+    use super::host_menu::Row;
+    let parent = matches!(leaf, Leaf::Parent(_));
+    // The rows, and what each does: 0 open, 1 make active, 2 hide or show.
+    let mut lines = vec![Row::item(if parent { "Expand or collapse" } else { "Open" }, true)];
+    let mut acts = vec![0];
+    if let Leaf::Setup(name) = &leaf {
+        let active = setup::active(&state.world).as_deref() == Some(name.as_str());
+        lines.push(Row::item("Make active", !active));
+        acts.push(1);
+    }
+    if painted::has_eye(row.kind) {
+        lines.extend([Row::Separator, Row::item(if row.hidden { "Show" } else { "Hide" }, true)]);
+        acts.extend([usize::MAX, 2]);
+    }
+    let (picked, panel) = super::host_menu::show(ui.ctx(), id.with(ix), at, &lines);
+    match picked.and_then(|k| acts.get(k).copied()) {
+        Some(0) => click(state, leaf),
+        Some(1) => {
+            if let Leaf::Setup(name) = &leaf {
+                focus(state, name);
+            }
+        }
+        Some(2) => eye(state, &leaf),
+        _ => {
+            if !super::host_menu::dismissed(ui.ctx(), panel) {
+                return;
+            }
+        }
+    }
+    ui.data_mut(|d| d.remove::<(usize, egui::Pos2)>(id));
 }
 
 /// Make `setup` the active setup (one undoable `ActivateSetup`) unless it
@@ -189,13 +241,13 @@ fn view_menu(ui: &mut Ui, state: &mut State) {
         "Mount a machine on the active setup to show its work envelope.".to_owned()
     };
     ui.add_enabled(mounted, egui::Checkbox::new(&mut state.show_work_envelope, "Show work envelope"))
-        .on_hover_text(tip)
-        .on_disabled_hover_text("Mount a machine on the active setup to show its work envelope.");
+        .backing_on_hover_text(tip)
+        .backing_on_disabled_hover_text("Mount a machine on the active setup to show its work envelope.");
     // #2632: the operator-side arrow of the envelope. View state too.
     let envelope_on = mounted && state.show_work_envelope;
     ui.add_enabled(envelope_on, egui::Checkbox::new(&mut state.show_operator_side, crate::operator_side::SWITCH))
-        .on_hover_text(crate::operator_side::TIP)
-        .on_disabled_hover_text(crate::operator_side::TIP_OFF);
+        .backing_on_hover_text(crate::operator_side::TIP)
+        .backing_on_disabled_hover_text(crate::operator_side::TIP_OFF);
     // The display mode moved to the viewport's Display menu (#2818).
     // Projection is view state the same way (#434): orthographic keeps
     // a side view straight - parallel edges, no converging - which is

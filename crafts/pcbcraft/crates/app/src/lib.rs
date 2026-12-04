@@ -5,11 +5,13 @@
 //! here and stay out of the command set.
 
 use pcbcraft_chrome::menu::CheckKind;
+use solidcraft_ui_kit::BackingTooltipExt as _;
 use std::sync::Arc;
 
 mod annotation_review;
 mod app_workspace;
 mod arrangements;
+mod host_status;
 #[cfg(not(target_arch = "wasm32"))]
 mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
@@ -373,6 +375,8 @@ pub struct PcbApp {
     integrated_titlebar: bool,
     /// Drawn inside another app's window, which shows its own bar: no app bar ([`embedded`]).
     embedded: bool,
+    /// Embedded, what PCBCraft's status bar would say: the host shows it ([`host_status`]).
+    host_notes: host_status::Notes,
     /// The project as the host last kept it inside its own file ([`PcbApp::host_mark_kept`]).
     host_kept: Option<std::sync::Arc<pcbcraft_engine::Project>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1717,101 +1721,117 @@ impl PcbApp {
                 if ratsnest.lines.len() == 1 { "" } else { "s" }
             ));
         }
+        // What the bar's left end says, gathered once: drawn there standalone, and handed to the
+        // host's status bar or painted over the canvas when embedded (`host_status`).
+        let mut notes = host_status::Notes::default();
+        {
+            let ui = &mut notes;
+            ui.label(dim(name));
+            if let Some(probe) = self.views.net_probe_for(self.views.active.id(), &self.session) {
+                ui.label(dim(probe.status()));
+            }
+            if !self.home
+                && self.views.active.workspace == Workspace::Board
+                && self.views.active.board.target.is_some()
+                && self.views.active.camera.mirrored()
+            {
+                ui.label(dim("Bottom view"));
+            }
+            if let Some(message) = &message {
+                ui.error(message);
+            } else if self.views.active.board.clipboard.active() {
+                ui.label(dim("Paste · Click to place · R rotate · Esc cancel"));
+            } else if self.views.active.workspace == Workspace::Board && self.views.active.board.placement.is_some() {
+                ui.label(dim("Place footprints · Click to place · R rotate · Esc cancel"));
+            } else if self.views.active.workspace == Workspace::Board {
+                let empty = self.session.project().is_some_and(|project| project.board_target().is_none());
+                ui.label(dim(board_status.as_deref().unwrap_or(if empty { "No board" } else { "Board" })));
+                if self.views.active.board.measure.tool {
+                    ui.label(dim("Measure · Click a start point, then an end point · Esc clears"));
+                }
+                if let Some(status) = self.views.active.board.tracks.preparation_status() {
+                    ui.label(dim(status));
+                }
+                if !empty {
+                    ui.label(dim(self.views.active.board.drc.status(self.views.active.board.target, self.session.revision())));
+                }
+                if let Some(status) = self.views.active.board.fills.status() {
+                    ui.truncated(dim(status));
+                }
+                if cancelable.is_some() {
+                    ui.cancel_pour();
+                }
+                // File results, such as a saved fabrication archive, would otherwise be hidden
+                // behind the board status in this workspace.
+                if let Some(notice) = &self.file_notice {
+                    ui.label(dim(notice.as_str()));
+                }
+            } else if self.views.active.schematic.clipboard.active() || self.views.active.board.clipboard.active() {
+                ui.label(dim(if self.views.active.schematic.clipboard.can_rotate() {
+                    "Paste · Click to place · R rotate · Esc cancel"
+                } else {
+                    "Paste · Click to place · Esc cancel"
+                }));
+            } else if self.views.active.schematic.tool.is_none()
+                && !self.views.active.schematic.selection.no_connects.is_empty()
+                && self.views.active.schematic.selection.len() == self.views.active.schematic.selection.no_connects.len()
+            {
+                let count = self.views.active.schematic.selection.len();
+                ui.label(dim(format!("{count} no-connect marker{} selected · Del delete", if count == 1 { "" } else { "s" })));
+            } else if self.views.active.schematic.tool.is_none() && self.views.active.schematic.selection.len() > 1 {
+                ui.label(dim(format!("{} items selected · Drag to move · Del delete", self.views.active.schematic.selection.len())));
+            } else if let (None, Some(reference)) = (&self.views.active.schematic.tool, self.selected_reference()) {
+                ui.label(dim(format!("{reference} selected · R rotate · E edit fields · Del delete")));
+            } else if let Some(tool) = &self.views.active.schematic.tool {
+                ui.label(match tool {
+                    Tool::NoConnect { .. } => dim("No connect · Esc cancel"),
+                    Tool::Field { .. } => dim("Move symbol field · Esc to cancel"),
+                    Tool::SheetGesture { drag, .. } => {
+                        dim(if drag.corner.is_some() { "Resize sheet · Esc to cancel" } else { "Move sheet · Esc to cancel" })
+                    }
+                    Tool::NetLabel { .. } => dim("Place net label · R to rotate · Esc to cancel"),
+                    Tool::Text { .. } => dim("Place text · R to rotate · Esc to cancel"),
+                    Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
+                    Tool::PlaceSymbol { definition, .. } => dim(format!("Place {} · R rotate · Esc to cancel", definition.name)),
+                    Tool::Move { disconnect: true, .. } => dim("Disconnect and move symbol · R rotate · Esc cancel"),
+                    Tool::Move { pickup: true, .. } => dim("Grab symbol · R rotate · Click to place · Esc cancel"),
+                    Tool::Move { .. } => dim("Move symbol · R rotate · Esc cancel"),
+                    Tool::MoveItems { pickup: true, disconnect: true, .. } => dim("Move selection · Click to place · Esc cancel"),
+                    Tool::MoveItems { pickup: true, .. } => dim("Grab selection · Click to place · Esc cancel"),
+                    Tool::MoveItems { .. } => dim("Grab selection · Esc to cancel"),
+                    Tool::Reshape { drag, .. } if drag.pickup => dim("Grab wire · Click to place · Esc cancel"),
+                    Tool::Reshape { .. } => dim("Reshape wire · Esc to cancel"),
+                    Tool::BoxSelect { .. } => dim("Select items · Esc to cancel"),
+                    Tool::Wire { start: None, .. } => dim("Wire · Click a start point"),
+                    Tool::Wire { start: Some(_), .. } => dim("Wire · Click corners · Enter finish · Space flip · Esc cancel"),
+                });
+            } else if self.views.active.schematic.selected_leg.is_some() {
+                ui.label(dim("Wire segment selected · Del delete"));
+            } else if self.views.active.schematic.selection.single_wire().is_some() {
+                ui.label(dim(if self.views.active.schematic.whole_wire_drag {
+                    "Whole wire selected · Drag to move · Del delete"
+                } else {
+                    "Wire selected · Drag a segment, corner or free end to reshape · Del delete"
+                }));
+            } else if self.files.busy() {
+                ui.label(dim("File operation in progress"));
+            } else if let Some(notice) = &self.file_notice {
+                ui.label(dim(notice.as_str()));
+            }
+        }
+        if self.embedded {
+            let pointer = pointer.map(|point| format!("X {}  Y {}", units::readout(point.x_nm, unit), units::readout(point.y_nm, unit)));
+            let cancel = self.host_notes.take_cancel();
+            self.host_notes.replace(notes, pointer);
+            if let Some(target) = cancelable.filter(|_| cancel) {
+                self.cancel_copper_pour(ui.ctx(), target);
+            }
+            return;
+        }
         shell::status_bar(
             ui,
             |ui| {
-                ui.label(dim(name));
-                if let Some(probe) = self.views.net_probe_for(self.views.active.id(), &self.session) {
-                    ui.label(dim(probe.status()));
-                }
-                if !self.home
-                    && self.views.active.workspace == Workspace::Board
-                    && self.views.active.board.target.is_some()
-                    && self.views.active.camera.mirrored()
-                {
-                    ui.label(dim("Bottom view"));
-                }
-                if let Some(message) = message {
-                    ui.label(shell::error(message));
-                } else if self.views.active.board.clipboard.active() {
-                    ui.label(dim("Paste · Click to place · R rotate · Esc cancel"));
-                } else if self.views.active.workspace == Workspace::Board && self.views.active.board.placement.is_some() {
-                    ui.label(dim("Place footprints · Click to place · R rotate · Esc cancel"));
-                } else if self.views.active.workspace == Workspace::Board {
-                    let empty = self.session.project().is_some_and(|project| project.board_target().is_none());
-                    ui.label(dim(board_status.as_deref().unwrap_or(if empty { "No board" } else { "Board" })));
-                    if self.views.active.board.measure.tool {
-                        ui.label(dim("Measure · Click a start point, then an end point · Esc clears"));
-                    }
-                    if let Some(status) = self.views.active.board.tracks.preparation_status() {
-                        ui.label(dim(status));
-                    }
-                    if !empty {
-                        ui.label(dim(self.views.active.board.drc.status(self.views.active.board.target, self.session.revision())));
-                    }
-                    if let Some(status) = self.views.active.board.fills.status() {
-                        ui.add(egui::Label::new(dim(status)).truncate());
-                    }
-                    if cancelable.is_some() {
-                        cancel_pour = pcbcraft_chrome::controls::small_button(ui, "Cancel pour").clicked();
-                    }
-                    // File results, such as a saved fabrication archive, would otherwise be hidden
-                    // behind the board status in this workspace.
-                    if let Some(notice) = &self.file_notice {
-                        ui.label(dim(notice.as_str()));
-                    }
-                } else if self.views.active.schematic.clipboard.active() || self.views.active.board.clipboard.active() {
-                    ui.label(dim(if self.views.active.schematic.clipboard.can_rotate() {
-                        "Paste · Click to place · R rotate · Esc cancel"
-                    } else {
-                        "Paste · Click to place · Esc cancel"
-                    }));
-                } else if self.views.active.schematic.tool.is_none()
-                    && !self.views.active.schematic.selection.no_connects.is_empty()
-                    && self.views.active.schematic.selection.len() == self.views.active.schematic.selection.no_connects.len()
-                {
-                    let count = self.views.active.schematic.selection.len();
-                    ui.label(dim(format!("{count} no-connect marker{} selected · Del delete", if count == 1 { "" } else { "s" })));
-                } else if self.views.active.schematic.tool.is_none() && self.views.active.schematic.selection.len() > 1 {
-                    ui.label(dim(format!("{} items selected · Drag to move · Del delete", self.views.active.schematic.selection.len())));
-                } else if let (None, Some(reference)) = (&self.views.active.schematic.tool, self.selected_reference()) {
-                    ui.label(dim(format!("{reference} selected · R rotate · E edit fields · Del delete")));
-                } else if let Some(tool) = &self.views.active.schematic.tool {
-                    ui.label(match tool {
-                        Tool::NoConnect { .. } => dim("No connect · Esc cancel"),
-                        Tool::Field { .. } => dim("Move symbol field · Esc to cancel"),
-                        Tool::SheetGesture { drag, .. } => {
-                            dim(if drag.corner.is_some() { "Resize sheet · Esc to cancel" } else { "Move sheet · Esc to cancel" })
-                        }
-                        Tool::NetLabel { .. } => dim("Place net label · R to rotate · Esc to cancel"),
-                        Tool::Text { .. } => dim("Place text · R to rotate · Esc to cancel"),
-                        Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
-                        Tool::PlaceSymbol { definition, .. } => dim(format!("Place {} · R rotate · Esc to cancel", definition.name)),
-                        Tool::Move { disconnect: true, .. } => dim("Disconnect and move symbol · R rotate · Esc cancel"),
-                        Tool::Move { pickup: true, .. } => dim("Grab symbol · R rotate · Click to place · Esc cancel"),
-                        Tool::Move { .. } => dim("Move symbol · R rotate · Esc cancel"),
-                        Tool::MoveItems { pickup: true, disconnect: true, .. } => dim("Move selection · Click to place · Esc cancel"),
-                        Tool::MoveItems { pickup: true, .. } => dim("Grab selection · Click to place · Esc cancel"),
-                        Tool::MoveItems { .. } => dim("Grab selection · Esc to cancel"),
-                        Tool::Reshape { drag, .. } if drag.pickup => dim("Grab wire · Click to place · Esc cancel"),
-                        Tool::Reshape { .. } => dim("Reshape wire · Esc to cancel"),
-                        Tool::BoxSelect { .. } => dim("Select items · Esc to cancel"),
-                        Tool::Wire { start: None, .. } => dim("Wire · Click a start point"),
-                        Tool::Wire { start: Some(_), .. } => dim("Wire · Click corners · Enter finish · Space flip · Esc cancel"),
-                    });
-                } else if self.views.active.schematic.selected_leg.is_some() {
-                    ui.label(dim("Wire segment selected · Del delete"));
-                } else if self.views.active.schematic.selection.single_wire().is_some() {
-                    ui.label(dim(if self.views.active.schematic.whole_wire_drag {
-                        "Whole wire selected · Drag to move · Del delete"
-                    } else {
-                        "Wire selected · Drag a segment, corner or free end to reshape · Del delete"
-                    }));
-                } else if self.files.busy() {
-                    ui.label(dim("File operation in progress"));
-                } else if let Some(notice) = &self.file_notice {
-                    ui.label(dim(notice.as_str()));
-                }
+                cancel_pour = notes.show(ui, cancelable.is_some());
             },
             |ui| {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1820,7 +1840,7 @@ impl PcbApp {
                     // unit controls keep their room; hovering shows all of it.
                     ui.scope(|ui| {
                         ui.set_max_width(ui.available_width().min(360.0));
-                        ui.add(egui::Label::new(shell::error(notice)).truncate()).on_hover_text(notice);
+                        ui.add(egui::Label::new(shell::error(notice)).truncate()).backing_on_hover_text(notice);
                     });
                 }
                 // Right to left: units, then grid, then the pointer's coordinates. With no
@@ -1840,7 +1860,7 @@ impl PcbApp {
                 }
                 if let Some(point) = pointer {
                     let text = format!("X {}  Y {}", units::readout(point.x_nm, unit), units::readout(point.y_nm, unit));
-                    ui.label(dim(text)).on_hover_text("Pointer position on the grid");
+                    ui.label(dim(text)).backing_on_hover_text("Pointer position on the grid");
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.live_control.is_some() {

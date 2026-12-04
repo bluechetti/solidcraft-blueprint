@@ -906,7 +906,7 @@ impl PcbApp {
                 ui.ctx().request_repaint();
             }
             bar_rect = bar.rect;
-            if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false) {
+            if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false, None) {
                 if navigate_bar(&mut state.camera, command) {
                     state.fit();
                 }

@@ -188,6 +188,35 @@ pub(super) fn tree_menu(ui: &mut Ui, state: &mut State, pal: &Tokens, rect: Rect
         Vec2::new(width, lines.len() as f32 * pal.row_height),
     );
     let mut chosen: Option<usize> = None;
+    // Drawn by a host: its context menu, the same rows (`host_menu`).
+    let hosted = super::shell::host_chrome();
+    let panel = if hosted {
+        let rows: Vec<super::host_menu::Row> = lines
+            .iter()
+            .map(|(label, runnable, item)| match item {
+                None => super::host_menu::Row::Heading((*label).to_owned()),
+                Some(i) => {
+                    let is_current = Some(*i) == here;
+                    let armed = name.is_some_and(|name| {
+                        state.retype_confirm.as_ref().is_some_and(|(pending_name, pending_kind)| pending_name == name && i == pending_kind)
+                    });
+                    let text = if armed { format!("Confirm change to {label}") } else { label.trim_end_matches(" (undoable)").to_owned() };
+                    super::host_menu::Row::Item {
+                        label: text,
+                        enabled: (*runnable || *item != Some(MENU_PASTE)) && !is_current,
+                        checked: is_current.then_some(true),
+                        why: None,
+                    }
+                }
+            })
+            .collect();
+        let (picked, rect) = super::host_menu::show(ui.ctx(), ui.scope_id().with(("tree-menu", ix)), anchor, &rows);
+        chosen = picked.and_then(|k| lines.get(k).and_then(|line| line.2));
+        rect
+    } else {
+        panel
+    };
+    if !hosted {
     egui::Area::new(ui.scope_id().with(("tree-menu", ix)))
         .fixed_pos(anchor)
         .order(egui::Order::Foreground)
@@ -250,6 +279,7 @@ pub(super) fn tree_menu(ui: &mut Ui, state: &mut State, pal: &Tokens, rect: Rect
                 }
             }
         });
+    }
     if let Some(i) = chosen {
         if let Some((n, e)) = &entry {
             tree_entry::act(state, i, n, e);
@@ -293,7 +323,7 @@ pub(super) fn tree_menu(ui: &mut Ui, state: &mut State, pal: &Tokens, rect: Rect
         }
         state.tree_menu = None;
         state.retype_confirm = None;
-    } else if ui.input(|i| {
+    } else if (hosted && super::host_menu::dismissed(ui.ctx(), panel)) || ui.input(|i| {
         i.pointer.button_pressed(egui::PointerButton::Primary)
             && i.pointer.hover_pos().is_none_or(|pos| !panel.contains(pos))
     }) {

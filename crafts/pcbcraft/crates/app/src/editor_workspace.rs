@@ -1763,7 +1763,9 @@ impl PcbApp {
                     .views
                     .view(id)
                     .is_some_and(|view| view.workspace == Workspace::Schematic || view.board.target.is_some())
-                    .then(|| pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(canvas, &covered), true));
+                    .then(|| pcbcraft_chrome::canvas_navigation::layout_with_grid(workspace::catalog::uncovered(canvas, &covered), true, self.embedded));
+                // Embedded, the status bar's notes run along the canvas's free bottom edge (`host_status`).
+                let free = workspace::catalog::uncovered(canvas, &covered);
                 let covered = [covered.as_slice(), &[navigation.as_ref().map_or(Rect::NOTHING, |bar| bar.rect)]].concat();
                 let uncovered = workspace::catalog::uncovered(canvas, &covered);
                 if let Some(view) = self.views.view_mut(id) {
@@ -1864,9 +1866,26 @@ impl PcbApp {
                 {
                     let sheet = view.workspace == Workspace::Schematic;
                     let name = self.canvas_name(id, if sheet { "Schematic canvas" } else { "PCB canvas" });
-                    if let Some(command) = pane_navigation(ui, self.navigation_blocked(), id, bar, &name, view.any_selected(), sheet) {
+                    // Embedded, the status bar's grid and units are the bar's Grid menu.
+                    let (mut spacing, mut snap, mut unit) = (view.camera.snap_nm(), view.camera.snap_enabled(), self.preferences.units);
+                    let (presets, default_nm, snapped) = (view.workspace.grid_presets(), view.workspace.grid_default_nm(), snap);
+                    let mut changed = false;
+                    let mut menu = |ui: &mut Ui| changed |= pcbcraft_chrome::grid::host_menu(ui, &mut spacing, &mut snap, presets, default_nm, &mut unit);
+                    let grid: Option<&mut dyn FnMut(&mut Ui)> = if self.embedded { Some(&mut menu) } else { None };
+                    let command = pane_navigation(ui, self.navigation_blocked(), id, bar, &name, view.any_selected(), sheet, grid);
+                    if let Some(command) = command {
                         self.navigate_view(ui.ctx(), id, command);
                     }
+                    if changed {
+                        self.set_view_grid(id, spacing);
+                    }
+                    if snap != snapped {
+                        self.set_view_snap(id, snap);
+                    }
+                    self.preferences.units = unit;
+                }
+                if self.embedded && id == self.views.active.id() {
+                    self.host_notes.paint(ui, free, navigation.as_ref().map(|bar| bar.rect));
                 }
                 // The boardless introduction supplies its own context and occupies the canvas;
                 // an overlaid breadcrumb would collide with its scrollable content in short panes.
@@ -1973,6 +1992,7 @@ impl PcbApp {
 
 /// Draw pane `id`'s navigation bar named after `canvas`, inert while `blocked`, and return the
 /// command clicked. Its controls are published as `canvas_navigation:{id}:{slot}`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pane_navigation(
     ui: &mut Ui,
     blocked: bool,
@@ -1981,13 +2001,14 @@ pub(crate) fn pane_navigation(
     canvas: &str,
     selection: bool,
     sheet: bool,
+    grid: Option<&mut dyn FnMut(&mut Ui)>,
 ) -> Option<pcbcraft_chrome::canvas_navigation::Command> {
     let mut host = ui.new_child(egui::UiBuilder::new());
     if blocked {
         host.disable();
     }
     let salt = ui.scope_id().with(("canvas_navigation", id));
-    pcbcraft_chrome::canvas_navigation::show(&host, salt, &format!("canvas_navigation:{}", id.0), bar, canvas, selection, sheet)
+    pcbcraft_chrome::canvas_navigation::show_with_grid(&host, salt, &format!("canvas_navigation:{}", id.0), bar, canvas, selection, sheet, grid)
 }
 
 #[cfg(test)]

@@ -80,48 +80,91 @@ impl PcbApp {
         let mut ratsnest_visible = !state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY);
         let mut net_colors_visible = state.net_colors_visible();
         let mut net_names_visible = !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY);
-        let (layers, collapse) = self.views.active.panels[crate::workspace_panels::LAYERS].show_with_toolbar(
-            ui,
-            host.with("layers"),
-            "Layers",
-            area,
-            slots[crate::workspace_panels::LAYERS],
-            state.layers_collapsed,
-            workspace::panels::card_width(area, false),
-            pcbcraft_chrome::board_setup::layer_actions_height(),
-            |ui| {
-                ui.horizontal(|ui| {
-                    let setup = pcbcraft_chrome::board_setup::open_button(ui, settings_enabled);
-                    pcbcraft_chrome::automation::publish_enabled(ui, &setup, format!("board_layers:{}:setup", view_id.0), settings_enabled);
-                    setup_open = setup.clicked();
-                    pcbcraft_chrome::controls::named_checkbox(
-                        ui,
-                        &mut net_names_visible,
-                        "Net names",
-                        format!("board_layers:{}:net_names", view_id.0),
-                    );
-                    pcbcraft_chrome::controls::named_checkbox(
-                        ui,
-                        &mut net_colors_visible,
-                        "Net colors",
-                        format!("board_layers:{}:net_colors", view_id.0),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    let show = pcbcraft_chrome::controls::small_button(ui, "Show all");
-                    let isolate_layer = ui.add_enabled_ui(can_isolate, |ui| pcbcraft_chrome::controls::small_button(ui, "Isolate active")).inner;
-                    pcbcraft_chrome::automation::publish(ui, &show, format!("board_layers:{}:show_all", view_id.0));
-                    pcbcraft_chrome::automation::publish(ui, &isolate_layer, format!("board_layers:{}:isolate_active", view_id.0));
-                    show_all = show.clicked();
-                    isolate = isolate_layer.clicked();
-                    if target.has_accepted_connectivity() {
-                        let ratsnest = pcbcraft_chrome::board::ratsnest_visibility(ui, &mut ratsnest_visible);
-                        pcbcraft_chrome::automation::publish(ui, &ratsnest, format!("board_layers:{}:ratsnest", view_id.0));
-                    }
-                });
-            },
-            |ui| layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick),
-        );
+        // Embedded, the card's actions are its header menu's rows, as a SolidCraft panel's are.
+        let embedded = self.embedded;
+        let has_ratsnest = target.has_accepted_connectivity();
+        let (layers, collapse) = if embedded {
+            let setup_handle = format!("board_layers:{}:setup", view_id.0);
+            let mut menu = |ui: &mut Ui| {
+                use pcbcraft_chrome::menu::MenuItem;
+                if MenuItem::new("Board setup…").named(&setup_handle).enabled(settings_enabled).show(ui) {
+                    setup_open = true;
+                    ui.close();
+                }
+                if MenuItem::new("Net names").toggle(net_names_visible).show(ui) {
+                    net_names_visible = !net_names_visible;
+                }
+                if MenuItem::new("Net colors").toggle(net_colors_visible).show(ui) {
+                    net_colors_visible = !net_colors_visible;
+                }
+                if has_ratsnest && MenuItem::new("Ratsnest").toggle(ratsnest_visible).show(ui) {
+                    ratsnest_visible = !ratsnest_visible;
+                }
+                pcbcraft_chrome::menu::separator(ui);
+                if MenuItem::new("Show all layers").show(ui) {
+                    show_all = true;
+                    ui.close();
+                }
+                if MenuItem::new("Isolate active layer").enabled(can_isolate).show(ui) {
+                    isolate = true;
+                    ui.close();
+                }
+            };
+            self.views.active.panels[crate::workspace_panels::LAYERS].show_with_menu(
+                ui,
+                host.with("layers"),
+                "Layers",
+                area,
+                slots[crate::workspace_panels::LAYERS],
+                state.layers_collapsed,
+                workspace::panels::card_width(area, false),
+                &mut menu,
+                |ui| layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick),
+            )
+        } else {
+            self.views.active.panels[crate::workspace_panels::LAYERS].show_with_toolbar(
+                ui,
+                host.with("layers"),
+                "Layers",
+                area,
+                slots[crate::workspace_panels::LAYERS],
+                state.layers_collapsed,
+                workspace::panels::card_width(area, false),
+                pcbcraft_chrome::board_setup::layer_actions_height(),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let setup = pcbcraft_chrome::board_setup::open_button(ui, settings_enabled);
+                        pcbcraft_chrome::automation::publish_enabled(ui, &setup, format!("board_layers:{}:setup", view_id.0), settings_enabled);
+                        setup_open = setup.clicked();
+                        pcbcraft_chrome::controls::named_checkbox(
+                            ui,
+                            &mut net_names_visible,
+                            "Net names",
+                            format!("board_layers:{}:net_names", view_id.0),
+                        );
+                        pcbcraft_chrome::controls::named_checkbox(
+                            ui,
+                            &mut net_colors_visible,
+                            "Net colors",
+                            format!("board_layers:{}:net_colors", view_id.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        let show = pcbcraft_chrome::controls::small_button(ui, "Show all");
+                        let isolate_layer = ui.add_enabled_ui(can_isolate, |ui| pcbcraft_chrome::controls::small_button(ui, "Isolate active")).inner;
+                        pcbcraft_chrome::automation::publish(ui, &show, format!("board_layers:{}:show_all", view_id.0));
+                        pcbcraft_chrome::automation::publish(ui, &isolate_layer, format!("board_layers:{}:isolate_active", view_id.0));
+                        show_all = show.clicked();
+                        isolate = isolate_layer.clicked();
+                        if target.has_accepted_connectivity() {
+                            let ratsnest = pcbcraft_chrome::board::ratsnest_visibility(ui, &mut ratsnest_visible);
+                            pcbcraft_chrome::automation::publish(ui, &ratsnest, format!("board_layers:{}:ratsnest", view_id.0));
+                        }
+                    });
+                },
+                |ui| layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick),
+            )
+        };
         if collapse {
             state.layers_collapsed = !state.layers_collapsed;
         }

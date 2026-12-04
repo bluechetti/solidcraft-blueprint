@@ -78,11 +78,16 @@ impl View3D {
                 view: self.msaa_view.as_ref().unwrap_or(&self.color_view),
                 resolve_target: self.msaa_view.as_ref().map(|_| &self.color_view),
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: f64::from(ground.r()) / 255.0,
-                        g: f64::from(ground.g()) / 255.0,
-                        b: f64::from(ground.b()) / 255.0,
-                        a: 1.0,
+                    // Hosted, the host's own view background shows through (BluePrint).
+                    load: wgpu::LoadOp::Clear(if crate::egui_app::hosted() {
+                        wgpu::Color::TRANSPARENT
+                    } else {
+                        wgpu::Color {
+                            r: f64::from(ground.r()) / 255.0,
+                            g: f64::from(ground.g()) / 255.0,
+                            b: f64::from(ground.b()) / 255.0,
+                            a: 1.0,
+                        }
                     }),
                     store: wgpu::StoreOp::Store,
                 },

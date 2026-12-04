@@ -32,6 +32,7 @@
 //! (our code) and the egui vendored sources.
 
 use egui::text::{LayoutJob, TextWrapping};
+use solidcraft_ui_kit::BackingTooltipExt as _;
 use egui::{
     Color32, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, TextFormat,
     Ui, Vec2,
@@ -386,7 +387,7 @@ pub fn tree(
     for (ix, r) in eye_resps {
         let tip = if rows[ix].hidden { "Show" } else { "Hide" };
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{tip} {}", rows[ix].label)));
-        r.on_hover_text(format!("{tip} in the viewport (view state; geometry still cuts)"));
+        r.backing_on_hover_text(format!("{tip} in the viewport (view state; geometry still cuts)"));
     }
     hit
 }

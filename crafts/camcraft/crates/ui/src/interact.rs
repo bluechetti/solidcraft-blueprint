@@ -908,19 +908,31 @@ pub(crate) fn ground_grid_lines(state: &State) -> Vec<[f32; 6]> {
 /// zoomed camera keeps landing on 0, 5, 10 ...), faded toward the viewport
 /// ground for the lines near the rim, `centre` being the target's index.
 fn grid_ink(k: i64, centre: i64) -> [f32; 3] {
+    let (minor, major, bg) = grid_inks();
     let base = if k.rem_euclid(GRID_MAJOR_EVERY) == 0 {
-        GRID_MAJOR
+        major
     } else {
-        GRID_MINOR
+        minor
     };
     // Cube the falloff: only the last few rings dim visibly.
     let d = (k - centre).unsigned_abs() as f32 / GRID_HALF_STEPS as f32;
     let fade = (1.0 - d * d * d).clamp(0.0, 1.0);
     [
-        VIEWPORT_BG[0] + (base[0] - VIEWPORT_BG[0]) * fade,
-        VIEWPORT_BG[1] + (base[1] - VIEWPORT_BG[1]) * fade,
-        VIEWPORT_BG[2] + (base[2] - VIEWPORT_BG[2]) * fade,
+        bg[0] + (base[0] - bg[0]) * fade,
+        bg[1] + (base[1] - bg[1]) * fade,
+        bg[2] + (base[2] - bg[2]) * fade,
     ]
+}
+
+/// The grid's minor and major inks and the ground they fade to: hosted (BluePrint Edition), the
+/// host's view grid and background, as its own 3D view draws them; else CamCraft's.
+fn grid_inks() -> ([f32; 3], [f32; 3], [f32; 3]) {
+    if !crate::egui_app::hosted() {
+        return (GRID_MINOR, GRID_MAJOR, VIEWPORT_BG);
+    }
+    let t = solidcraft_theme::Tokens::get();
+    let rgb = |c: egui::Color32| [f32::from(c.r()) / 255.0, f32::from(c.g()) / 255.0, f32::from(c.b()) / 255.0];
+    (rgb(t.grid), rgb(t.grid_major), rgb(t.viewport_top.lerp_to_gamma(t.viewport_bottom, 0.5)))
 }
 
 /// The next 1-2-5 decade at or above `v` (0.1, 0.2, 0.5, 1, 2, 5, 10 ...),

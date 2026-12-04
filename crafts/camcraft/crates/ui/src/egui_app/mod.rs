@@ -283,6 +283,7 @@ mod browser_models;
 mod tree_entry;
 mod browser_pane;
 mod tree_menu;
+mod host_menu;
 pub(crate) mod fixture_menu;
 mod model_group_menu;
 mod model_group_page;
@@ -304,9 +305,22 @@ pub(crate) mod shell;
 pub(crate) mod shell_window;
 // BluePrint: CamCraft drawn inside a host app's window, a frame at a time.
 #[cfg(not(target_arch = "wasm32"))]
-mod shell_embedded;
+pub(crate) mod shell_embedded;
 #[cfg(not(target_arch = "wasm32"))]
 pub use shell_embedded::{EmbeddedShell, HostCommand, HostGroup, HostRibbon, HostTab};
+
+/// Whether a host draws CamCraft in its own window (BluePrint Edition); never on the web.
+#[must_use]
+pub(crate) fn hosted() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        shell_embedded::hosted()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
 // #31: the browser shell - eframe's web runner over a canvas; wasm32 only.
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod shell_web;

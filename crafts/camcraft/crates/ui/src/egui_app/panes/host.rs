@@ -19,6 +19,8 @@ pub struct HostCommand {
     /// The command table's stable id (`file.save`, `operation.create.Face`).
     pub id: String,
     pub label: String,
+    /// Its label on the host's ribbon: short enough to show whole (`Import` for `Import model…`).
+    pub short: String,
     /// Its hover text, the reason when it can't run now.
     pub tip: String,
     /// A name in SolidCraft's icon set.
@@ -154,11 +156,24 @@ fn section_icon(s: Section) -> &'static str {
     }
 }
 
+/// The ribbon label of `c` on the host's ribbon: the commands whose labels the ribbon cut short
+/// take a shorter word; the full label stays the command's name and tooltip.
+fn short_of(c: Cmd) -> String {
+    match c {
+        Cmd::Model => "Import".to_owned(),
+        Cmd::Project => "Open".to_owned(),
+        Cmd::Run => "Run".to_owned(),
+        Cmd::Simulate => "Preview".to_owned(),
+        _ => text_of(c),
+    }
+}
+
 fn command(c: Cmd, state: &State) -> HostCommand {
     let tip = tip_of(c, state);
     HostCommand {
         id: id_of(c),
         label: table::row_of(c).and_then(|r| r.menu_label).map_or_else(|| text_of(c), str::to_owned),
+        short: short_of(c),
         tip: tip.split('\t').next().unwrap_or_default().to_owned(),
         icon: icon_of(c),
         shortcut: table::row_of(c).and_then(|r| r.key).map(|k| if k.command == Some(true) { format!("Ctrl+{}", k.text) } else { k.text.to_owned() }).unwrap_or_default(),
@@ -230,6 +245,7 @@ fn static_or_live(c: Cmd, state: Option<&State>) -> HostCommand {
         None => HostCommand {
             id: id_of(c),
             label: table::row_of(c).and_then(|r| r.menu_label).map_or_else(|| text_of(c), str::to_owned),
+            short: short_of(c),
             tip: String::new(),
             icon: icon_of(c),
             shortcut: String::new(),

@@ -281,7 +281,25 @@ impl Panel {
         toolbar: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, width, toolbar_min_height, false, toolbar, add)
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, toolbar_min_height, false, toolbar, add, None)
+    }
+
+    /// [`Self::show`], with `menu`'s rows at the top of the header's … menu: the card's actions,
+    /// as a SolidCraft panel holds them (BluePrint Edition), above Float and Dock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_with_menu(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        title: &str,
+        canvas: Rect,
+        dock: Rect,
+        collapsed: bool,
+        width: f32,
+        menu: &mut dyn FnMut(&mut Ui),
+        add: impl FnOnce(&mut Ui),
+    ) -> (Rect, bool) {
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, false, |_| {}, add, Some(menu))
     }
 
     /// Use an exact, reserved dock slot for a workspace column. Floating remains opt-in
@@ -298,7 +316,7 @@ impl Panel {
         collapsed: bool,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, dock.width(), 0.0, true, |_| {}, add)
+        self.show_card(ui, id, title, canvas, dock, collapsed, dock.width(), 0.0, true, |_| {}, add, None)
     }
 
     /// Preserve contextual-card spacing while allowing filled workspace columns to align
@@ -318,6 +336,7 @@ impl Panel {
         slot: bool,
         toolbar: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Ui),
+        mut actions: Option<&mut dyn FnMut(&mut Ui)>,
     ) -> (Rect, bool) {
         if !ui.is_enabled()
             || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))))
@@ -399,6 +418,10 @@ impl Panel {
                         more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("{title} position")));
                         crate::automation::publish(ui, &more, format!("{scope}:position"));
                         egui::Popup::menu(&more).frame(menu::frame()).show(|ui| {
+                            if let Some(actions) = actions.as_mut() {
+                                actions(ui);
+                                menu::separator(ui);
+                            }
                             for (position, label, key) in [
                                 (Position::Floating, "Float", "float"),
                                 (Position::Left, "Dock left", "left"),

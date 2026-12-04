@@ -1,6 +1,7 @@
 //! The parts of the window around the canvas: app bar, status bar, dialogs.
 
 use egui::{Align, Frame, Label, Layout, Margin, RichText, Sense, Shape, Stroke, Ui, UiBuilder, vec2};
+use solidcraft_ui_kit::BackingTooltipExt as _;
 
 use crate::{fonts, theme::Tokens, titlebar};
 
@@ -144,7 +145,7 @@ fn project_title(ui: &mut Ui, title: &str, dirty: bool, has_project: bool, room:
         unsaved_marker(ui, marker, t);
         label_rect.max.x -= t.space_8;
     }
-    ui.place(label_rect, Label::new(RichText::new(title).font(font).color(color)).truncate()).on_hover_text(title);
+    ui.place(label_rect, Label::new(RichText::new(title).font(font).color(color)).truncate()).backing_on_hover_text(title);
     rect
 }
 
@@ -154,7 +155,7 @@ fn unsaved_marker(ui: &mut Ui, rect: egui::Rect, t: Tokens) {
     ui.painter().circle_filled(rect.center(), t.space_2, t.accent);
     let response = ui.interact(rect, ui.scope_id().with("unsaved_project"), Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, LABEL));
-    response.on_hover_text(LABEL);
+    response.backing_on_hover_text(LABEL);
 }
 
 /// The status bar along the bottom: left and right ends. The right end (controls such as the
@@ -404,5 +405,44 @@ pub fn status_message(ui: &mut Ui, error: Option<&str>, notice: Option<&str>) {
         (None, Some(text)) => (text, dim(text)),
         (None, None) => return,
     };
-    ui.add(egui::Label::new(rich).truncate()).on_hover_text(text);
+    ui.add(egui::Label::new(rich).truncate()).backing_on_hover_text(text);
+}
+
+/// Embedded in BluePrint Edition, the status bar's notes along the bottom-left of the canvas's
+/// free `area`, level with the navigation bar `bar` (or its row when there is none): each text
+/// (in the error colour when flagged) in SolidCraft's dim view text, ruled apart, and a Cancel
+/// pour button after them when `cancel`. What does not fit before the bar is left out. Whether
+/// Cancel pour was clicked.
+pub fn canvas_notes(ui: &mut Ui, area: egui::Rect, bar: Option<egui::Rect>, texts: &[(String, bool)], cancel: bool) -> bool {
+    if !area.is_positive() {
+        return false;
+    }
+    let t = solidcraft_theme::Tokens::get();
+    let row = t.control_height;
+    let centre = bar.map_or(area.bottom() - t.space_8 - row / 2.0, |bar| bar.center().y);
+    let right = bar.map_or(area.right(), |bar| bar.left()) - t.space_8;
+    let mut x = area.left() + t.space_12;
+    let painter = ui.painter().clone();
+    let font = egui::FontId::proportional(t.font_body);
+    for (i, (text, error)) in texts.iter().enumerate() {
+        let colour = if *error { t.error } else { t.text_dim };
+        let galley = painter.layout_no_wrap(text.clone(), font.clone(), colour);
+        let rule = if i == 0 { 0.0 } else { 2.0 * t.space_6 };
+        if x + rule + galley.size().x > right {
+            break;
+        }
+        if i > 0 {
+            t.secondary_vline(&painter, x + t.space_6, (centre - t.space_6)..=(centre + t.space_6), t.border);
+        }
+        x += rule;
+        let rise = egui::galley_cap_ink_rise(&painter, &galley);
+        painter.galley(egui::pos2(x, centre - galley.size().y / 2.0 - rise), galley.clone(), colour);
+        x += galley.size().x;
+    }
+    if !cancel {
+        return false;
+    }
+    let at = egui::Rect::from_min_size(egui::pos2(x + t.space_8, centre - row / 2.0), egui::vec2((right - x - t.space_8).max(0.0), row));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    solidcraft_ui_kit::button(&mut child, "Cancel pour", solidcraft_ui_kit::Button::Normal).clicked()
 }

@@ -87,6 +87,9 @@ pub(crate) struct Contents {
     pub sketch: Option<SketchState>,
     /// The design's units (`mm`, `cm`, `m`, `in`, `ft`).
     pub units: String,
+    /// Electronics' status, while it is shown (BluePrint Edition): its notes, each with whether it
+    /// is an error, at the bar's left end, and the pointer's grid coordinates.
+    pub electronics: Option<(Vec<(String, bool)>, Option<String>)>,
     /// The mouse mapping's name.
     pub navigation: String,
 }
@@ -107,6 +110,7 @@ pub(crate) fn contents(app: &SolveApp) -> Contents {
         sketch: sketch.map(SketchState::of),
         units: app.session.doc.units.clone(),
         navigation: crate::prefs::nav_preset(&app.preferences.nav).translated_label().to_string(),
+        electronics: crate::craft_workspaces::electronics_status(app),
     }
 }
 
@@ -155,6 +159,9 @@ fn paint(app: &mut SolveApp, ui: &mut egui::Ui, contents: &Contents) {
     if let Some(editing) = &contents.editing {
         items.push(("status:editing", editing.clone(), t.text_dim, None));
     }
+    if let Some(pointer) = contents.electronics.as_ref().and_then(|(_, pointer)| pointer.clone()) {
+        items.push(("status:pointer", pointer, t.text_dim, None));
+    }
     for (handle, text, colour, dot) in items {
         let galley = painter.layout_no_wrap(text.clone(), font.clone(), colour);
         let dot_width = if dot.is_some() { t.space_8 + t.space_6 } else { 0.0 };
@@ -174,6 +181,26 @@ fn paint(app: &mut SolveApp, ui: &mut egui::Ui, contents: &Contents) {
         ui.interact(item, egui::Id::unique(handle), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
         crate::scenario::publish_target(handle, item);
         right = item.left();
+    }
+
+    // Electronics' notes from the left end, while they fit: the free end is for such hints.
+    let mut x = left;
+    for (i, (text, error)) in contents.electronics.iter().flat_map(|(notes, _)| notes).enumerate() {
+        let colour = if *error { t.error } else { t.text_dim };
+        let galley = painter.layout_no_wrap(text.clone(), font.clone(), colour);
+        let rule = if i == 0 { 0.0 } else { 2.0 * t.space_6 };
+        if x + rule + galley.size().x > right - t.space_6 {
+            break;
+        }
+        if i > 0 {
+            t.secondary_vline(&painter, x + t.space_6, (r.top() + t.space_6)..=(r.bottom() - t.space_6), t.border);
+        }
+        x += rule;
+        let rise = egui::galley_cap_ink_rise(&painter, &galley);
+        painter.galley(pos2(x, r.center().y - galley.size().y / 2.0 - rise), galley.clone(), colour);
+        let item = Rect::from_min_max(pos2(x, r.top()), pos2(x + galley.size().x, r.bottom()));
+        ui.interact(item, egui::Id::unique(("status:electronics", i)), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+        x = item.right();
     }
 }
 

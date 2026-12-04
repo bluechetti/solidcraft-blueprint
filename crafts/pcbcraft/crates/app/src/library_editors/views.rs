@@ -402,7 +402,7 @@ impl PcbApp {
         // The bar the canvas measured this frame moves this pane's presentation of the drawing.
         let bar = doc.navigation_bar.take();
         if let Some(bar) = &bar
-            && let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, view, bar, &name, false, false)
+            && let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, view, bar, &name, false, false, None)
         {
             doc.camera.navigate_bar(command);
             ui.ctx().request_repaint();

@@ -114,7 +114,7 @@ impl PcbApp {
             let (_, response) = ui.allocate_exact_size(canvas.size(), Sense::click_and_drag());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::GenericContainer, ui.is_enabled(), "Fabrication canvas"));
             paint(ui, response, state, navigation);
-            if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false) {
+            if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false, None) {
                 state.camera.navigate_bar(command);
                 ui.ctx().request_repaint();
             }

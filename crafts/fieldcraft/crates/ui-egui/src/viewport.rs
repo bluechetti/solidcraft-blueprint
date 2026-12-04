@@ -96,6 +96,11 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui) {
     if !external && !app.capturing {
         hover(app, &response);
     }
+    // The hovered item's raw reference (`face F1:+z of body Bracket`), under its name in words.
+    if !external && let Some(raw) = app.pick.hover.as_ref().map(|item| item.describe()).filter(|raw| app.pick.hover.as_ref().is_some_and(|item| item.friendly() != *raw)) {
+        use solidcraft_ui_kit::BackingTooltipExt as _;
+        response.clone().backing_on_hover_text(raw);
+    }
     if !external {
         context_menu(app, &response);
     }
@@ -323,9 +328,11 @@ fn hover_label(app: &ModelApp, painter: &egui::Painter, t: &Tokens) {
         return;
     }
     let k = solidcraft_theme::Tokens::get();
-    let galley = painter.layout_no_wrap(item.describe(), egui::FontId::proportional(k.font_body), t.overlay_text);
+    // In words; the raw reference is the tooltip below the pointer (`viewport`), so the
+    // label sits above it.
+    let galley = painter.layout_no_wrap(item.friendly(), egui::FontId::proportional(k.font_body), t.overlay_text);
     let pad = vec2(k.space_4, k.space_2);
-    let r = Rect::from_min_size(at + vec2(k.space_14, k.space_14), galley.size()).expand2(pad);
+    let r = Rect::from_min_size(at + vec2(k.space_14, -k.space_14 - galley.size().y), galley.size()).expand2(pad);
     painter.rect_filled(r, k.radius_sm, t.overlay);
     painter.galley(r.min + pad, galley, t.overlay_text);
 }

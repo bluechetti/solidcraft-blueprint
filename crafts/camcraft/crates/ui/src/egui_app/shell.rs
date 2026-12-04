@@ -17,6 +17,7 @@
 // this file names egui_wgpu's re-export, so Renderer and View3D cannot drift
 // apart onto different wgpu majors.
 use egui_wgpu::wgpu;
+use solidcraft_ui_kit::BackingTooltipExt as _;
 
 use crate::interact;
 use crate::state::{DragMode, State};
@@ -370,7 +371,7 @@ fn viewport_panel(
             let label = if sim.playing { "Pause" } else { "Play" };
             if ui
                 .button(label)
-                .on_hover_text("Start or stop the tool at the playhead")
+                .backing_on_hover_text("Start or stop the tool at the playhead")
                 .clicked()
             {
                 if at_end {
@@ -382,7 +383,7 @@ fn viewport_panel(
                     sim.playing = !sim.playing;
                 }
             }
-            if ui.button("Stop").on_hover_text("Leave simulation").clicked() {
+            if ui.button("Stop").backing_on_hover_text("Leave simulation").clicked() {
                 stop = true;
             }
             if total > 0.0 {
@@ -439,13 +440,13 @@ fn viewport_panel(
             ui.label(crate::actions::deviate_readout(&ps.dev, state.units()));
             if ps.dev.rest_cells > 0
                 && let Some(q) = ps.dev.max_rest_at
-                && ui.button("Frame rest").on_hover_text("Look at the worst uncut cell").clicked()
+                && ui.button("Frame rest").backing_on_hover_text("Look at the worst uncut cell").clicked()
             {
                 fly = Some([q.x, q.y, q.z]);
             }
             if ps.dev.gouge_cells > 0
                 && let Some(q) = ps.dev.max_gouge_at
-                && ui.button("Frame gouge").on_hover_text("Look at the deepest overcut cell").clicked()
+                && ui.button("Frame gouge").backing_on_hover_text("Look at the deepest overcut cell").clicked()
             {
                 fly = Some([q.x, q.y, q.z]);
             }
@@ -473,6 +474,19 @@ fn viewport_panel(
         // target); `interact` hit-tests pointers against viewport_rect,
         // set below - no separate size channel since M-g.
         *viewport_points = [avail.x.max(1.0), avail.y.max(1.0)];
+    }
+    // Hosted, the host's view background under the transparent 3D image (BluePrint Edition).
+    if super::hosted() {
+        let t = solidcraft_theme::Tokens::get();
+        let rect = egui::Rect::from_min_size(ui.cursor().min, avail);
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(rect.left_top(), t.viewport_top);
+        mesh.colored_vertex(rect.right_top(), t.viewport_top);
+        mesh.colored_vertex(rect.right_bottom(), t.viewport_bottom);
+        mesh.colored_vertex(rect.left_bottom(), t.viewport_bottom);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        ui.painter().add(egui::Shape::mesh(mesh));
     }
     let resp = ui.add(
         egui::Image::from_texture(egui::load::SizedTexture::new(tex, avail))
@@ -504,6 +518,9 @@ fn viewport_panel(
     // `line_scroll_speed` pixels into smooth_scroll_delta, so undo it here
     // (the imgui shell sees raw mouse_wheel = notches).
     let line_px = ui.ctx().options(|o| o.input_options.line_scroll_speed).max(1.0);
+    // Hosted: where a right press landed, until it pans or opens the view's menu.
+    let right_id = resp.id.with("host_right_press");
+    let right_released = ui.input(|i| i.pointer.button_released(egui::PointerButton::Secondary));
     let (pos, mods, mid_press, right_press, left_pressed, left_released, other_released, motion, wheel) =
         ui.input(|a| {
             let p = &a.pointer;
@@ -565,7 +582,13 @@ fn viewport_panel(
                     state.drag = Some(DragMode::Orbit);
                 }
                 if right_press {
-                    state.drag = Some(DragMode::Pan);
+                    if host {
+                        // Hosted, a right click opens the view's menu and a right drag pans,
+                        // as in the host's own view: the pan waits for the travel.
+                        ui.data_mut(|d| d.insert_temp(right_id, parr(p)));
+                    } else {
+                        state.drag = Some(DragMode::Pan);
+                    }
                 }
                 // #1198 b: a press on a move ball starts the body drag and is
                 // never remembered as a pick/orbit press - the ball wins.
@@ -642,6 +665,12 @@ fn viewport_panel(
     if other_released && state.drag.is_some() {
         state.drag = None;
     }
+    if right_released && let Some(q) = ui.data_mut(|d| d.remove_temp::<[f32; 2]>(right_id)) {
+        // A right press released where it landed: the view's menu, at the pointer.
+        if let Some(p) = pos.filter(|p| p.distance(egui::pos2(q[0], q[1])) <= interact::CLICK_TRAVEL_PX) {
+            ui.data_mut(|d| d.insert_temp(right_id.with("menu"), p));
+        }
+    }
 
     // Motion: drags move the camera; a held-but-not-yet-dragging left
     // button promotes to orbit past the travel threshold. Hover recomputes
@@ -662,6 +691,12 @@ fn viewport_panel(
             Some(DragMode::Orbit) => state.cam.orbit(motion.x, motion.y),
             Some(DragMode::Pan) => state.cam.pan(motion.x, motion.y),
             Some(DragMode::Zoom) => state.cam.zoom(-motion.y * 0.05),
+            None if ui.data(|d| d.get_temp::<[f32; 2]>(right_id)).zip(pos).is_some_and(|(q, p)| p.distance(egui::pos2(q[0], q[1])) > interact::CLICK_TRAVEL_PX) => {
+                // A hosted right drag past the travel pans from here on.
+                ui.data_mut(|d| d.remove::<[f32; 2]>(right_id));
+                state.drag = Some(DragMode::Pan);
+                state.cam.pan(motion.x, motion.y);
+            }
             None => {
                 if let Some(b) = state.pick_box.as_mut()
                     && let Some(p) = pos
@@ -680,6 +715,9 @@ fn viewport_panel(
                 }
             }
         }
+    }
+    if host {
+        view_menu(ui, state, right_id.with("menu"));
     }
     if let Some(p) = pos {
         crate::frame_cost::time("ui/viewport.hover", || interact::update_hover(state, parr(p), left_press.is_some() || state.body_drag.is_some() || state.body_turn.is_some()));
@@ -1114,4 +1152,40 @@ pub(crate) mod headless {
         }
         Ok((state, op_ok))
     }
+}
+
+
+/// The view's menu, drawn by a host (`host_menu`): Frame all, the grid, the origin axes and every
+/// toolpath, and the projection. Open where a right click landed until a row is picked, a press
+/// lands elsewhere, or Escape.
+fn view_menu(ui: &mut egui::Ui, state: &mut State, id: egui::Id) {
+    use super::host_menu::Row;
+    use crate::viewport::ProjectionMode;
+    let Some(at) = ui.data(|d| d.get_temp::<egui::Pos2>(id)) else { return };
+    let perspective = state.cam.projection == ProjectionMode::Perspective;
+    let rows = [
+        Row::item("Frame all", true),
+        Row::Separator,
+        Row::check("Grid", state.show_grid),
+        Row::check("Origin axes", state.show_world_axes),
+        Row::check("All toolpaths", state.show_all_paths),
+        Row::Separator,
+        Row::Item { label: "Perspective".into(), enabled: true, checked: Some(perspective), why: None },
+        Row::Item { label: "Orthographic".into(), enabled: true, checked: Some(!perspective), why: None },
+    ];
+    let (picked, panel) = super::host_menu::show(ui.ctx(), id, at, &rows);
+    match picked {
+        Some(0) => crate::actions::frame_all(state),
+        Some(2) => state.show_grid = !state.show_grid,
+        Some(3) => state.show_world_axes = !state.show_world_axes,
+        Some(4) => state.toggle_all_toolpaths(),
+        Some(6) => state.cam.projection = ProjectionMode::Perspective,
+        Some(7) => state.cam.projection = ProjectionMode::Orthographic,
+        _ => {
+            if !super::host_menu::dismissed(ui.ctx(), panel) {
+                return;
+            }
+        }
+    }
+    ui.data_mut(|d| d.remove::<egui::Pos2>(id));
 }

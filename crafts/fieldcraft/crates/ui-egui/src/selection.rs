@@ -122,6 +122,28 @@ impl Item {
         }
     }
 
+    /// The item as a person reads it: `the top face of Bracket` for a face named by the side it
+    /// faces (`F1:+z`), `face F3 of Bracket` for any other, `Bracket` for a body; mesh items as
+    /// [`Self::describe`] has them. The raw reference stays in [`Self::describe`].
+    pub fn friendly(&self) -> String {
+        let Item::Geometry(g) = self else { return self.describe() };
+        let Some(name) = g.entity.name() else { return g.body.clone() };
+        let kind = g.entity.kind();
+        let side = name.split_once(':').and_then(|(_, hint)| match hint {
+            "+z" => Some("top"),
+            "-z" => Some("bottom"),
+            "+x" => Some("right"),
+            "-x" => Some("left"),
+            "+y" => Some("back"),
+            "-y" => Some("front"),
+            _ => None,
+        });
+        match side {
+            Some(side) if kind == "face" => format!("the {side} face of {}", g.body),
+            _ => format!("{kind} {name} of {}", g.body),
+        }
+    }
+
     /// The item as JSON: a geometry reference (`{"body", "face"}`), `{"node"}`, `{"element"}` or
     /// `{"element", "face"}`.
     pub fn to_json(&self) -> Value {

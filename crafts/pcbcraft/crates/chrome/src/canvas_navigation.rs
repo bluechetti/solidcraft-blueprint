@@ -33,8 +33,21 @@ macro_rules! slot {
     };
 }
 
-/// The bar's buttons, left to right.
-const SLOTS: &[Slot] = &[slot!("zoom_out", "zoom_out"), slot!("zoom_in", "zoom_in"), slot!("fit", "fit"), slot!("zoom_selection", "zoom_selection")];
+/// The bar's buttons, left to right; then, embedded in BluePrint Edition, a rule and the Grid menu.
+const SLOTS: &[Slot] = &[
+    slot!("zoom_out", "zoom_out"),
+    slot!("zoom_in", "zoom_in"),
+    slot!("fit", "fit"),
+    slot!("zoom_selection", "zoom_selection"),
+    Slot { kind: NavigationKind::Separator, icon: "", ..slot!("separator", "") },
+    Slot { kind: NavigationKind::Menu, ..slot!("grid", "grid") },
+];
+
+/// The bar's slots, with the Grid menu when `grid`.
+fn bar(grid: bool) -> NavigationBar {
+    let ids: &[&str] = if grid { &["zoom_out", "zoom_in", "fit", "zoom_selection", "separator", "grid"] } else { CATALOGUE.default_bar };
+    NavigationBar { slots: ids.iter().map(|id| (*id).to_owned()).collect(), ..NavigationBar::default() }
+}
 
 static CATALOGUE: Catalogue =
     Catalogue { slots: SLOTS, default_bar: &["zoom_out", "zoom_in", "fit", "zoom_selection"], value_menus: &[], icon_menus: &[], strong: &[] };
@@ -95,9 +108,16 @@ fn tooltip(response: &Response, along: Rect, edge: NavigationEdge, label: &str, 
 /// when not even More fits. The bar is moved onto whole points, since a split or a card can
 /// leave `content` with a fractional edge.
 pub fn layout(content: Rect, zoom_to_selection: bool) -> BarLayout {
-    // The toolkit keeps one catalogue per process; PCBcraft installs only this one.
+    layout_with_grid(content, zoom_to_selection, false)
+}
+
+/// [`layout`], with the Grid menu at the end when `grid` (embedded, where PCBcraft's status bar
+/// and its grid button fold into the host's: `show_with_grid`).
+pub fn layout_with_grid(content: Rect, zoom_to_selection: bool, grid: bool) -> BarLayout {
+    // The toolkit keeps one catalogue per process; standalone, PCBcraft installs only this one.
+    // Embedded, the host's is installed first, so the slots are looked up in PCBcraft's own.
     navigation_bar::install_catalogue(&CATALOGUE);
-    let mut bar = nav_bar_layout::measure(content, &NavigationBar::default(), |slot| zoom_to_selection || slot.id != "zoom_selection", |_| 0.0);
+    let mut bar = nav_bar_layout::measure_in(content, &bar(grid), SLOTS, |slot| zoom_to_selection || slot.id != "zoom_selection", |_| 0.0);
     if bar.rect.is_positive() {
         let shift = bar.rect.min.round() - bar.rect.min;
         bar.rect = bar.rect.translate(shift);
@@ -116,6 +136,21 @@ pub fn layout(content: Rect, zoom_to_selection: bool) -> BarLayout {
 /// bar or in More, is drawn faded, reports itself as disabled and explains the missing selection on hover.
 /// A disabled `ui` blocks the whole bar and closes an open More.
 pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selection: bool, sheet: bool) -> Option<Command> {
+    show_with_grid(ui, id, scope, bar, canvas, selection, sheet, None)
+}
+
+/// [`show`], with the Grid menu's contents drawn by `grid` in its popup (`{scope}:grid`).
+#[allow(clippy::too_many_arguments)]
+pub fn show_with_grid(
+    ui: &Ui,
+    id: Id,
+    scope: &str,
+    bar: &BarLayout,
+    canvas: &str,
+    selection: bool,
+    sheet: bool,
+    mut grid: Option<&mut dyn FnMut(&mut Ui)>,
+) -> Option<Command> {
     if !bar.rect.is_positive() {
         return None;
     }
@@ -147,6 +182,28 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
                 // Separators share one id: painted, never a button (two would clash).
                 if slot.kind == NavigationKind::Separator {
                     solidcraft_ui_kit::navigation_separator(ui, *rect);
+                    continue;
+                }
+                if slot.id == "grid" {
+                    let popup = ui.make_persistent_id(("nav_slot", "grid")).with("popup");
+                    let open = egui::Popup::is_id_open(ui.ctx(), popup);
+                    let button =
+                        NavigationButton { id: "grid", kind: NavigationKind::Menu, icon: "grid", label: "Grid", selected: open, labels: false, menu: true };
+                    let response = solidcraft_ui_kit::navigation_button(ui, *rect, button);
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("Grid ({canvas})")));
+                    crate::automation::publish(ui, &response, format!("{scope}:grid"));
+                    if !open {
+                        tooltip(&response, bar.rect, prefs.edge, "Grid and units", Some("N"), false);
+                    }
+                    if let Some(grid) = grid.as_mut() {
+                        Container::new(ui.ctx(), Surface::Popup)
+                            .menu(&response)
+                            .frame(solidcraft_ui_kit::navigation_popup_frame())
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .align(egui::RectAlign::TOP)
+                            .gap(solidcraft_ui_kit::NAV_POPUP_GAP)
+                            .show(|ui| grid(ui));
+                    }
                     continue;
                 }
                 let (command, label, key) = describe(slot.id, sheet);
@@ -187,7 +244,7 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
                     .show(|ui| {
                         ui.set_width(solidcraft_ui_kit::NAV_MORE_WIDTH - inset);
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        for slot in &bar.overflow {
+                        for slot in bar.overflow.iter().filter(|slot| slot.kind == NavigationKind::Action) {
                             let (command, label, key) = describe(slot.id, sheet);
                             // The row's own disabled flag only stops clicks; the scope also fades it.
                             let response = ui

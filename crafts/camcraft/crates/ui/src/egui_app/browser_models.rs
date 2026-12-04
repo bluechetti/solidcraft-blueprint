@@ -25,7 +25,7 @@ pub(super) fn rows(
         push_row(
             rows,
             leaves,
-            "(no models yet)".into(),
+            super::browser_tree::placeholder("no models yet"),
             String::new(),
             painted::Kind::Section,
             None,

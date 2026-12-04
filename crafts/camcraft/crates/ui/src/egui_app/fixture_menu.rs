@@ -13,6 +13,7 @@
 //! consulted.
 
 use egui::{Rect, Sense, Ui, Vec2};
+use solidcraft_ui_kit::BackingTooltipExt as _;
 
 use camcraft_app::{model, model_group, setup};
 
@@ -189,6 +190,23 @@ pub(super) fn fixture_menu(ui: &mut Ui, state: &mut State, pal: &Tokens, rect: R
     let (anchor, width) = g.tree_anchor(rect, ui.ctx().content_rect(), ix, pal.row_height);
     let panel = Rect::from_min_size(anchor, Vec2::new(width, lines.len() as f32 * pal.row_height));
     let mut chosen: Option<usize> = None;
+    // Drawn by a host: its context menu, the same rows (`host_menu`).
+    let hosted = super::shell::host_chrome();
+    let panel = if hosted {
+        let rows: Vec<super::host_menu::Row> = lines
+            .iter()
+            .map(|(label, cmd)| {
+                let why = cmd.as_ref().and_then(|cmd| state.browser_build.then(|| crate::browser_files::refusal(cmd, false)).flatten());
+                super::host_menu::Row::Item { label: label.clone(), enabled: cmd.is_some() && why.is_none(), checked: None, why: why.map(|w| w.to_string()) }
+            })
+            .collect();
+        let (picked, rect) = super::host_menu::show(ui.ctx(), ui.scope_id().with(("fixture-menu", ix)), anchor, &rows);
+        chosen = picked;
+        rect
+    } else {
+        panel
+    };
+    if !hosted {
     egui::Area::new(ui.scope_id().with(("fixture-menu", ix)))
         .fixed_pos(anchor)
         .order(egui::Order::Foreground)
@@ -212,7 +230,7 @@ pub(super) fn fixture_menu(ui: &mut Ui, state: &mut State, pal: &Tokens, rect: R
                         ui.interact(r, ui.scope_id().with(("fixture-menu-row", k)), Sense::click())
                     }).inner;
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, live, label));
-                    if let Some(why) = why { resp.on_disabled_hover_text(why) } else { resp }
+                    if let Some(why) = why { resp.backing_on_disabled_hover_text(why) } else { resp }
                 });
                 if resp.as_ref().is_some_and(egui::Response::hovered) {
                     p.rect_filled(r, 0.0, pal.field_hover);
@@ -229,12 +247,13 @@ pub(super) fn fixture_menu(ui: &mut Ui, state: &mut State, pal: &Tokens, rect: R
                 }
             }
         });
+    }
     if let Some(k) = chosen {
         if let Some((_, Some(cmd))) = lines.into_iter().nth(k) {
             state.pending.push_back(cmd);
         }
         state.tree_menu = None;
-    } else if ui.input(|i| {
+    } else if (hosted && super::host_menu::dismissed(ui.ctx(), panel)) || ui.input(|i| {
         i.pointer.button_pressed(egui::PointerButton::Primary)
             && i.pointer.hover_pos().is_none_or(|pos| !panel.contains(pos))
     }) {

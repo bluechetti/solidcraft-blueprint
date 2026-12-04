@@ -1640,11 +1640,11 @@ fn message_id_list_guard_finds_a_bare_label_among_ids_but_skips_tests() {
 /// may only go down. Lower a number when a Craft moves onto the kit; never raise one.
 const CRAFT_UI: &[(&str, usize, usize, usize)] = &[
     // (crate source folder, raw egui controls, literal colours, raw tooltips)
-    ("crafts/camcraft/crates/ui/src", 617, 32, 400),
+    ("crafts/camcraft/crates/ui/src", 617, 32, 386),
     ("crafts/camcraft/crates/ui-kit/src", 6, 116, 0),
     ("crafts/fieldcraft/crates/ui-egui/src", 24, 83, 0),
-    ("crafts/pcbcraft/crates/app/src", 117, 18, 55),
-    ("crafts/pcbcraft/crates/chrome/src", 22, 79, 38),
+    ("crafts/pcbcraft/crates/app/src", 117, 18, 53),
+    ("crafts/pcbcraft/crates/chrome/src", 22, 79, 25),
 ];
 
 /// Raw egui controls, literal colours and raw tooltip calls in one Craft folder, outside tests.
@@ -1695,6 +1695,9 @@ fn embedded_crafts_only_come_closer_to_the_kit() {
                 "{dir}: {} raw egui controls (at most {controls}), {} literal colours (at most {colours}), {} raw tooltips (at most {tooltips}); use the kit's controls, theme tokens and BackingTooltipExt",
                 found.0, found.1, found.2
             ));
+        } else if found != (*controls, *colours, *tooltips) {
+            // A ratchet only turns one way: a count that came down is the new limit.
+            failures.push(format!("{dir}: now {found:?}; lower its CRAFT_UI limits to ({}, {}, {})", found.0, found.1, found.2));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
