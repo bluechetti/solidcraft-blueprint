@@ -352,6 +352,10 @@ mod tests {
         let board = sent["result"]["body"].as_str().unwrap_or("Board").to_owned();
         assert!(h.app.session.selection.iter().any(|s| matches!(s, solidcraft_engine::Sel::Body { name } if *name == board)), "the board is selected");
         assert!(h.app.cam.back().z < 0.0, "turned to look from below, at the board: {:?}", h.app.cam.back());
+        // Framed with the plate it is on, so the plate is not cropped (P17).
+        let framed = crate::pcb_link::shown_bounds(&h.app, &board).expect("the board and the plate");
+        let plate = crate::viewport::bodies_bounds(&h.app, ["Plate".to_owned()]).expect("the plate");
+        assert_eq!(framed.union(&plate), framed, "the plate is in the frame");
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert_eq!(said, tr!("ui.pcb_link.auto_off_after_send"));
         let status = h.call("electronics.execute", json!({"command": "link.status"}));
@@ -468,5 +472,33 @@ mod tests {
         h.frames(2);
         assert!(crate::craft_stale::stale(&h.app).is_empty());
         assert!(h.app.craft_workspaces.stale_closed.is_empty(), "up to date: the next change shows it again");
+    }
+
+    /// The links are kept with their hash in the design's file: a reopened design knows
+    /// Manufacture is out of date before Manufacture opens its setups (P17). CamCraft is not
+    /// made in unit tests, so the design's file is given the link as a save keeps it.
+    #[test]
+    fn a_reopened_design_knows_manufacture_is_stale_before_manufacture_opens() {
+        let mut h = plate_and_post();
+        let sent = send_to(&mut h, json!({"to": "manufacture", "body": "Post"}));
+        assert_eq!(sent["ok"], true, "{sent}");
+        let link = crate::cam_link::kept(&h.app).expect("the link");
+        h.app.session.doc_mut().metadata.0.insert(crate::craft_keep::KEY.to_owned(), json!({crate::craft_keep::CAM_LINK: link}));
+        // As opened again: Manufacture has not opened the work.
+        h.app.craft_workspaces.cam = crate::cam_link::State::default();
+        crate::workspace::enter(&mut h.app, "design").unwrap();
+        h.frames(2);
+        assert!(crate::craft_stale::stale(&h.app).is_empty(), "as saved");
+        assert!(crate::cam_link::badge(&h.app, "Post").is_some_and(|b| b.fill != solidcraft_theme::Tokens::get().warning));
+        h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [28, 18, 30], "operation": "cut", "targets": ["Post"]})).unwrap();
+        h.frames(2);
+        assert!(crate::cam_link::linked_body(&h.app).is_none(), "Manufacture has not opened the setups");
+        assert_eq!(crate::craft_stale::stale(&h.app), [Craft::Manufacture]);
+        assert!(crate::cam_link::badge(&h.app, "Post").is_some_and(|b| b.fill == solidcraft_theme::Tokens::get().warning), "the body's badge warns");
+        assert!(crate::cam_link::badge(&h.app, "Plate").is_none());
+        // Update all: taken when Manufacture opens them.
+        crate::craft_stale::update_all(&mut h.app).unwrap();
+        h.frames(1);
+        assert!(crate::craft_stale::stale(&h.app).is_empty());
     }
 }

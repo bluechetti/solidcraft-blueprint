@@ -6820,6 +6820,11 @@ pub(crate) fn feature_bounds(app: &SolveApp, id: u64) -> Option<solidcraft_engin
     bounds_of(app, feature_parts(app, id, false).into_iter())
 }
 
+/// The box around the bodies named, as shown; `None` when none of them is.
+pub(crate) fn bodies_bounds(app: &SolveApp, names: impl IntoIterator<Item = String>) -> Option<solidcraft_engine::geom::Aabb3> {
+    bounds_of(app, names.into_iter().map(|name| Sel::Body { name }))
+}
+
 fn bounds_of(app: &SolveApp, items: impl Iterator<Item = Sel>) -> Option<solidcraft_engine::geom::Aabb3> {
     let st = crate::open_meshing::shown_world(app);
     let mut b = solidcraft_engine::geom::Aabb3::EMPTY;

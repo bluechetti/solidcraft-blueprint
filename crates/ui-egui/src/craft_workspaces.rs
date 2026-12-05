@@ -994,7 +994,8 @@ pub(crate) mod hosts {
                     }
                     if setup
                         && new
-                        && let Err(why) = tool(shell, "fit_stock", serde_json::json!({}))
+                        // About this body only: the job's other parts have setups of their own.
+                        && let Err(why) = tool(shell, "fit_stock", serde_json::json!({"models": [name]}))
                     {
                         log::warn!("Manufacture: the stock of {name}'s setup was not fitted: {why}");
                     }

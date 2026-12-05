@@ -538,10 +538,14 @@ fn send_to_design(app: &mut SolveApp, show: bool) -> Result<Value, String> {
     if show {
         crate::workspace::enter(app, "design")?;
         app.run("select.set", json!({"items": [{"type": "body", "name": body}]}))?;
-        // Shown, not just selected: turned to face the board's side of the face, then framed. A
-        // board on the underside was hidden behind the part (P15).
+        // Shown, not just selected: turned to face the board's side of the face, then framed
+        // with the part it is on, so the part is not cropped (P17). A board on the underside was
+        // hidden behind the part (P15).
         face_the_board(app, n);
-        app.animate_view("fit");
+        match shown_bounds(app, &body) {
+            Some(bounds) => app.frame_bounds(bounds),
+            None => app.animate_view("fit"),
+        }
     }
     Ok(json!({
         "body": body,
@@ -551,6 +555,12 @@ fn send_to_design(app: &mut SolveApp, show: bool) -> Result<Value, String> {
         "estimated": estimated.iter().map(|(p, why)| json!({"reference": p.reference, "why": why})).collect::<Vec<_>>(),
         "mounts": items.iter().map(|m| json!({"name": m.name, "hole": m.id, "center": m.center, "diameter": m.diameter})).collect::<Vec<_>>(),
     }))
+}
+
+/// What Send Board to Design frames: the board `body` and the part whose face it came from.
+pub(crate) fn shown_bounds(app: &SolveApp, body: &str) -> Option<solidcraft_engine::geom::Aabb3> {
+    let part = app.craft_workspaces.pcb.link.as_ref().map(|l| l.body.clone());
+    crate::viewport::bodies_bounds(app, std::iter::once(body.to_owned()).chain(part))
 }
 
 /// Turn the camera, if the board's side of the face `n` points away from it, to look at that

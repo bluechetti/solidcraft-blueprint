@@ -1,7 +1,8 @@
 //! BluePrint Edition: a short tour the first time each linked workspace (Simulate, Manufacture,
 //! Electronics) is shown. Three or four steps in SolidCraft's own toast, bottom-centre over the
 //! view, clear of the Craft's side panels: how work comes in (Send to), the link strip, and
-//! Update. **Next** steps on, **Skip tour** or the × ends it; Help ▸ Workspace Tour shows it
+//! Update. What floats over the workspace (a Craft's dialog, toast or notice) keeps its place:
+//! the card moves to the top centre, or to a bottom corner, clear of it ([`place`]). **Next** steps on, **Skip tour** or the × ends it; Help ▸ Workspace Tour shows it
 //! again.
 //!
 //! Which tours were seen is kept in SolidCraft's settings folder (`crafts/tours.json`), so
@@ -112,14 +113,19 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, craft: Craft, free: egui::
         free.max.y -= crate::ui_kit::NavigationMetrics::for_size(app.preferences.navigation_bar.size).height() + crate::ui_kit::NAV_BOTTOM + t.space_8;
     }
     let mut picked = None;
-    egui::Area::new(egui::Id::unique("craft_tour"))
+    let id = egui::Id::unique("craft_tour");
+    let size_id = id.with("size");
+    let size = ui.ctx().data(|d| d.get_temp::<egui::Vec2>(size_id)).unwrap_or(egui::vec2(440.0, 120.0));
+    let slot = slot(free, place(free, size, &floating(ui.ctx(), id, free)));
+    egui::Area::new(id)
         .order(egui::Order::Foreground)
         .fixed_pos(free.min)
         .constrain(false)
         .interactable(true)
         .show(ui.ctx(), |ui| {
             ui.set_clip_rect(free);
-            if let Some(shown) = toast::show(ui, free, toast::Place::Centre, text, toast::Lead::Dot(false), &actions, extras) {
+            if let Some(shown) = toast::show(ui, slot, toast::Place::Centre, text, toast::Lead::Dot(false), &actions, extras) {
+                ui.ctx().data_mut(|d| d.insert_temp(size_id, shown.rect.size()));
                 crate::scenario::publish_rect("toast:craft_tour", shown.rect);
                 for (i, button) in shown.buttons.iter().enumerate() {
                     crate::scenario::publish_target(&format!("toast:craft_tour:button:{i}"), *button);
@@ -131,5 +137,85 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, craft: Craft, free: egui::
         Some(true) => app.craft_workspaces.tour.step = Some((craft, index + 1)),
         Some(false) => app.craft_workspaces.tour.step = None,
         None => {}
+    }
+}
+
+/// What floats over `free` (as last drawn): windows, notices and toasts, egui's areas of the
+/// middle and foreground orders but the tour (`own`) and tooltips. An area over most of `free` is
+/// the workspace itself, not something floating on it.
+fn floating(ctx: &egui::Context, own: egui::Id, free: egui::Rect) -> Vec<egui::Rect> {
+    ctx.memory(|m| {
+        m.areas()
+            .visible_layer_ids()
+            .into_iter()
+            .filter(|layer| matches!(layer.order, egui::Order::Middle | egui::Order::Foreground) && layer.id != own)
+            .filter_map(|layer| m.area_rect(layer.id))
+            .filter(|r| r.is_positive() && r.intersects(free) && r.area() < 0.6 * free.area())
+            .collect()
+    })
+}
+
+/// Where a card of `size` goes in `free`, clear of `floating`: the bottom centre (above the
+/// navigation bar, clear of the Craft's side panels), else the top centre, else a bottom corner,
+/// else a top corner; a place over the view's centre (where the model is) only when no other is
+/// clear. The bottom centre when nothing is clear.
+fn place(free: egui::Rect, size: egui::Vec2, floating: &[egui::Rect]) -> egui::Rect {
+    let size = egui::vec2(size.x.min(free.width()), size.y.min(free.height()));
+    let at = |x: f32, y: f32| egui::Rect::from_min_size(egui::pos2(x, y), size);
+    let (centre, left, right) = (free.center().x - size.x / 2.0, free.left(), free.right() - size.x);
+    let (bottom, top) = (free.bottom() - size.y, free.top());
+    let spots = [at(centre, bottom), at(centre, top), at(left, bottom), at(right, bottom), at(left, top), at(right, top)];
+    let clear = |r: &egui::Rect| !floating.iter().any(|f| f.intersects(*r));
+    spots
+        .iter()
+        .find(|r| clear(r) && !r.contains(free.center()))
+        .or_else(|| spots.iter().find(|r| clear(r)))
+        .copied()
+        .unwrap_or(spots[0])
+}
+
+/// The part of `free` whose bottom centre is `card`'s: the toast lays a centre card there, as
+/// wide as its text (up to 440 points).
+fn slot(free: egui::Rect, card: egui::Rect) -> egui::Rect {
+    let half = (card.center().x - free.left()).min(free.right() - card.center().x).max(card.width() / 2.0);
+    egui::Rect::from_min_max(egui::pos2(card.center().x - half, free.top()), egui::pos2(card.center().x + half, card.bottom()))
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Rect, pos2, vec2};
+
+    const FREE: Rect = Rect { min: pos2(0.0, 0.0), max: pos2(1200.0, 800.0) };
+    const CARD: egui::Vec2 = vec2(440.0, 110.0);
+
+    #[test]
+    fn the_card_sits_at_the_bottom_centre_when_nothing_floats_there() {
+        let r = super::place(FREE, CARD, &[]);
+        assert_eq!((r.center().x, r.bottom()), (600.0, 800.0));
+    }
+
+    #[test]
+    fn a_dialog_or_toast_at_the_bottom_centre_sends_the_card_to_the_top() {
+        let dialog = Rect::from_min_max(pos2(300.0, 150.0), pos2(900.0, 780.0));
+        let r = super::place(FREE, CARD, &[dialog]);
+        assert!(!r.intersects(dialog), "{r:?}");
+        let toast = Rect::from_min_max(pos2(500.0, 650.0), pos2(1190.0, 790.0));
+        let r = super::place(FREE, CARD, &[toast]);
+        assert_eq!((r.center().x, r.top()), (600.0, 0.0), "the top centre");
+    }
+
+    #[test]
+    fn the_card_keeps_off_the_centre_of_a_short_view() {
+        let short = Rect::from_min_max(pos2(0.0, 0.0), pos2(1200.0, 200.0));
+        let r = super::place(short, CARD, &[]);
+        assert!(!r.contains(short.center()), "{r:?}");
+    }
+
+    #[test]
+    fn the_slot_puts_a_centre_toast_where_the_card_was_placed() {
+        let card = Rect::from_min_size(pos2(0.0, 690.0), CARD);
+        let slot = super::slot(FREE, card);
+        assert_eq!((slot.center().x, slot.bottom()), (card.center().x, card.bottom()));
+        assert!(slot.width() >= card.width());
     }
 }

@@ -263,7 +263,9 @@ The SolidCraft half is meant to be shared. Only the receiving end differs betwee
     shown, in SolidCraft's toast (`craft_tour.rs`): what it does, Send to, the link strip and
     Update. Skip Tour or the × ends it; Help ▸ Workspace Tour shows it again. The tours seen are
     kept in SolidCraft's settings folder (`crafts/tours.json`). It shows at the bottom centre of
-    the view, above the navigation bar, clear of the Crafts' side panels.
+    the view, above the navigation bar, clear of the Crafts' side panels; when a Craft's dialog,
+    toast or notice is there it moves to the top centre, or a bottom corner, clear of it and of
+    the view's centre.
 18. **A renamed face is said only when it was renamed.** After an update, FieldCraft reports a
     meshed face as renamed only when most of its mesh still lies on the design and mostly on a
     face of another name (`names.rs`, `rename_stale`); a face that moved (a longer body) lies on

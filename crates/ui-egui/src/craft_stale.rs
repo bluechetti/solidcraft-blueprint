@@ -8,8 +8,10 @@
 //! - a warning on its row under the design in the browser;
 //! - in Design, a small notice over the view, "Simulate is out of date", with **Update all**
 //!   and a close (×): closed, it stays away until another workspace goes stale (or the same one
-//!   again, after an update). It waits while the usage statistics notice is up, so a first run
-//!   does not stack the two.
+//!   again, after an update). While the usage statistics notice is up it shows above it.
+//!
+//! Simulate's and Manufacture's links are kept with their hash in the design's file, so a
+//! reopened design knows they are out of date before either opens its work.
 //!
 //! Simulate never updates by itself unless its setting says so: an update remeshes, and the
 //! results then need a new solve. Update all hands the geometry over at once; the remeshing runs

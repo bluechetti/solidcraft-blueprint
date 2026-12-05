@@ -17,6 +17,12 @@ const NEWEST: f64 = 0.05;
 /// so nothing was drawn.
 const IDLE_AFTER: f64 = 1.0;
 
+/// A mean time between frames (seconds) longer than this (under 20 FPS), with no input for
+/// [`IDLE_AFTER`], is an idle view drawn now and then (a blinking caret, a background job's
+/// note, a spinner), not a rendering rate: the readout says Idle rather than "3 FPS" (P17). An
+/// animation or an orbit draws at the display's rate.
+const SPARSE: f64 = 0.05;
+
 /// Frames the graph and the histogram keep: about four seconds at 60 frames per second.
 pub const HISTORY: usize = 240;
 
@@ -46,6 +52,10 @@ pub struct FrameRate {
     scene_key: u64,
     /// The top of the readout (and its details) drawn this frame, for what stacks above it.
     pub(crate) top: Option<f32>,
+    /// When the last input came (egui's time, seconds).
+    last_input: f64,
+    /// No input for [`IDLE_AFTER`]: frames now are the view drawn now and then, not rendering.
+    quiet: bool,
 }
 
 impl FrameRate {
@@ -84,10 +94,20 @@ impl FrameRate {
         (self.mean_dt > 0.0).then(|| 1.0 / self.mean_dt)
     }
 
-    /// The readout's text: rate and the matching time per frame, or 0 while the view is idle.
+    /// Notes this frame's input: `now` (egui's time, seconds) and whether any came. Without
+    /// input for [`IDLE_AFTER`], a sparse rate reads as idle ([`FrameRate::label`]).
+    pub fn input(&mut self, now: f64, any: bool) {
+        if any {
+            self.last_input = now;
+        }
+        self.quiet = now - self.last_input > IDLE_AFTER;
+    }
+
+    /// The readout's text: rate and the matching time per frame, or Idle while the view is idle
+    /// (nothing drawn for a while, or drawn only now and then with no input).
     pub fn label(&self) -> Option<String> {
-        if self.idle {
-            return Some("0 FPS".to_string());
+        if self.idle || (self.quiet && self.mean_dt > SPARSE) {
+            return Some(tr!("perf.idle").to_owned());
         }
         self.fps().map(|fps| format!("{fps:.0} FPS · {:.1} ms", 1000.0 * self.mean_dt))
     }
@@ -213,6 +233,8 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, 
     // counts only because of it. Arming here would wake the window once more, and that frame
     // would be another such maintenance frame, forever: the readout must let it go.
     let was_idle = app.frame_rate.idle;
+    let (now, any) = ctx.input(|i| (i.time, !i.events.is_empty() || i.pointer.any_down()));
+    app.frame_rate.input(now, any);
     let counted = app.frame_rate.record(dt);
     if counted {
         let rebuilt = app.frame_rate.scene_key != app.viewport.key;
@@ -220,7 +242,7 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, 
     }
     app.frame_rate.scene_key = app.viewport.key;
     if counted && !was_idle && app.frame_rate.fps().is_some() {
-        // Past IDLE_AFTER, so the frame it brings is read as idle ("0 FPS"): a wake inside the
+        // Past IDLE_AFTER, so the frame it brings is read as idle ("Idle"): a wake inside the
         // threshold would count as one more frame, which would arm the next one in turn.
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(IDLE_AFTER + 0.1));
     }
@@ -229,7 +251,7 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, 
     let font = FontId::monospace(t.font_body);
     let galley = painter.layout_no_wrap(text, font.clone(), t.text);
     // The box keeps the width of the widest reading, so it neither jumps with the digits nor
-    // shrinks to "0 FPS" when the view goes idle (#20134).
+    // shrinks to "Idle" when the view goes idle (#20134).
     let widest = painter.layout_no_wrap(WIDEST.to_string(), font.clone(), t.text).size().x;
     let size = vec2(galley.size().x.max(widest), galley.size().y) + vec2(16.0, 8.0);
     let r = Rect::from_min_size(pos2(rect.right() - MARGIN - size.x, rect.bottom() - MARGIN - size.y), size);
@@ -390,6 +412,22 @@ mod tests {
         assert_eq!(f.label().as_deref(), Some("60 FPS · 16.7 ms"));
     }
 
+    /// An untouched window drawn now and then (a few times a second) is idle, not rendering at
+    /// "3 FPS"; the same frames while the user works read their rate (P17).
+    #[test]
+    fn sparse_frames_without_input_read_idle() {
+        let mut f = FrameRate::default();
+        let mut now = 0.0;
+        for _ in 0..40 {
+            now += 0.33;
+            f.input(now, false);
+            f.record(0.33);
+        }
+        assert_eq!(f.label().as_deref(), Some(tr!("perf.idle")));
+        f.input(now + 0.01, true);
+        assert!(f.label().is_some_and(|l| l.starts_with("3 FPS")), "{:?}", f.label());
+    }
+
     #[test]
     fn hostile_times_are_left_out_and_a_pause_reads_idle() {
         let mut f = FrameRate::default();
@@ -403,13 +441,13 @@ mod tests {
         // Nothing drawn for 3 s: the view was idle, and the next frames start a new mean.
         assert!(!f.record(3.0));
         assert_eq!(f.fps(), None);
-        assert_eq!(f.label().as_deref(), Some("0 FPS"));
+        assert_eq!(f.label().as_deref(), Some(tr!("perf.idle")));
         f.record(1.0 / 60.0);
         assert!((f.fps().unwrap_or(0.0) - 60.0).abs() < 1e-6);
     }
 
     /// The readout must not keep an untouched window drawing: with it on, a frame asks for the
-    /// next one only after the idle gap (to show 0 FPS), and the idle frame asks for none.
+    /// next one only after the idle gap (to show Idle), and the idle frame asks for none.
     #[test]
     fn the_readout_asks_for_no_frames_of_its_own() {
         let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
@@ -432,10 +470,10 @@ mod tests {
         assert!(busy.is_some_and(|d| d.as_secs_f64() > 1.0), "a running readout asked for a frame after {busy:?}");
         let idle = frame(2.0);
         assert!(idle.is_some_and(|d| d.as_secs_f64() > 3600.0), "an idle readout asked for a frame after {idle:?}");
-        assert_eq!(app.frame_rate.label().as_deref(), Some("0 FPS"));
+        assert_eq!(app.frame_rate.label().as_deref(), Some(tr!("perf.idle")));
     }
 
-    /// The readout keeps one width whatever it reads (60 FPS, 9 FPS, 120 FPS, idle 0 FPS), so its
+    /// The readout keeps one width whatever it reads (60 FPS, 9 FPS, 120 FPS, Idle), so its
     /// box does not jump about while the number moves (#20134).
     #[test]
     fn the_readout_keeps_its_width_whatever_it_reads() {
@@ -460,8 +498,9 @@ mod tests {
         let (slow, l9) = width_after(&mut app, 1.0 / 9.0, 60);
         let (fast, l125) = width_after(&mut app, 1.0 / 125.0, 400);
         let (idle, l0) = width_after(&mut app, 3.0, 1);
-        assert_eq!((l60.as_deref(), l125.as_deref(), l0.as_deref()), (Some("60 FPS · 16.7 ms"), Some("125 FPS · 8.0 ms"), Some("0 FPS")));
-        assert!(l9.is_some_and(|l| l.starts_with("9 FPS")));
+        assert_eq!((l60.as_deref(), l125.as_deref(), l0.as_deref()), (Some("60 FPS · 16.7 ms"), Some("125 FPS · 8.0 ms"), Some(tr!("perf.idle"))));
+        // Untouched, 9 frames a second is the view drawn now and then: idle (P17).
+        assert_eq!(l9.as_deref(), Some(tr!("perf.idle")));
         assert!(steady.is_some());
         assert_eq!([slow, fast, idle], [steady; 3], "the readout's width changed with its text");
     }
@@ -495,7 +534,7 @@ mod tests {
         // The pass that sees the pause: the view is idle, and it asks for none either.
         let idle = frame(&mut app, 9.0 / 60.0 + 1.102);
         assert!(idle.is_some_and(|d| d.as_secs_f64() > 3600.0), "the idle frame asked for a frame after {idle:?}");
-        assert_eq!(app.frame_rate.label().as_deref(), Some("0 FPS"));
+        assert_eq!(app.frame_rate.label().as_deref(), Some(tr!("perf.idle")));
         // And a maintenance frame 50 ms after it — the app bar's plugin discovery collection,
         // which the window wakes for — counts as a frame, but must not arm the next wake: that
         // is the 1 Hz loop itself. (It does update the running mean, so the label is no longer

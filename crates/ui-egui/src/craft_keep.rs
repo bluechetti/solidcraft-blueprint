@@ -11,8 +11,9 @@ use crate::SolveApp;
 /// results when they are small enough (`RESULTS_KEPT` in `crate::craft_workspaces`).
 pub(crate) const KEY: &str = "org.solidcraft.blueprint.crafts";
 
-/// Beside the work under [`KEY`]: Manufacture's link to the design's body.
-const CAM_LINK: &str = "manufacture_link";
+/// Beside the work under [`KEY`]: Manufacture's link to the design's body (its hash too, so a
+/// reopened design knows Manufacture is out of date before Manufacture opens its setups).
+pub(crate) const CAM_LINK: &str = "manufacture_link";
 /// Beside the work under [`KEY`]: Electronics' link to the design's face (its board outline).
 const PCB_LINK: &str = "electronics_link";
 /// Beside the work under [`KEY`]: each Craft's mode as it was saved (`{craft id: mode id}`,

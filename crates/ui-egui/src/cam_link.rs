@@ -97,6 +97,13 @@ pub(crate) struct State {
     regenerate: bool,
     /// What the last update said, or why it failed (`true`: an error).
     last: Option<(String, bool)>,
+    /// The links the shown design kept in its file, while Manufacture has not opened its work
+    /// yet: the design's tab and revision they were compared at, whether a body changed since,
+    /// and the bodies linked ([`check_saved`]).
+    saved: Option<((String, u64), bool, Vec<String>)>,
+    /// The design (its tab) whose kept links Update all took while Manufacture had not opened
+    /// them: they update when Manufacture opens them, whatever *Update automatically* says.
+    saved_taken: Option<String>,
 }
 
 /// The body of `world` the link names: by name when its feature agrees, else the one body its
@@ -233,6 +240,49 @@ pub(crate) fn restore(app: &mut SolveApp, value: &Value) {
     }
 }
 
+/// The links the shown design kept, read from its file.
+fn kept_links(session: &solidcraft_engine::Session) -> Vec<Link> {
+    let Some(value) = session.doc.metadata.get(crate::craft_keep::KEY).and_then(|v| v.get(crate::craft_keep::CAM_LINK)) else {
+        return Vec::new();
+    };
+    let links = match value {
+        Value::Array(_) => serde_json::from_value::<Vec<Link>>(value.clone()).unwrap_or_default(),
+        _ => serde_json::from_value::<Link>(value.clone()).map(|l| vec![l]).unwrap_or_default(),
+    };
+    let id = crate::craft_link::design_id(session);
+    links.into_iter().filter(|l| id.as_deref() == Some(l.source_id.as_str())).collect()
+}
+
+/// While Manufacture has not opened the shown design's work: compare the links it kept with the
+/// design (once per revision), so Design's notice and the browser know at once that Manufacture
+/// is out of date, as after an edit (P17).
+fn check_saved(app: &mut SolveApp) {
+    if here(app).next().is_some() {
+        return;
+    }
+    let session = &app.session;
+    let key = (session.document_id.clone(), session.revision);
+    if app.craft_workspaces.cam.saved.as_ref().is_some_and(|(at, _, _)| *at == key) {
+        return;
+    }
+    let links = kept_links(session);
+    let design = crate::documents::tab_name(app, session);
+    // A body gone does not count: Update cannot mend it.
+    let changed = links.iter().any(|l| payload(session, &design, &l.body, l.feature).is_ok_and(|(_, hash, _)| hash != l.hash));
+    let bodies = links.into_iter().map(|l| l.body).collect();
+    app.craft_workspaces.cam.saved = Some((key, changed, bodies));
+}
+
+/// The shown design's kept links, while Manufacture has not opened them: whether one changed,
+/// and the bodies.
+fn saved_here(app: &SolveApp) -> Option<(bool, &[String])> {
+    if here(app).next().is_some() {
+        return None;
+    }
+    let ((at, _), changed, bodies) = app.craft_workspaces.cam.saved.as_ref()?;
+    (*at == app.session.document_id).then_some((*changed, bodies.as_slice()))
+}
+
 /// Hand the linked bodies that changed over again from the design, as it is now.
 fn update(app: &mut SolveApp) -> Result<(), String> {
     let links = app.craft_workspaces.cam.links.clone();
@@ -279,6 +329,7 @@ pub(crate) fn tick(app: &mut SolveApp) {
             app.craft_workspaces.cam.last = Some((status, false));
         }
     }
+    check_saved(app);
     let Some(first) = app.craft_workspaces.cam.links.first().cloned() else { return };
     let tab = source(app, &first.source_id);
     app.craft_workspaces.cam.source_open = tab.is_some();
@@ -287,6 +338,7 @@ pub(crate) fn tick(app: &mut SolveApp) {
     // The design's name as its tab shows it now (it was saved under a name since, or renamed).
     let named = crate::documents::tab_name(app, session);
     let key = (session.document_id.clone(), session.revision);
+    let doc = key.0.clone();
     if app.craft_workspaces.cam.checked.as_ref() != Some(&key) {
         let (mut changed, mut gone) = (false, None);
         for link in app.craft_workspaces.cam.links.iter().filter(|l| l.source_id == first.source_id) {
@@ -305,9 +357,15 @@ pub(crate) fn tick(app: &mut SolveApp) {
         }
     }
     let state = &app.craft_workspaces.cam;
+    // Update all took these links before Manufacture opened them.
+    let taken = state.saved_taken.as_ref().is_some_and(|taken| *taken == doc);
+    if taken && !state.changed {
+        app.craft_workspaces.cam.saved_taken = None;
+    }
+    let state = &app.craft_workspaces.cam;
     if state.changed
         && state.gone.is_none()
-        && !state.manual
+        && (!state.manual || taken)
         && !state.regenerate
         && !app.craft_workspaces.hosts.machine_pending()
         && let Err(why) = update(app)
@@ -320,6 +378,10 @@ pub(crate) fn tick(app: &mut SolveApp) {
 /// was taken (not counting a body gone, which Update cannot mend).
 pub(crate) fn stale(app: &SolveApp) -> bool {
     let state = &app.craft_workspaces.cam;
+    if let Some((changed, _)) = saved_here(app) {
+        // The links the design kept, not opened yet: by the hash kept beside them.
+        return changed && state.saved_taken.as_deref() != Some(app.session.document_id.as_str());
+    }
     here(app).next().is_some() && state.changed && state.gone.is_none()
 }
 
@@ -352,6 +414,11 @@ pub(crate) fn update_stale(app: &mut SolveApp) -> Result<(), String> {
     if !stale(app) {
         return Ok(());
     }
+    if saved_here(app).is_some() {
+        // Taken when Manufacture opens the design's work.
+        app.craft_workspaces.cam.saved_taken = Some(app.session.document_id.clone());
+        return Ok(());
+    }
     update(app)
 }
 
@@ -359,9 +426,18 @@ pub(crate) fn update_stale(app: &mut SolveApp) -> Result<(), String> {
 /// once the design changed since).
 pub(crate) fn badge(app: &SolveApp, body: &str) -> Option<crate::ui_kit::IconBadge<'static>> {
     let state = &app.craft_workspaces.cam;
-    here(app).find(|l| l.body == body || current_name(app, l) == body)?;
+    let changed = match saved_here(app) {
+        Some((changed, bodies)) => {
+            bodies.iter().find(|b| *b == body)?;
+            changed && state.saved_taken.as_deref() != Some(app.session.document_id.as_str())
+        }
+        None => {
+            here(app).find(|l| l.body == body || current_name(app, l) == body)?;
+            state.changed
+        }
+    };
     let t = solidcraft_theme::Tokens::get();
-    let (fill, ink) = if state.changed { (t.warning, t.on_accent) } else { (t.selected_bg, t.accent) };
+    let (fill, ink) = if changed { (t.warning, t.on_accent) } else { (t.selected_bg, t.accent) };
     Some(crate::ui_kit::IconBadge { glyph: "cam", fill, ink, outlined: false })
 }
 

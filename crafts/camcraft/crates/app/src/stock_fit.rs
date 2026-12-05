@@ -84,6 +84,26 @@ pub fn fitted_turned(world: &World, declared: Option<&str>, kind: FitKind, rot: 
 }
 
 /// True when `rot` is no turn at all (q or -q of identity).
+/// [`fitted_turned`] about the part models named in `names` only. Refused by name when none of
+/// them is a part model.
+fn fitted_among(world: &World, declared: Option<&str>, kind: FitKind, rot: [f64; 4], names: &[String]) -> Result<(StockShape, Point3), String> {
+    check_kind(kind)?;
+    let back = quat_conjugate(rot);
+    let points: Vec<Point3> = model::model_entities(world)
+        .into_iter()
+        .filter(|(name, e)| names.contains(name) && !model::is_fixture(world, e))
+        .filter_map(|(_, e)| setup_align::facets_in(world, &e, declared))
+        .flatten()
+        .flat_map(|t| [t.a, t.b, t.c])
+        .map(|p| quat_rotate_point(back, p))
+        .collect();
+    let bounds = setup_align::bounds(points.iter().copied())
+        .ok_or_else(|| format!("nothing to fit: no part model named {}", names.join(", ")))?;
+    let radius = |c: [f64; 2]| points.iter().map(|p| (p.x - c[0]).hypot(p.y - c[1])).filter(|r| r.is_finite()).reduce(f64::max);
+    let (shape, base) = fit_shape(&bounds, kind, radius)?;
+    Ok((shape, quat_rotate_point(rot, base)))
+}
+
 fn is_upright(rot: [f64; 4]) -> bool {
     rot[..3].iter().all(|v| v.abs() < 1e-12)
 }
@@ -131,12 +151,21 @@ fn nothing_to_fit(world: &World) -> String {
 /// made in that rotation's frame (#2576) - with the fitted shape, for the
 /// caller's report.
 pub fn fit_command(world: &World, kind: FitKind) -> Result<(SetStock, StockShape), String> {
+    fit_command_for(world, kind, None)
+}
+
+/// [`fit_command`] about the part models named in `only` (all of them with `None`): a setup made
+/// for one body fits its stock to that body, not to every part of the job.
+pub fn fit_command_for(world: &World, kind: FitKind, only: Option<&[String]>) -> Result<(SetStock, StockShape), String> {
     let active = crate::setup::active(world);
     let stock_name = crate::setup::stock_entity_name(world, active.as_deref());
     let rot = model::find_by_name(world, &stock_name)
         .and_then(|e| model::transform_of(world, &e))
         .map_or_else(|| Location::default().rot, |loc| loc.rot);
-    let (shape, pos) = fitted_turned(world, active.as_deref(), kind, rot)?;
+    let (shape, pos) = match only {
+        None => fitted_turned(world, active.as_deref(), kind, rot)?,
+        Some(names) => fitted_among(world, active.as_deref(), kind, rot, names)?,
+    };
     SetStock::new(world, shape.clone(), Location { pos, rot })
         .map(|cmd| (cmd, shape))
         .map_err(|e| format!("stock not fitted: {e}"))
