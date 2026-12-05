@@ -1,6 +1,6 @@
 //! BluePrint Edition: the live link between Design and Electronics (docs/blueprint/shared-model.md).
 //!
-//! **Make Board from Face** on a flat face of a design body hands the face's loops (its outer
+//! **Send to › Electronics (board from this face)** on a flat face of a design body hands the face's loops (its outer
 //! loop and any holes, in the face's own plane) to PCBCraft as the board outline: a new board
 //! when none is open, else the open board's Board Outline drawings replaced. The link keeps the
 //! face by its persistent name, so it follows the face through edits as Manufacture's picks do.
@@ -94,8 +94,11 @@ pub(crate) struct State {
     source_open: bool,
     /// Why the face can't be followed (gone, or not flat).
     gone: Option<String>,
-    /// Update by itself when the design changes.
-    auto: bool,
+    /// Wait for Update when the design changes (*Update automatically* off), as the user set it.
+    /// Unset, the board follows the design by itself (the update is quick) until it was sent back
+    /// to Design: an update then rebuilds the board in the design, which waits for Update so the
+    /// design never changes by itself (docs/blueprint/shared-model.md).
+    manual: Option<bool>,
     /// An outline to hand to PCBCraft on Electronics' next frame.
     pending: Option<Vec<Vec<[f64; 2]>>>,
     /// Send the board to Design again once the pending outline is on the board.
@@ -603,7 +606,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
     check_mounts(app);
     let state = &app.craft_workspaces.pcb;
-    let ready = state.gone.is_none() && broken(state).is_none() && state.auto && state.pending.is_none();
+    let ready = state.gone.is_none() && broken(state).is_none() && auto(state) && state.pending.is_none();
     if ready && state.changed {
         if let Err(why) = update(app) {
             app.craft_workspaces.pcb.last = Some((why, true));
@@ -630,6 +633,15 @@ fn update_mounts(app: &mut SolveApp) -> Result<(), String> {
     }
     push_design_mounts(app)?;
     send_to_design(app, false).map(drop)
+}
+
+/// The board follows the design by itself: as the user set *Update automatically*, else until
+/// the board was sent back to Design.
+fn auto(state: &State) -> bool {
+    match state.manual {
+        Some(manual) => !manual,
+        None => state.link.as_ref().is_none_or(|l| l.placed.is_none()),
+    }
 }
 
 /// The mounts moved on the board or in the design since they last agreed.
@@ -753,6 +765,30 @@ fn push_design_mounts(app: &mut SolveApp) -> Result<(), String> {
     Ok(())
 }
 
+/// Electronics' board is linked to a face of the shown design, and the face or the mounts
+/// changed since (not counting a face gone or a broken mount, which Update cannot mend).
+pub(crate) fn stale(app: &SolveApp) -> bool {
+    let state = &app.craft_workspaces.pcb;
+    state.link.as_ref().is_some_and(|l| crate::craft_link::design_id(&app.session).as_deref() == Some(l.source_id.as_str()))
+        && (state.changed || mounts_changed(state))
+        && state.gone.is_none()
+        && broken(state).is_none()
+        && state.pending.is_none()
+}
+
+/// The permanent id of the design the link is to, if there is one.
+pub(crate) fn linked_design(app: &SolveApp) -> Option<String> {
+    app.craft_workspaces.pcb.link.as_ref().map(|l| l.source_id.clone())
+}
+
+/// Update Electronics' board from the design, from anywhere (Design's "out of date" notice).
+pub(crate) fn update_stale(app: &mut SolveApp) -> Result<(), String> {
+    if !stale(app) {
+        return Ok(());
+    }
+    if app.craft_workspaces.pcb.changed { update(app) } else { update_mounts(app) }
+}
+
 /// The badge on body `body`'s browser row while Electronics is linked to one of its faces, or
 /// on the board sent back (a warning badge once the design changed since).
 pub(crate) fn badge(app: &SolveApp, body: &str) -> Option<crate::ui_kit::IconBadge<'static>> {
@@ -819,7 +855,7 @@ pub(crate) fn strip(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Rect {
                     action = Some(Action::UpdateMounts);
                 }
             }
-            let mut on = state.auto;
+            let mut on = auto(state);
             let auto = crate::ui_kit::checkbox(ui, tr!("ui.craft_link.auto"), &mut on);
             crate::scenario::publish_target("pcb_link:auto", auto.rect);
             if auto.changed() {
@@ -858,7 +894,7 @@ pub(crate) fn strip(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Rect {
             Action::UpdateMounts => update_mounts(app),
             Action::MakeMounts => make_mounts(app, link.mounts.as_ref().map_or(STANDOFF_MM, |m| m.height)).map(drop),
             Action::Auto(on) => {
-                app.craft_workspaces.pcb.auto = on;
+                app.craft_workspaces.pcb.manual = Some(!on);
                 Ok(())
             }
             Action::Send => send_to_design(app, true).map(drop),
@@ -899,13 +935,8 @@ fn show_in_design(app: &mut SolveApp) -> Result<(), String> {
     Ok(())
 }
 
-/// The face menu's Make Board from Face, for a flat face of a body.
-pub(crate) fn menu_item(body: &str, index: usize) -> crate::ui_kit::Item {
-    crate::context_menu::act("ui.boardFromFace", "Make Board from Face", crate::craft_workspaces::Craft::Electronics.icon())
-        .with(json!({"body": body, "index": index}))
-}
-
-/// The face menu's Make Board from Face, run: errors go to the status line.
+/// The menu action `ui.boardFromFace` (now Send to › Electronics, `crate::craft_send`), run:
+/// errors go to the status line.
 pub(crate) fn board_from_face_interactive(app: &mut SolveApp, p: &Value) {
     let body = p.get("body").and_then(Value::as_str).unwrap_or_default().to_owned();
     let index = p.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -935,8 +966,8 @@ pub(crate) fn execute(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         }
         Some("update") => update(app).map(|()| json!({"updating": true})),
         Some("auto") => {
-            app.craft_workspaces.pcb.auto = p.get("on").and_then(Value::as_bool).unwrap_or(true);
-            Ok(json!({"auto": app.craft_workspaces.pcb.auto}))
+            app.craft_workspaces.pcb.manual = Some(!p.get("on").and_then(Value::as_bool).unwrap_or(true));
+            Ok(json!({"auto": auto(&app.craft_workspaces.pcb)}))
         }
         Some("send") => send_to_design(app, p.get("show").and_then(Value::as_bool).unwrap_or(true)),
         Some("show_in_design") => show_in_design(app).map(|()| json!({"shown": true})),
@@ -1003,7 +1034,7 @@ pub(crate) fn execute(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
                 "changed": state.changed,
                 "source_open": state.source_open,
                 "gone": state.gone,
-                "auto": state.auto,
+                "auto": auto(state),
                 "pending": state.pending.is_some(),
                 "last": state.last.as_ref().map(|l| &l.0),
                 "models": state.link.as_ref().and_then(|l| l.placed.as_ref()).map(|p| json!({"components": p.components, "estimated": p.estimated})),

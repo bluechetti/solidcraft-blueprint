@@ -1,6 +1,6 @@
 {
   "en": {
-    "cmd.craft.simulate": "Simulate",
+    "cmd.craft.simulate": "Send to Simulate",
     "ui.craft_link.nothing": "Select a body or part to send to Simulate",
     "ui.craft_link.replace_refused": "Simulate has a study open on other geometry: pass replace: true to replace it with these bodies",
     "ui.craft_link.replace_ask": "Simulate has a study open. Replace it with {bodies} from {design}? Its unsaved changes are lost.",

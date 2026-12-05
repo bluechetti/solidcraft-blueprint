@@ -103,6 +103,8 @@ pub(crate) struct State {
     /// SolidCraft's pages in place of the Crafts' start pages (`crate::craft_start`).
     #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
     pub(crate) start: crate::craft_start::State,
+    /// The first-visit tour of each Craft's workspace (`crate::craft_tour`).
+    pub(crate) tour: crate::craft_tour::State,
 }
 
 /// The Craft's workspace shown, if one is.
@@ -550,7 +552,20 @@ pub(crate) fn run_command(app: &mut SolveApp, id: &str) -> bool {
 /// with work open (a study, a CAM setup, a board). Each is the Craft, its row's name and icon.
 #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
 pub(crate) fn documents(app: &SolveApp) -> Vec<(Craft, String, &'static str)> {
-    let mut out = app.craft_workspaces.hosts.documents();
+    // Under the design the work is linked to, else the design that owns the Crafts' work: one
+    // design's study is not listed under another open design.
+    let id = crate::craft_link::design_id(&app.session);
+    let owns = crate::craft_keep::owns(app, &app.session);
+    let mut out: Vec<_> = app
+        .craft_workspaces
+        .hosts
+        .documents()
+        .into_iter()
+        .filter(|(craft, ..)| match crate::craft_link::linked_design(app, *craft) {
+            Some(linked) => id.as_deref() == Some(linked.as_str()),
+            None => owns,
+        })
+        .collect();
     // Work the design kept in its file but whose Craft has not been shown since it was opened
     // (`crate::craft_keep`): listed too, so a design reopened shows all of it at once.
     if let Some(serde_json::Value::Object(kept)) = app.session.doc.metadata.get(crate::craft_keep::KEY) {
@@ -600,15 +615,19 @@ fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     retry(app, craft);
                 }
             }
-            None if start_page(app, ui, craft) => {}
+            None if start_page(app, ui, craft) => crate::craft_tour::show(app, ui, craft, ui.max_rect()),
             None => match link_strip(app, ui, craft) {
                 // Simulate under the live link's strip (`crate::craft_link`).
                 Some(rest) if rest != ui.max_rect() => {
                     let mut below = ui.new_child(egui::UiBuilder::new().id_salt("craft_workspace_below_link").max_rect(rest));
                     below.set_clip_rect(ui.clip_rect().intersect(rest));
                     draw(app, &mut below, craft);
+                    crate::craft_tour::show(app, ui, craft, rest);
                 }
-                _ => draw(app, ui, craft),
+                _ => {
+                    draw(app, ui, craft);
+                    crate::craft_tour::show(app, ui, craft, ui.max_rect());
+                }
             },
         },
     }
@@ -1004,6 +1023,20 @@ pub(crate) mod hosts {
             self.machine = Some((name.to_owned(), bytes));
         }
 
+        /// Hand a waiting body to Manufacture while another workspace is shown, once Manufacture
+        /// is made (it is taken on Manufacture's next frame otherwise).
+        pub(crate) fn take_machine(&mut self) {
+            if let Some(manufacture) = self.manufacture.as_mut()
+                && self.restore[Craft::Manufacture.index()].is_none()
+                && let Some((name, bytes)) = self.machine.take()
+            {
+                match manufacture.shell.host_link_model(&name, &bytes) {
+                    Ok(status) => log::info!("Manufacture: machining {name}: {status}"),
+                    Err(why) => log::warn!("Manufacture: {name} not taken: {why}"),
+                }
+            }
+        }
+
         /// A body waits to be handed to Manufacture.
         pub(crate) fn machine_pending(&self) -> bool {
             self.machine.is_some()
@@ -1046,16 +1079,36 @@ pub(crate) mod hosts {
         /// Each Craft's work as text a design keeps (`crate::craft_keep`): CamCraft's project,
         /// FieldCraft's study and PCBCraft's packed project, the binary ones in base64. A Craft
         /// with nothing open is left out.
-        pub(crate) fn kept(&self) -> Result<Vec<(Craft, String)>, String> {
+        /// Also says whether Simulate's results were left out for their size (the study is
+        /// solved again when the design is opened, `crate::craft_keep`).
+        pub(crate) fn kept(&self) -> Result<(Vec<(Craft, String)>, bool), String> {
             let b64 = solidcraft_engine::doc::canvas::base64_encode;
             let mut out = Vec::new();
+            let mut resolve = false;
             if let Some(m) = self.manufacture.as_ref().filter(|m| !m.shell.model_names().is_empty()) {
                 out.push((Craft::Manufacture, m.shell.host_project_text()?));
             } else if let Some(text) = self.restore[Craft::Manufacture.index()].clone() {
                 out.push((Craft::Manufacture, text));
             }
             if let Some(s) = self.simulate.as_ref().filter(|_| self.has_work(Craft::Simulate)) {
-                out.push((Craft::Simulate, b64(&s.app.session.host_bytes().map_err(|e| e.to_string())?)));
+                let session = &s.app.session;
+                let plain = session.host_bytes().map_err(|e| e.to_string())?;
+                let bytes = if session.has_results() {
+                    // The results go in when they add up to RESULTS_KEPT: a reopened design then shows
+                    // them as solved. Larger ones are solved again on opening, so files stay small.
+                    let full = session.host_bytes_with_results().map_err(|e| e.to_string())?;
+                    let extra = full.len().saturating_sub(plain.len());
+                    log::info!("Simulate: study kept, {} KiB; its results add {} KiB", plain.len() / 1024, extra / 1024);
+                    if extra <= RESULTS_KEPT {
+                        full
+                    } else {
+                        resolve = true;
+                        plain
+                    }
+                } else {
+                    plain
+                };
+                out.push((Craft::Simulate, b64(&bytes)));
             } else if let Some(text) = self.restore[Craft::Simulate.index()].clone() {
                 out.push((Craft::Simulate, text));
             }
@@ -1067,7 +1120,7 @@ pub(crate) mod hosts {
                     }
                 }
             }
-            Ok(out)
+            Ok((out, resolve))
         }
 
         /// The design kept the Crafts' work ([`Hosts::kept`]): nothing of it is unsaved.
@@ -1306,6 +1359,13 @@ pub(crate) mod hosts {
             }
         }
     }
+
+    /// The most Simulate's results may add to the design's file (bytes, before base64): more,
+    /// and the study is kept without them and solved again when the design is opened. A solve is
+    /// quick next to the file it would take: the 7,456-element study of the end-to-end part has
+    /// 2.9 MB of results (the design's file 1.85 MB with them, 0.34 MB without) and solves in
+    /// 0.3 s.
+    const RESULTS_KEPT: usize = 1 << 20;
 
     /// CamCraft: its embedded shell (`camcraft-ui`), on the window's device. It draws its 3D view
     /// into a texture of its own and submits that pass before the window paints.
@@ -1814,8 +1874,12 @@ mod tests {
     #[test]
     fn crafts_share_the_search_the_switcher_and_the_tree() {
         let mut h = crate::scenario::Harness::new();
-        // A body for Simulate to take, so there is a study to list under the design.
-        h.app.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        // A body sent to Simulate, so there is a study to list under the design.
+        h.app.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        h.frames(2);
+        let sent = h.call("engine.execute", serde_json::json!({"command": "craft.send_to", "params": {"to": "simulate", "body": "Block"}}));
+        assert_eq!(sent["ok"], true, "{sent}");
+        h.call("ui.workspace", serde_json::json!({"workspace": "design"}));
         h.frames(2);
         assert!(command_rows().iter().any(|r| r.0.starts_with("sim.")), "Simulate's commands");
         assert!(command_rows().iter().any(|r| r.0.starts_with("cam.")), "Manufacture's commands");
@@ -1867,8 +1931,12 @@ mod tests {
         assert!(!built(&h.app, Craft::Manufacture), "not made at startup");
         h.call("ui.workspace", serde_json::json!({"workspace": "manufacture"}));
         h.frames(3);
-        // The design's only body went straight in, with a setup round it: no page to pick from.
-        h.frames(3);
+        // Even the design's only body waits to be picked, so the page names it; picked, it goes
+        // in with a setup round it.
+        assert!(h.widget(tr!("ui.craft_start.machine")).is_some(), "the page names the body");
+        assert!(!built(&h.app, Craft::Manufacture), "not made before the body is picked");
+        h.step(&serde_json::json!({"widget": "Block"})).unwrap();
+        h.frames(6);
         let names = app_hosts(&mut h.app).manufacture_models();
         assert_eq!(names, ["Block"], "the body is CamCraft's model");
         assert!(h.widget(tr!("ui.craft_start.machine")).is_none());
@@ -1921,8 +1989,10 @@ mod tests {
     fn manufacture_without_a_gpu_says_why() {
         let mut h = crate::scenario::Harness::new();
         assert!(h.app.plugin_shaders.render_state().is_none(), "the harness has no window GPU");
-        h.app.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
         h.call("ui.workspace", serde_json::json!({"workspace": "manufacture"}));
+        h.frames(2);
+        h.step(&serde_json::json!({"widget": "Block"})).unwrap();
         h.frames(3);
         assert!(!built(&h.app, Craft::Manufacture));
         assert!(app_hosts(&mut h.app).failed(Craft::Manufacture).is_some());

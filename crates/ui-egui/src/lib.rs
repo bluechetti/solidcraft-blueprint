@@ -60,6 +60,9 @@ pub mod control_switch;
 /// BluePrint Edition: the Manufacture, Electronics and Simulate workspaces, each a Craft's own UI.
 pub(crate) mod craft_keep;
 pub(crate) mod craft_link;
+pub(crate) mod craft_send;
+pub(crate) mod craft_stale;
+pub(crate) mod craft_tour;
 #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
 pub(crate) mod cam_link;
 #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
@@ -2144,6 +2147,9 @@ impl SolveApp {
         // Simulate is the window's (BluePrint Edition): the engine's own refuses headless calls.
         if id == "craft.simulate" {
             return craft_link::simulate(self, &params);
+        }
+        if id == "craft.send_to" {
+            return craft_send::send(self, &params, false);
         }
         // Reading which designs are open is no file operation: it answers while one runs.
         if id == "document.list" {
@@ -5878,6 +5884,8 @@ impl SolveApp {
                 return;
             }
         }
+        // BluePrint Edition: the linked workspaces follow the design wherever it is shown.
+        crate::craft_stale::watch(self, ui.ctx());
         if craft_workspaces::active(self).is_some() {
             craft_workspaces::window(self, ui);
             return;
@@ -5943,6 +5951,7 @@ impl SolveApp {
             });
         }
         crate::sketch_view::show_notice(self, ui);
+        crate::craft_stale::show_notice(self, ui);
         view_tiles::placement_overlay(self, ui.ctx());
         self.resolve_fit(ui.ctx());
         panel_runtime::finish_app_host(self, ui);

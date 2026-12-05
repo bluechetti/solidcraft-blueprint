@@ -428,9 +428,23 @@ pub fn measure_inline_notice(ui: &egui::Ui, text: &str, action: &str, max_width:
     layout_inline_notice(ui, text, action, max_width).size
 }
 
+/// What leads an inline notice's text: the completion check, or a warning dot for something
+/// that waits for the user (linked work out of date).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InlineMark {
+    #[default]
+    Check,
+    Warning,
+}
+
 /// A completion message and inline action, bottom-centred in a window's free area.
 /// The status is a polite live region; the link participates in ordinary Tab order.
 pub fn inline_notice(ui: &egui::Ui, free: Rect, id: egui::Id, text: &str, action: &str) -> Option<InlineNoticeShown> {
+    inline_notice_marked(ui, free, id, text, action, InlineMark::Check)
+}
+
+/// [`inline_notice`] led by `mark`.
+pub fn inline_notice_marked(ui: &egui::Ui, free: Rect, id: egui::Id, text: &str, action: &str, mark: InlineMark) -> Option<InlineNoticeShown> {
     if !free.is_finite() || !free.is_positive() || free.height() < INLINE_NOTICE_HEIGHT || free.width() < 80.0 {
         return None;
     }
@@ -449,8 +463,14 @@ pub fn inline_notice(ui: &egui::Ui, free: Rect, id: egui::Id, text: &str, action
         node.set_live_atomic();
     });
     let check = rect.left_center() + vec2(t.space_12, 0.0);
-    painter
-        .add(egui::Shape::line(vec![check + vec2(-4.0, 0.0), check + vec2(-1.0, 3.0), check + vec2(5.0, -4.0)], Stroke::new(1.6, t.sketch_accent)));
+    match mark {
+        InlineMark::Check => {
+            painter.add(egui::Shape::line(vec![check + vec2(-4.0, 0.0), check + vec2(-1.0, 3.0), check + vec2(5.0, -4.0)], Stroke::new(1.6, t.sketch_accent)));
+        }
+        InlineMark::Warning => {
+            painter.circle_filled(check, 4.0, t.warning);
+        }
+    }
     painter.galley(rect.left_center() + vec2(t.space_24, -message.size().y / 2.0), message, t.text);
     let link =
         Rect::from_min_max(pos2(rect.right() - t.space_12 - action_width, rect.top() + 3.0), pos2(rect.right() - t.space_12, rect.bottom() - 3.0));

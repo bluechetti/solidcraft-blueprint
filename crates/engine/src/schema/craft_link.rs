@@ -19,6 +19,27 @@ pub struct CraftSimulateParams {
     pub replace: Option<bool>,
 }
 
+/// What to send, and where: a body, a part or a face; the selection when none is given.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct CraftSendToParams {
+    /// The workspace: `simulate`, `manufacture` or `electronics`.
+    pub to: String,
+    /// A body of the design, by name.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// A part (component) of the design, by id: its bodies are sent.
+    #[serde(default)]
+    pub component: Option<u64>,
+    /// A face of `body`, by index: Electronics makes its board from this face (it must be flat);
+    /// Simulate and Manufacture take the face's body.
+    #[serde(default)]
+    pub face: Option<usize>,
+    /// Replace a study Simulate has open on something else.
+    #[serde(default)]
+    pub replace: Option<bool>,
+}
+
 /// What was sent.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CraftSimulateResult {

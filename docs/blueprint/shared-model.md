@@ -204,11 +204,17 @@ The SolidCraft half is meant to be shared. Only the receiving end differs betwee
    lose its link.
 10. **`geometry.link` isn't in FieldCraft's catalogue.** It needs a host to hand bodies over, so
     it's listed as unlisted. It is still a journalled, undoable command.
-11. **No Craft start pages.** A Craft with nothing open shows SolidCraft's own page
-    (`craft_start.rs`): Manufacture and Simulate offer the design's bodies (a design of one body
-    goes straight in), Electronics starts a schematic or a PCB. Manufacture takes a body as an
-    STL meshed in memory from the live B-rep and opens onto a first setup with box stock 2 mm
-    round it. It is not linked yet: an update of the design does not reach its toolpaths.
+11. **No Craft start pages; one way in.** A Craft with nothing open shows SolidCraft's own page
+    (`craft_start.rs`). All three offer the design's bodies the same way and take nothing without
+    a click, so the page always names the body that goes in, even in a design of one body.
+    Manufacture and Simulate take the body; Electronics makes its board from the body's largest
+    flat face (and can still start a schematic or an empty PCB). In Design the body, part and
+    face menus have one **Send to ▸ Simulate / Manufacture / Electronics** (`craft_send.rs`); on
+    a flat face Electronics reads *Electronics (board from this face)*. Command search has *Send
+    to Simulate / Manufacture / Electronics*; scripts and agents call `craft.send_to {to, body?,
+    component?, face?}`. The older ids stay as aliases: `craft.simulate`, `manufacture.execute
+    {command: "link"}`, `electronics.execute {command: "board_from_face"}`, `ui.boardFromFace`.
+    Manufacture machines one body at a time, so a part of several bodies asks which.
 12. **The Crafts' work is kept in the design's file.** On Save, the work the design owns
     (CamCraft's project text, FieldCraft's study and PCBCraft's packed project, the binary ones
     in base64) goes into the design property `org.solidcraft.blueprint.crafts`, written without
@@ -219,3 +225,28 @@ The SolidCraft half is meant to be shared. Only the receiving end differs betwee
 13. **The Crafts' settings are SolidCraft's.** Settings has a Workspaces group with a page per
     Craft, drawn with SolidCraft's settings kit, and each Craft keeps its settings in
     `crafts/<workspace>` in SolidCraft's settings folder, never in its own app's.
+14. **Stale work is shown wherever the design is.** Each link is compared with the design once per
+    design revision whichever workspace is shown (`craft_stale.rs`), not only while its Craft is
+    on screen. Out-of-date work has an **Out of date** badge on its row of the workspace menu, a
+    warning on its row under the design in the browser, and, in Design, a small notice over the
+    view ("Simulate is out of date", "Simulate, Manufacture are out of date") with **Update all**.
+15. **Update automatically, by cost and by who it changes.** Manufacture's update takes about
+    0.03 s and changes only CamCraft's own work, so *Update automatically* is on by default: its
+    toolpaths follow the design in the background. Electronics' outline update is as cheap and is
+    on by default too, until the board has been sent back to Design: from then on an update
+    rebuilds the board in the design, an undo step the user did not make, so it waits for Update
+    unless the user turns *Update automatically* on. Simulate stays manual (FieldCraft's setting,
+    off by default): an update remeshes and the results need a new solve. Its staleness is made
+    obvious instead (badge, browser warning, Design's notice); Update all from Design hands the
+    geometry over at once and the remeshing runs when Simulate is next shown.
+16. **Simulate's results are kept with the design when they are small.** Saving keeps the study
+    with its solved results when they add at most 1 MiB (`RESULTS_KEPT`); a reopened design then
+    shows them without solving. Larger results are left out and the study is solved again when
+    Simulate first shows it (`simulate_resolve` under the Crafts' work), so files stay small: the
+    end-to-end part's 7,456-element study has 2.9 MB of results, which would take its `.sc` from
+    0.34 MB to 1.85 MB, and shows the same result again about 1 s after Simulate opens (mesh and
+    solve).
+17. **A first-visit tour.** Each linked workspace shows a four-step tour the first time it is
+    shown, in SolidCraft's toast (`craft_tour.rs`): what it does, Send to, the link strip and
+    Update. Skip Tour or the × ends it; Help ▸ Workspace Tour shows it again. The tours seen are
+    kept in SolidCraft's settings folder (`crafts/tours.json`).

@@ -1,0 +1,31 @@
+{
+  "en": {
+    "cmd.craft.send_to": "Send To",
+    "ui.craft_send.menu": "Send to",
+    "ui.craft_send.row": "Send to {workspace}",
+    "ui.craft_send.electronics_face": "Electronics (board from this face)",
+    "ui.craft_send.no_flat_face": "Has no flat face to make a board from",
+    "ui.craft_send.one_body": "Manufacture takes one body at a time. Pick one of {bodies}.",
+    "ui.craft_send.nothing": "Select a body, part or face to send",
+    "ui.craft_start.board_from_body": "Pick a body: its largest flat face becomes the board outline. Or draw the schematic first, or go straight to the PCB.",
+    "ui.craft_stale.one": "{workspace} is out of date",
+    "ui.craft_stale.many": "{workspaces} are out of date",
+    "ui.craft_stale.update_all": "Update all",
+    "ui.craft_stale.badge": "Out of date",
+    "ui.craft_stale.row": "{workspace} is out of date: the design changed since it was sent",
+    "ui.craft_tour.menu": "Workspace Tour",
+    "ui.craft_tour.count": "{step} of {steps}",
+    "ui.craft_tour.next": "Next",
+    "ui.craft_tour.done": "Done",
+    "ui.craft_tour.skip": "Skip Tour",
+    "ui.craft_tour.simulate_1": "Simulate tests a body of your design: loads, supports and a solve, on the design's own geometry.",
+    "ui.craft_tour.manufacture_1": "Manufacture makes toolpaths for a body of your design, on the design's own geometry.",
+    "ui.craft_tour.electronics_1": "Electronics draws the schematic and the board, and fits the board to your design.",
+    "ui.craft_tour.send_to": "Work comes in from Design: right-click a body, part or face and choose Send to. With nothing open here, this workspace lists the design's bodies to pick from.",
+    "ui.craft_tour.electronics_face": "Right-click a flat face in Design and choose Send to › Electronics (board from this face). The face's outline becomes the board's.",
+    "ui.craft_tour.strip": "The strip at the bottom names what this workspace is linked to. Show in Design goes back to it.",
+    "ui.craft_tour.simulate_update": "When the design changes, the strip and the workspace menu say so. Update takes the new geometry and remeshes; solve again for new results.",
+    "ui.craft_tour.auto_update": "When the design changes, the toolpaths follow by themselves (Update automatically). Turn it off on the strip to update with Update.",
+    "ui.craft_tour.electronics_update": "When the face changes, the board outline follows by itself. Once the board was sent back to Design, Update rebuilds it there."
+  }
+}

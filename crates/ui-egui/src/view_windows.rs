@@ -1620,6 +1620,7 @@ fn window_content(app: &mut SolveApp, ui: &mut Ui, id: WindowId, chrome: Chrome,
     }
     crate::view_tiles::focus_pressed(app);
     crate::sketch_view::show_notice(app, ui);
+    crate::craft_stale::show_notice(app, ui);
     crate::view_tiles::placement_overlay(app, ui.ctx());
     app.resolve_fit(ui.ctx());
     documents::sync_linked_active(app);

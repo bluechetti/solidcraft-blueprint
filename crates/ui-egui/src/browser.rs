@@ -2558,9 +2558,24 @@ fn origin_things() -> [(&'static str, &'static str, Option<Thing>); 7] {
 /// setup and Electronics' board, once each is made in this window. A click shows its workspace,
 /// so the design and what was made from it are one tree.
 fn craft_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
+    let stale = crate::craft_stale::stale(app);
     for (craft, label, icon) in crate::craft_workspaces::documents(app) {
         let key = format!("craft:{}", craft.id());
-        let r = node_row(rows, Spec { key: &key, ..Default::default() }, Row { depth, icon, label: &label, ..Default::default() });
+        // Out of date with the design: a warning, and Update all in Design's notice.
+        let tip = stale.contains(&craft).then(|| crate::ui_kit::StatusTip {
+            head: label.clone(),
+            warning: Some(tr!("ui.craft_stale.row", workspace = app.tr_label(craft.label())).to_string()),
+            ..Default::default()
+        });
+        let row = Row {
+            depth,
+            icon,
+            label: &label,
+            status: tip.as_ref().map(|_| Status::Warning),
+            status_tip: tip.as_ref(),
+            ..Default::default()
+        };
+        let r = node_row(rows, Spec { key: &key, ..Default::default() }, row);
         if (r.clicked || r.double)
             && let Err(e) = crate::workspace::enter(app, craft.id())
         {

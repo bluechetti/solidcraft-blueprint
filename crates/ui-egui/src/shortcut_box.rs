@@ -233,6 +233,7 @@ fn available_in_workspace(app: &SolveApp, id: &str) -> bool {
 
 fn can_start(app: &SolveApp, id: &str) -> bool {
     crate::craft_workspaces::command_of(id).is_some()
+        || crate::craft_send::rows().iter().any(|row| row.0 == id)
         || solidcraft_engine::find_command(id).is_some_and(|c| crate::render_workspace::interactive_command_info(app, c).enabled)
         || (crate::drawing_workspace::active(app) && crate::drawing_workspace::can_open_options(id))
 }
@@ -282,6 +283,13 @@ pub fn search(app: &SolveApp, q: &str) -> Vec<Row> {
     // one shows its workspace and starts it there. Listed once something is typed; in a Craft's
     // workspace its own come before the design's.
     if !q.is_empty() && !crate::drawing_workspace::active(app) {
+        // Send to Manufacture and Electronics, beside the engine's Send to Simulate.
+        for row in crate::craft_send::rows() {
+            let s = command_score(&q, row.1).max(command_score(&q, row.0) * 9 / 10);
+            if s > 0 {
+                v.push((s + 150, *row));
+            }
+        }
         let shown = crate::craft_workspaces::active(app);
         for row in crate::craft_workspaces::command_rows() {
             let (place, group) = row.3.unwrap_or(("", ""));
@@ -825,7 +833,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 app.sbox.used(id);
                 close(app);
                 // A File menu command that needs a path starts as the menu does, with a picker.
-                if crate::craft_workspaces::run_command(app, id) {
+                if crate::craft_workspaces::run_command(app, id) || crate::craft_send::run_row(app, id) {
                     // A Craft's: its workspace shows and it starts there.
                 } else if let Some(row) = crate::toolbar::file_menu_row(id) {
                     crate::toolbar::run_file_row(app, row);

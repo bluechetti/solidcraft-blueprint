@@ -7,7 +7,8 @@
 use crate::SolveApp;
 
 /// The design property that holds the Crafts' work: `{manufacture?, simulate?, electronics?,
-/// manufacture_link?, electronics_link?, modes?}`.
+/// manufacture_link?, electronics_link?, modes?, simulate_resolve?}`. Simulate's study keeps its
+/// results when they are small enough (`RESULTS_KEPT` in `crate::craft_workspaces`).
 pub(crate) const KEY: &str = "org.solidcraft.blueprint.crafts";
 
 /// Beside the work under [`KEY`]: Manufacture's link to the design's body.
@@ -17,6 +18,9 @@ const PCB_LINK: &str = "electronics_link";
 /// Beside the work under [`KEY`]: each Craft's mode as it was saved (`{craft id: mode id}`,
 /// Electronics' PCB Layout, Simulate's Results), so a reopened design shows each where it was.
 const MODES: &str = "modes";
+/// Beside the work under [`KEY`]: Simulate's results were too large to keep, so the study is
+/// solved again when the design is opened (`true`).
+const RESOLVE: &str = "simulate_resolve";
 
 /// Which design of the window owns the Crafts' work, and the designs looked at for kept work.
 #[derive(Default)]
@@ -38,7 +42,7 @@ pub(crate) fn unsaved_for(app: &SolveApp, session: &solidcraft_engine::Session) 
 
 /// Whether `session` owns the Crafts' work: it was made or opened there, or (made before any
 /// design owned it) the design is the one shown.
-fn owns(app: &SolveApp, session: &solidcraft_engine::Session) -> bool {
+pub(crate) fn owns(app: &SolveApp, session: &solidcraft_engine::Session) -> bool {
     match app.craft_workspaces.keep.owner {
         Some(owner) => owner == session.uid,
         None => session.uid == app.session.uid,
@@ -74,7 +78,7 @@ pub(crate) fn stamp(app: &mut SolveApp) {
     if !owns(app, &app.session) {
         return;
     }
-    let kept = match app.craft_workspaces.hosts.kept() {
+    let (kept, resolve) = match app.craft_workspaces.hosts.kept() {
         Ok(kept) => kept,
         Err(why) => {
             log::warn!("the Crafts' work was not kept in the design: {why}");
@@ -117,6 +121,9 @@ pub(crate) fn stamp(app: &mut SolveApp) {
     if !modes.is_empty() {
         value.insert(MODES.to_owned(), serde_json::Value::Object(modes));
     }
+    if resolve {
+        value.insert(RESOLVE.to_owned(), serde_json::Value::Bool(true));
+    }
     let value = serde_json::Value::Object(value);
     if app.session.doc.metadata.get(KEY) != Some(&value) {
         app.session.doc_mut().metadata.0.insert(KEY.to_owned(), value);
@@ -157,6 +164,9 @@ pub(crate) fn restore(app: &mut SolveApp) {
             (Some(craft), serde_json::Value::String(text)) => app.craft_workspaces.hosts.restore(craft, text),
             (None, link) if id == CAM_LINK => crate::cam_link::restore(app, &link),
             (None, link) if id == PCB_LINK => crate::pcb_link::restore(app, &link),
+            (None, serde_json::Value::Bool(true)) if id == RESOLVE => {
+                app.craft_workspaces.hosts.queue(crate::craft_workspaces::Craft::Simulate, "cmd:solve.run");
+            }
             (None, serde_json::Value::Object(modes)) if id == MODES => {
                 // On the Craft's first frame, after its work opens there.
                 for (craft, mode) in modes {

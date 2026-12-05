@@ -1277,12 +1277,12 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.lookAt", "Look At", "lookat").on(sel.iter().any(|s| planar(&s))));
         let marked = matches!(sel, [Sel::Face { body, index, .. }] if crate::print_face_ui::is_print_face(app, body, *index));
         v.push(cmd(app, "body.print_face", if marked { "Clear Print Face" } else { "Print Face" }).on(one_flat));
-        // BluePrint Edition: the face's outline becomes a board in Electronics, linked.
-        #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
-        if one_flat
-            && let [Sel::Face { body, index, .. }] = sel
+        // BluePrint Edition: Send to ▸ Simulate / Manufacture / Electronics (a flat face: the board
+        // from this face).
+        if let [Sel::Face { body, index, .. }] = sel
+            && let Some(item) = crate::craft_send::menu(app, crate::craft_send::Target::Face(body, *index))
         {
-            v.push(crate::pcb_link::menu_item(body, *index));
+            v.push(item);
         }
         // The face right-clicked (else the last planar one selected) starts a section on its
         // plane, or its plane joins the one on show.
@@ -1511,9 +1511,10 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     {
         v.insert(at + 1, act("ui.rename", "Rename Selected Bodies", "rename").key("F2").with(json!({ "bodies": list })));
     }
-    // BluePrint Edition: the body to Simulate, linked (a body's menu: one body; a part's takes all of its).
+    // BluePrint Edition: Send to ▸ Simulate / Manufacture / Electronics, linked.
     if one
-        && let Some(item) = crate::craft_link::menu_item(app, json!({ "body": bodies.first() }))
+        && let Some(body) = bodies.first()
+        && let Some(item) = crate::craft_send::menu(app, crate::craft_send::Target::Body(body))
         && let Some(at) = v.iter().position(|i| i.id == "ui.properties")
     {
         v.insert(at + 1, item);
@@ -2040,7 +2041,7 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     own.push(act("ui.rename", "Rename", "rename").key("F2").with(json!({ "component": id })));
     own.push(act("ui.properties", "Properties", "measure").with(json!({ "component": id })));
     if !bodies.is_empty()
-        && let Some(item) = crate::craft_link::menu_item(app, json!({ "component": id }))
+        && let Some(item) = crate::craft_send::menu(app, crate::craft_send::Target::Component(id, &bodies))
     {
         own.push(item);
     }
@@ -2919,6 +2920,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.analysisVisible" => crate::browser::set_analysis_shown(app, app.session.section_folder.is_some()),
         #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
         "ui.boardFromFace" => crate::pcb_link::board_from_face_interactive(app, &p),
+        "ui.sendTo" => crate::craft_send::interactive(app, &p),
         "ui.sectionView" => {
             if let Some(face) = p.get("face").and_then(|f| serde_json::from_value::<Sel>(f.clone()).ok()) {
                 section_view(app, face);
@@ -4116,7 +4118,8 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
         item.submenu_action = item.id == "ui.appearance";
     }
     if target == Target::Workspace {
-        list = workspace_rows(list);
+        let stale: Vec<&str> = crate::craft_stale::stale(app).into_iter().map(|craft| craft.id()).collect();
+        list = workspace_rows(list, &stale);
     }
     let pointer = ctx.pointer_hover_pos();
     let just_opened = !std::mem::replace(&mut app.menu.shown, true);
@@ -4231,8 +4234,9 @@ fn workspace_style(item: &Item) -> Option<WorkspaceStyle> {
 }
 
 /// The workspace menu's rows: its heading, then each workspace as a large row with its
-/// description, its ribbon tabs and a Current badge on the one you are in.
-fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
+/// description, its ribbon tabs and a Current badge on the one you are in; a linked workspace
+/// out of date with the design (`stale`, by slug) says so in its badge.
+fn workspace_rows(list: Vec<Item>, stale: &[&str]) -> Vec<Item> {
     let mut rows = vec![Item::heading(tr!("ui.ribbon_workspace"))];
     rows.extend(list.into_iter().map(|mut item| {
         let Some(style) = workspace_style(&item) else { return item };
@@ -4243,7 +4247,11 @@ fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
             .map(|label| solidcraft_ui_text::tr_label(label.trim()))
             .collect::<Vec<_>>()
             .join(" · ");
-        let badge = (item.shortcut == "current").then(|| tr!("ui.workspace_current").to_string());
+        let badge = if stale.contains(&style.slug) {
+            Some(tr!("ui.craft_stale.badge").to_string())
+        } else {
+            (item.shortcut == "current").then(|| tr!("ui.workspace_current").to_string())
+        };
         item.detail(crate::ui_kit::ItemDetail {
             lines: vec![solidcraft_ui_text::tr_by_id(style.description).to_string(), tabs],
             badge,

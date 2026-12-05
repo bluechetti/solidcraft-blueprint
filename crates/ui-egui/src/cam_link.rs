@@ -47,8 +47,9 @@ pub(crate) struct State {
     source_open: bool,
     /// The body is gone from the design.
     gone: Option<String>,
-    /// Update by itself when the design changes.
-    auto: bool,
+    /// Wait for Update when the design changes (*Update automatically* off). Off by default:
+    /// the update is quick, so the work follows the design by itself (docs/blueprint/shared-model.md).
+    manual: bool,
     /// An update was handed over: generate the stale toolpaths once CamCraft took it.
     regenerate: bool,
     /// What the last update said, or why it failed (`true`: an error).
@@ -206,13 +207,35 @@ pub(crate) fn tick(app: &mut SolveApp) {
     let state = &app.craft_workspaces.cam;
     if state.changed
         && state.gone.is_none()
-        && state.auto
+        && !state.manual
         && !state.regenerate
         && !app.craft_workspaces.hosts.machine_pending()
         && let Err(why) = update(app)
     {
         app.craft_workspaces.cam.last = Some((why, true));
     }
+}
+
+/// Manufacture is linked to a body of the shown design, and the design changed since the body
+/// was taken (not counting a body gone, which Update cannot mend).
+pub(crate) fn stale(app: &SolveApp) -> bool {
+    let state = &app.craft_workspaces.cam;
+    state.link.as_ref().is_some_and(|l| crate::craft_link::design_id(&app.session).as_deref() == Some(l.source_id.as_str()))
+        && state.changed
+        && state.gone.is_none()
+}
+
+/// The permanent id of the design the link is to, if there is one.
+pub(crate) fn linked_design(app: &SolveApp) -> Option<String> {
+    app.craft_workspaces.cam.link.as_ref().map(|l| l.source_id.clone())
+}
+
+/// Update Manufacture's body from the design, from anywhere (Design's "out of date" notice).
+pub(crate) fn update_stale(app: &mut SolveApp) -> Result<(), String> {
+    if !stale(app) {
+        return Ok(());
+    }
+    update(app)
 }
 
 /// The badge on body `body`'s browser row while Manufacture is linked to it (a warning badge
@@ -266,7 +289,7 @@ pub(crate) fn strip(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Rect {
                     action = Some(Action::Update);
                 }
             }
-            let mut on = state.auto;
+            let mut on = !state.manual;
             let auto = crate::ui_kit::checkbox(ui, tr!("ui.craft_link.auto"), &mut on);
             crate::scenario::publish_target("cam_link:auto", auto.rect);
             if auto.changed() {
@@ -296,7 +319,7 @@ pub(crate) fn strip(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Rect {
         let result = match action {
             Action::Update => update(app),
             Action::Auto(on) => {
-                app.craft_workspaces.cam.auto = on;
+                app.craft_workspaces.cam.manual = !on;
                 Ok(())
             }
             Action::ShowInDesign => show_in_design(app),
@@ -346,8 +369,8 @@ pub(crate) fn execute(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         }
         Some("update") => return update(app).map(|()| json!({"updating": true})),
         Some("auto") => {
-            app.craft_workspaces.cam.auto = p.get("on").and_then(Value::as_bool).unwrap_or(true);
-            return Ok(json!({"auto": app.craft_workspaces.cam.auto}));
+            app.craft_workspaces.cam.manual = !p.get("on").and_then(Value::as_bool).unwrap_or(true);
+            return Ok(json!({"auto": !app.craft_workspaces.cam.manual}));
         }
         Some("regenerate") => {
             let shell = app.craft_workspaces.hosts.manufacture_shell().ok_or("Manufacture isn't made yet")?;
@@ -374,7 +397,7 @@ pub(crate) fn execute(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
                 "changed": state.changed,
                 "source_open": state.source_open,
                 "gone": state.gone,
-                "auto": state.auto,
+                "auto": !state.manual,
                 "last": state.last.as_ref().map(|l| &l.0),
                 "status": status.as_ref().map(|s| &s.0),
                 "stale": status.map(|s| s.1),

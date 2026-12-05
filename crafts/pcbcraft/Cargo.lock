@@ -2978,6 +2978,7 @@ dependencies = [
  "solidcraft-geom",
  "solidcraft-gpu",
  "solidcraft-render",
+ "solidcraft-ui-kit",
  "solidcraft-viewport",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",

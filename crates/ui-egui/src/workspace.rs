@@ -3674,6 +3674,12 @@ mod tests {
         h.call("ui.workspace", json!({"workspace":"simulate"}));
         h.frames(2);
         let embedded = cfg!(all(feature = "crafts", not(target_arch = "wasm32")));
+        // SolidCraft's page offers the body; picked, Simulate is made for it.
+        if embedded {
+            assert!(!craft_workspaces::built(&h.app, Craft::Simulate), "not made for its page");
+            h.step(&json!({"widget": "Block"})).unwrap();
+            h.frames(2);
+        }
         assert_eq!(craft_workspaces::built(&h.app, Craft::Simulate), embedded);
         assert!(!craft_workspaces::built(&h.app, Craft::Electronics), "only the Craft entered is made");
         h.call("ui.workspace", json!({"workspace":"electronics"}));

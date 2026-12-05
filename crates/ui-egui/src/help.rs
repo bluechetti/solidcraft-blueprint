@@ -94,6 +94,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, item: &str) {
             app.set_status(msg, error);
         }
         "messages" => app.messages.open = true,
+        "tour" => drop(crate::craft_tour::restart(app)),
         id if crate::links::by_id(id).is_some() => {
             crate::links::run(ctx, id);
         }
@@ -174,6 +175,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context, anchor: egui::Pos2) {
                 let label = tr!("help.version", version = crate::update::current_version());
                 items.push(Item::action("version", &label, "update"));
             }
+        }
+        // BluePrint Edition: a linked workspace's tour, again.
+        if crate::craft_workspaces::active(app).is_some() {
+            items.push(Item::action("tour", tr!("ui.craft_tour.menu"), "help"));
         }
         items.push(Item::sep());
         items.extend(crate::links::LINKS.iter().map(|link| Item::action(link.id, solidcraft_ui_text::tr_by_id(link.menu), link.icon)));

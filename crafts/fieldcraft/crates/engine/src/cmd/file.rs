@@ -293,6 +293,17 @@ impl Session {
         self.file_bytes_with(None, Keep { results: false, geometry: true })
     }
 
+    /// [`Session::host_bytes`] with the solved results too, so a study opened again shows them
+    /// without solving. The host chooses which by size.
+    pub fn host_bytes_with_results(&self) -> Result<Vec<u8>> {
+        self.file_bytes_with(None, Keep { results: true, geometry: true })
+    }
+
+    /// The study has a result for the current state of some step.
+    pub fn has_results(&self) -> bool {
+        !self.results.is_empty()
+    }
+
     /// Open a study a host app kept ([`Session::host_bytes`]), as saved: it has no file of its own.
     pub fn host_load(&mut self, bytes: &[u8]) -> Result<Value> {
         let reply = load(self, bytes, None, true)?;

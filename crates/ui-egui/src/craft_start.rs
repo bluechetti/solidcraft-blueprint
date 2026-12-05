@@ -1,7 +1,10 @@
 //! SolidCraft's own page in place of a Craft's start page: what the Craft works on, offered from
-//! the open design. Manufacture and Simulate take a body of the design (the live B-rep, meshed in
-//! memory for CamCraft, as the Simulate link hands it to FieldCraft); a design of one body goes
-//! straight in. Electronics starts a board. The Crafts' own start pages are never shown.
+//! the open design. All three start the same way, from the design's bodies: Manufacture and
+//! Simulate take a body (the live B-rep, meshed in memory for CamCraft, as the Simulate link hands
+//! it to FieldCraft), and Electronics makes its board from the body's largest flat face. Nothing
+//! is taken without a click, so the page always shows which body goes in, even when the design
+//! has only one. Electronics can also start a schematic or an empty board. The Crafts' own start
+//! pages are never shown.
 
 use serde_json::json;
 
@@ -11,8 +14,6 @@ use crate::craft_workspaces::Craft;
 /// What the pages remember for the window.
 #[derive(Default)]
 pub(crate) struct State {
-    /// A design's only body was handed to the Craft once: not again after its work is cleared.
-    offered: [bool; 3],
     /// The page was left for the Craft's own Open (its chooser is answered while it draws).
     passed: [bool; 3],
 }
@@ -32,11 +33,6 @@ pub(crate) fn page(app: &mut SolveApp, ui: &mut egui::Ui, craft: Craft) -> bool 
         return false;
     }
     let bodies = bodies(app);
-    if craft != Craft::Electronics && bodies.len() == 1 && !app.craft_workspaces.start.offered[i] {
-        app.craft_workspaces.start.offered[i] = true;
-        take(app, craft, &bodies[0]);
-        return false;
-    }
     let (title, lines, runs): (&str, Vec<&str>, Vec<(&'static str, &str)>) = match craft {
         Craft::Manufacture if bodies.is_empty() => {
             (tr!("ui.craft_start.machine_none"), vec![tr!("ui.craft_start.machine_none_body")], Vec::new())
@@ -54,7 +50,7 @@ pub(crate) fn page(app: &mut SolveApp, ui: &mut egui::Ui, craft: Craft) -> bool 
         ),
         Craft::Electronics => (
             tr!("ui.craft_start.board"),
-            vec![tr!("ui.craft_start.board_body")],
+            vec![if bodies.is_empty() { tr!("ui.craft_start.board_body") } else { tr!("ui.craft_start.board_from_body") }],
             vec![
                 ("project.new", tr!("ui.craft_start.new_schematic")),
                 ("new_board", tr!("ui.craft_start.new_board")),
@@ -62,8 +58,13 @@ pub(crate) fn page(app: &mut SolveApp, ui: &mut egui::Ui, craft: Craft) -> bool 
             ],
         ),
     };
-    let shown: &[String] = if craft == Craft::Electronics { &[] } else { &bodies };
-    match draw(app, ui, craft, title, &lines, shown, &runs) {
+    // Electronics lists the bodies with a flat face to make a board from.
+    let shown: Vec<String> = if craft == Craft::Electronics {
+        bodies.into_iter().filter(|b| crate::craft_send::board_face(app, std::slice::from_ref(b)).is_some()).collect()
+    } else {
+        bodies
+    };
+    match draw(app, ui, craft, title, &lines, &shown, &runs) {
         Some(Pick::Body(name)) => take(app, craft, &name),
         Some(Pick::Run(id)) => {
             if craft != Craft::Electronics {
@@ -88,7 +89,10 @@ fn take(app: &mut SolveApp, craft: Craft, name: &str) {
     let result = match craft {
         Craft::Manufacture => crate::cam_link::send(app, name).map(drop),
         Craft::Simulate => crate::craft_link::simulate(app, &json!({"body": name})).map(drop),
-        Craft::Electronics => Ok(()),
+        Craft::Electronics => match crate::craft_send::board_face(app, &[name.to_owned()]) {
+            Some((body, face)) => crate::pcb_link::board_from_face(app, &body, face).map(drop),
+            None => Err(tr!("ui.craft_send.no_flat_face").to_owned()),
+        },
     };
     match result {
         Ok(()) => crate::craft_keep::claim(app),

@@ -54,20 +54,28 @@ pub(crate) fn simulate(app: &mut SolveApp, params: &Value) -> Result<Value, Stri
     send(app, params, false)
 }
 
+/// The permanent id of the design `craft`'s work is linked to, if it is linked.
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+pub(crate) fn linked_design(app: &SolveApp, craft: crate::craft_workspaces::Craft) -> Option<String> {
+    use crate::craft_workspaces::Craft;
+    match craft {
+        Craft::Simulate => app.craft_workspaces.hosts.simulate_ref()?.session.sources.link.as_ref().map(|l| l.source_id.clone()),
+        Craft::Manufacture => crate::cam_link::linked_design(app),
+        Craft::Electronics => crate::pcb_link::linked_design(app),
+    }
+}
+
+/// `craft.send_to {to: simulate}` (`crate::craft_send`): `ask` as from a menu.
+pub(crate) fn send_to_simulate(app: &mut SolveApp, params: &Value, ask: bool) -> Result<Value, String> {
+    send(app, params, ask)
+}
+
 /// Simulate from a menu, a key or command search: a study on something else asks first, in
 /// Simulate. Errors go to the status line.
 pub(crate) fn simulate_interactive(app: &mut SolveApp, params: Value) {
     if let Err(why) = send(app, &params, true) {
         app.set_status(why, true);
     }
-}
-
-/// The context menu's Simulate for `bodies` (`component`: a part's row).
-pub(crate) fn menu_item(app: &SolveApp, params: Value) -> Option<crate::ui_kit::Item> {
-    if !available() {
-        return None;
-    }
-    Some(crate::context_menu::cmd(app, "craft.simulate", "Simulate").with(params))
 }
 
 /// A link strip under a Craft's workspace (Simulate, Manufacture, Electronics): the same floating
@@ -101,11 +109,6 @@ pub(crate) fn link_strip(ui: &mut egui::Ui, id: &'static str, add: impl FnOnce(&
     (strip, rest)
 }
 
-/// The Crafts are in this build.
-const fn available() -> bool {
-    cfg!(all(feature = "crafts", not(target_arch = "wasm32")))
-}
-
 #[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
 fn send(_app: &mut SolveApp, _params: &Value, _ask: bool) -> Result<Value, String> {
     Err(tr!("ui.craft_workspace.not_built").to_owned())
@@ -123,7 +126,7 @@ pub(crate) fn badge(_app: &SolveApp, _body: &str) -> Option<crate::ui_kit::IconB
 }
 
 #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
-pub(crate) use live::{State, badge, ensure_id, execute, send, strip, tick};
+pub(crate) use live::{State, badge, ensure_id, execute, send, stale, strip, tick, update_stale};
 #[cfg(all(test, feature = "crafts", not(target_arch = "wasm32")))]
 pub(crate) use live::{answer_replace, remove_first, repick_first, update_now};
 
@@ -356,7 +359,7 @@ mod live {
             }
             vec![body.clone()]
         } else if let Some(part) = p.component {
-            if !app.session.doc.parts.contains_key(&part) && part != 0 {
+            if part != 0 && !app.session.doc.components.iter().any(|c| c.id == part) {
                 return Err(format!("the design has no part {part}"));
             }
             crate::context_menu::component_bodies(app, part)
@@ -537,6 +540,10 @@ mod live {
             }
             return;
         }
+        // Remeshing runs where it can be seen: while Simulate is shown.
+        if crate::craft_workspaces::active(app) != Some(crate::craft_workspaces::Craft::Simulate) {
+            return;
+        }
         let cw = &mut app.craft_workspaces;
         if let Some(sim) = cw.hosts.simulate_app()
             && sim.busy().is_none()
@@ -546,6 +553,23 @@ mod live {
             sim.set_status(format!("{command}: {why}"), true);
             cw.link.remesh.clear();
         }
+    }
+
+    /// The study open in Simulate is linked to the shown design, and the design changed since its
+    /// geometry was taken (not counting a body gone, which Update cannot mend).
+    pub(crate) fn stale(app: &SolveApp) -> bool {
+        let Some(link) = sim_ref(app).and_then(|s| s.session.sources.link.as_ref()) else { return false };
+        let state = &app.craft_workspaces.link;
+        design_id(&app.session).as_deref() == Some(link.source_id.as_str()) && state.changed && state.gone.is_none() && state.outbox.is_none()
+    }
+
+    /// Update the study from the design, from anywhere (Design's "out of date" notice): its
+    /// geometry is handed over at once; remeshing runs when Simulate is next shown.
+    pub(crate) fn update_stale(app: &mut SolveApp) -> Result<(), String> {
+        if !stale(app) {
+            return Ok(());
+        }
+        update(app)
     }
 
     /// The badge on body `body`'s browser row: a live study takes it (a warning badge once the
