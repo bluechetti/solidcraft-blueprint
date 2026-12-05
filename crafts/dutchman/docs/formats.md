@@ -97,6 +97,9 @@ from it. The plugin converts models only and does not list drawings.
 
 ## Solid Edge
 
+The desktop app’s Open and Add dialogs and the SolidCraft plugin’s File > Open offer
+`.par`, `.psm`, and `.asm`. Drawings (`.dft`) are separate and are not offered by the plugin.
+
 `.par` (part), `.psm` (sheet-metal part) and `.asm` (assembly) are Solid Edge compound
 documents. Dutchman reads them through cadmpeg's Solid Edge codec, which checks the file's
 contents and not only its suffix; a Solid Edge document under another program's suffix, or
@@ -126,5 +129,23 @@ Got a file that converts wrong? Please send it, with a STEP export of the exact 
 
 What converts today, and what still stands in the way upstream:
 [Fusion](fusion.md), [Inventor](inventor.md), [SolidWorks](sldprt.md),
-[Solid Edge](solidedge.md), and [FreeCAD](freecad.md). [cadmpeg](https://github.com/cadmpeg/cadmpeg) reads the native files,
+[Solid Edge](solidedge.md), [FreeCAD](freecad.md), and [Alibre Design](alibre.md). [cadmpeg](https://github.com/cadmpeg/cadmpeg) reads the native files,
 so a format improves in Dutchman when it improves there.
+
+Resolved Solid Edge holes in shared CADIR model history use the common hole mapper:
+simple, drilled, counterbore and countersink forms and supported cosmetic metric
+threads. Missing source dimensions or extents retain geometry with a reason; native
+hole-table decoding and design-only hole projection remain upstream/mapping gaps.
+See [Solid Edge](solidedge.md#resolved-hole-history).
+
+### Design-layer extrusion and revolution limits
+
+When cadmpeg supplies design-layer history, Dutchman projects stated extrusion and
+revolution extents into the shared history mapper. Finite, symmetric, two-sided, and
+through-all extrusion extents retain their source limits and Boolean (protrusion or
+cutout). Equal two-sided revolutions rebuild as symmetric sweeps; two sides covering
+one full turn rebuild as a full turn. Unequal partial revolutions retain a named
+refusal. Through-all revolutions report that material-search termination is not
+supported yet. Missing profiles, axes, directions, or limits are never inferred
+from the final geometry; Dutchman keeps the original geometry when replay is refused.
+This does not add native Solid Edge decoding or establish STEP agreement for real parts.
