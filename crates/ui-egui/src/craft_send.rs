@@ -73,7 +73,7 @@ pub(crate) fn menu(app: &SolveApp, target: Target<'_>) -> Option<Item> {
             }
         }
     }
-    Some(Item::submenu(ACTION, tr!("ui.craft_send.menu"), "export", rows).alias("send_to"))
+    Some(Item::submenu(ACTION, tr!("ui.craft_send.menu"), "link", rows).alias("send_to"))
 }
 
 /// Command search's rows (id, name, icon, place): Send to each workspace, for the selection.

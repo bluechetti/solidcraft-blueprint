@@ -265,7 +265,11 @@ pub fn search(app: &SolveApp, q: &str) -> Vec<Row> {
                 solidcraft_ui_text::tr_label(crate::workspace::tab_label(home_tab)),
                 solidcraft_ui_text::tr_label(home_panel),
             );
-            let place = (!home_tab.is_empty()).then_some((tab, panel));
+            // Send to Simulate has no ribbon place: it is listed under Design, as Send to
+            // Manufacture and Electronics are (`craft_send::rows`), not by its id.
+            let place = (!home_tab.is_empty())
+                .then_some((tab, panel))
+                .or_else(|| (c.id == "craft.simulate").then(|| (solidcraft_ui_text::tr_label("Design"), "")));
             let s = command_score(&q, label)
                 .max(command_score(&q, c.label))
                 .max(command_score(&q, info.label))
@@ -1216,6 +1220,16 @@ mod tests {
         drop(_ja);
         let row = search(&app, "center rect").into_iter().find(|r| r.0 == "sketch.rectangle.center").unwrap();
         assert_eq!((row.1, row.3), ("Center Rectangle", Some(("SKETCH", "CREATE"))));
+    }
+
+    /// Send to Simulate is listed under Design, as Send to Manufacture and Electronics are, and
+    /// not by its id (P15 walkthrough).
+    #[test]
+    fn send_to_simulate_is_listed_under_design() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let rows = search(&app, "send to simulate");
+        let row = rows.iter().find(|r| r.0 == "craft.simulate").unwrap_or_else(|| panic!("search doesn't find Send to Simulate"));
+        assert_eq!(row.3, Some(("Design", "")));
     }
 
     #[test]

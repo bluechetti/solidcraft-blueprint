@@ -218,6 +218,12 @@ for arch in "${archs[@]}"; do
 done
 mkdir -p "$APP/Contents/Resources/Licenses"
 copy_docs "$APP/Contents/Resources/Licenses"
+# Manufacture's posts and machines, where CamCraft looks for them in an app bundle
+# (crafts/camcraft/crates/post/src/data_dir.rs, candidate 2). Without them Post fails.
+mkdir -p "$APP/Contents/Resources/assets"
+for kind in posts machines; do
+  cp -R "$ROOT/crafts/camcraft/assets/$kind" "$APP/Contents/Resources/assets/$kind"
+done
 # The plugins BluePrint ships with (Dutchman), which the app installs and approves at startup
 # (docs/plugins.md, "Bundled plugins"). Without them the app still works, minus their importers.
 if ! (cd "$ROOT" && cargo xtask bundle-plugins --into "$APP/Contents/Resources/bundled-plugins"); then
@@ -307,6 +313,8 @@ for arch in "${WANT[@]}"; do
   lipo "$MNT/SolidCraft.app/Contents/MacOS/SolidCraft" -verify_arch "$arch"
 done
 test -s "$MNT/SolidCraft.app/Contents/Resources/Licenses/THIRD-PARTY-LICENSES.txt"
+test -s "$MNT/SolidCraft.app/Contents/Resources/assets/posts/fanuc.cps"
+test -d "$MNT/SolidCraft.app/Contents/Resources/assets/machines"
 # Not --strict: the mounted HFS volume adds Finder info, which strict verification rejects.
 codesign --verify --deep --verbose=2 "$MNT/SolidCraft.app"
 "$MNT/SolidCraft.app/Contents/MacOS/SolidCraft" --version

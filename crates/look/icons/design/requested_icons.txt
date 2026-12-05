@@ -217,6 +217,7 @@ kofi	false
 library	false
 line	false
 line_mid	false
+link	false
 lip	false
 list	false
 loft	false
