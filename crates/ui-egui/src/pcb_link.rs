@@ -776,6 +776,19 @@ pub(crate) fn stale(app: &SolveApp) -> bool {
         && state.pending.is_none()
 }
 
+/// The linked body's name as the shown design has it now (it follows a rename), else as it was
+/// linked; `None` without a link.
+pub(crate) fn linked_body(app: &SolveApp) -> Option<String> {
+    let link = app.craft_workspaces.pcb.link.as_ref()?;
+    if crate::craft_link::design_id(&app.session).as_deref() == Some(link.source_id.as_str()) {
+        let world = crate::open_meshing::session_world(&app.session);
+        if let Some(b) = crate::cam_link::find(&world, &link.body, link.feature) {
+            return Some(b.name.clone());
+        }
+    }
+    Some(link.body.clone())
+}
+
 /// The permanent id of the design the link is to, if there is one.
 pub(crate) fn linked_design(app: &SolveApp) -> Option<String> {
     app.craft_workspaces.pcb.link.as_ref().map(|l| l.source_id.clone())

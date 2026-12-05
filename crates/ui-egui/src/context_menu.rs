@@ -4247,7 +4247,8 @@ fn workspace_rows(list: Vec<Item>, stale: &[&str]) -> Vec<Item> {
             .map(|label| solidcraft_ui_text::tr_label(label.trim()))
             .collect::<Vec<_>>()
             .join(" · ");
-        let badge = if stale.contains(&style.slug) {
+        let warning = stale.contains(&style.slug);
+        let badge = if warning {
             Some(tr!("ui.craft_stale.badge").to_string())
         } else {
             (item.shortcut == "current").then(|| tr!("ui.workspace_current").to_string())
@@ -4256,6 +4257,7 @@ fn workspace_rows(list: Vec<Item>, stale: &[&str]) -> Vec<Item> {
             lines: vec![solidcraft_ui_text::tr_by_id(style.description).to_string(), tabs],
             badge,
             ramp: style.ramp,
+            warning,
         })
     }));
     rows

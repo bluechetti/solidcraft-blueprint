@@ -1,7 +1,8 @@
 //! BluePrint Edition: a short tour the first time each linked workspace (Simulate, Manufacture,
-//! Electronics) is shown. Three or four steps in SolidCraft's own toast, over the workspace's
-//! corner: how work comes in (Send to), the link strip, and Update. **Next** steps on, **Skip
-//! tour** or the × ends it; Help ▸ Workspace Tour shows it again.
+//! Electronics) is shown. Three or four steps in SolidCraft's own toast, bottom-centre over the
+//! view, clear of the Craft's side panels: how work comes in (Send to), the link strip, and
+//! Update. **Next** steps on, **Skip tour** or the × ends it; Help ▸ Workspace Tour shows it
+//! again.
 //!
 //! Which tours were seen is kept in SolidCraft's settings folder (`crafts/tours.json`), so
 //! `SOLIDCRAFT_SETTINGS_DIR` keeps a test run's apart. Unit tests have no tours unless they ask.
@@ -103,7 +104,13 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, craft: Craft, free: egui::
     let actions: Vec<(&str, toast::Action)> =
         if last { vec![(next, toast::Action::Primary)] } else { vec![(next, toast::Action::Primary), (skip, toast::Action::Dismiss)] };
     let extras = toast::Extras { close: Some("toast:craft_tour:close"), ..Default::default() };
-    let free = free.shrink(solidcraft_theme::Tokens::get().space_8);
+    // Bottom-centre over the view, above the navigation bar: the Crafts keep their panels at the
+    // sides (browser left, properties and results right), so the corner would cover them.
+    let t = solidcraft_theme::Tokens::get();
+    let mut free = free.shrink(t.space_8);
+    if app.preferences.navigation_bar.edge == crate::ui_kit::NavigationEdge::Bottom {
+        free.max.y -= crate::ui_kit::NavigationMetrics::for_size(app.preferences.navigation_bar.size).height() + crate::ui_kit::NAV_BOTTOM + t.space_8;
+    }
     let mut picked = None;
     egui::Area::new(egui::Id::unique("craft_tour"))
         .order(egui::Order::Foreground)
@@ -112,7 +119,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, craft: Craft, free: egui::
         .interactable(true)
         .show(ui.ctx(), |ui| {
             ui.set_clip_rect(free);
-            if let Some(shown) = toast::show(ui, free, toast::Place::Corner, text, toast::Lead::Dot(false), &actions, extras) {
+            if let Some(shown) = toast::show(ui, free, toast::Place::Centre, text, toast::Lead::Dot(false), &actions, extras) {
                 crate::scenario::publish_rect("toast:craft_tour", shown.rect);
                 for (i, button) in shown.buttons.iter().enumerate() {
                     crate::scenario::publish_target(&format!("toast:craft_tour:button:{i}"), *button);

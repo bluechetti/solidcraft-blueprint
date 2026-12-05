@@ -455,6 +455,7 @@ fn workspace_rows(current: Workspace) -> Vec<kit::Item> {
             lines: vec![tr(about).to_string(), tr(tabs).to_string()],
             badge: (w == current).then(|| tr("ui.workspace_current").to_string()),
             ramp: None,
+            ..Default::default()
         })
     }));
     rows

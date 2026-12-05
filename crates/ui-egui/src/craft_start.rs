@@ -87,7 +87,7 @@ fn bodies(app: &SolveApp) -> Vec<String> {
 /// Hand body `name` to `craft`; a refusal is said in the status line.
 fn take(app: &mut SolveApp, craft: Craft, name: &str) {
     let result = match craft {
-        Craft::Manufacture => crate::cam_link::send(app, name).map(drop),
+        Craft::Manufacture => crate::cam_link::send(app, name, None, true).map(drop),
         Craft::Simulate => crate::craft_link::simulate(app, &json!({"body": name})).map(drop),
         Craft::Electronics => match crate::craft_send::board_face(app, &[name.to_owned()]) {
             Some((body, face)) => crate::pcb_link::board_from_face(app, &body, face).map(drop),

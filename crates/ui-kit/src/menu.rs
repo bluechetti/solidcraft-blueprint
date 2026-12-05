@@ -168,6 +168,10 @@ pub struct ItemDetail {
     /// The accent ramp of the stripe, tile and badge; `None` is the main accent.
     #[serde(skip)]
     pub ramp: Option<solidcraft_theme::AccentRamp>,
+    /// The badge is a warning (such as "Out of date"): drawn in the theme's warning colour
+    /// rather than the row's accent.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub warning: bool,
 }
 
 impl Default for Item {
@@ -394,13 +398,23 @@ impl ItemDetail {
         let name_size = name.size();
         painter.galley(pos2(x, y), name, ink);
         if let Some(badge) = &self.badge {
-            let text = painter.layout_no_wrap(badge.clone(), FontId::proportional(t.font_small), if current { t.on_accent } else { accent.ink });
+            let (fill, text_ink) = if self.warning {
+                (t.warning.gamma_multiply(0.18), t.warning)
+            } else if current {
+                (accent.color, t.on_accent)
+            } else {
+                (accent.soft, accent.ink)
+            };
+            let text = painter.layout_no_wrap(badge.clone(), FontId::proportional(t.font_small), text_ink);
             let pill = Rect::from_min_size(
                 pos2(x + name_size.x + t.space_8, y + (name_size.y - text.size().y - t.space_3) / 2.0),
                 text.size() + vec2(t.space_12, t.space_3),
             );
-            painter.rect_filled(pill, t.radius_lg, if current { accent.color } else { accent.soft });
-            painter.galley(pill.min + vec2(t.space_6, t.space_3 / 2.0), text, accent.ink);
+            painter.rect_filled(pill, t.radius_lg, fill);
+            if self.warning {
+                painter.rect_stroke(pill, t.radius_lg, egui::Stroke::new(1.0, t.warning.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+            }
+            painter.galley(pill.min + vec2(t.space_6, t.space_3 / 2.0), text, text_ink);
         }
         y += name_size.y + gap;
         for galley in lines {
@@ -964,7 +978,7 @@ mod tests {
     #[test]
     fn a_large_row_draws_its_label_badge_and_description_lines_at_its_own_height() {
         let ctx = crate::test_support::context();
-        let detail = ItemDetail { lines: vec!["First line".into(), "Second line".into()], badge: Some("Current".into()), ramp: None };
+        let detail = ItemDetail { lines: vec!["First line".into(), "Second line".into()], badge: Some("Current".into()), ramp: None, warning: false };
         let items = [Item::action("big", "Large", "").key("current").detail(detail), Item::action("small", "Small", "")];
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             Menu::items(ui, egui::Id::unique("large-row-test"), &items, false);

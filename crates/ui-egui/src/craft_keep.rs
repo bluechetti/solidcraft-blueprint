@@ -7,7 +7,7 @@
 use crate::SolveApp;
 
 /// The design property that holds the Crafts' work: `{manufacture?, simulate?, electronics?,
-/// manufacture_link?, electronics_link?, modes?, simulate_resolve?}`. Simulate's study keeps its
+/// manufacture_link?, electronics_link?, simulate_link?, modes?, simulate_resolve?}`. Simulate's study keeps its
 /// results when they are small enough (`RESULTS_KEPT` in `crate::craft_workspaces`).
 pub(crate) const KEY: &str = "org.solidcraft.blueprint.crafts";
 
@@ -18,6 +18,10 @@ const PCB_LINK: &str = "electronics_link";
 /// Beside the work under [`KEY`]: each Craft's mode as it was saved (`{craft id: mode id}`,
 /// Electronics' PCB Layout, Simulate's Results), so a reopened design shows each where it was.
 const MODES: &str = "modes";
+/// Beside the work under [`KEY`]: Simulate's link to the design's bodies (the design's id, the
+/// bodies and their hash), so a reopened design knows its study is out of date before Simulate
+/// opens the study.
+pub(crate) const SIM_LINK: &str = "simulate_link";
 /// Beside the work under [`KEY`]: Simulate's results were too large to keep, so the study is
 /// solved again when the design is opened (`true`).
 const RESOLVE: &str = "simulate_resolve";
@@ -104,6 +108,11 @@ pub(crate) fn stamp(app: &mut SolveApp) {
         && let Some(link) = crate::pcb_link::kept(app).or_else(|| before(PCB_LINK))
     {
         value.insert(PCB_LINK.to_owned(), link);
+    }
+    if value.contains_key("simulate")
+        && let Some(link) = crate::craft_link::kept(app).or_else(|| before(SIM_LINK))
+    {
+        value.insert(SIM_LINK.to_owned(), link);
     }
     // Each Craft's mode: the one shown now for a Craft made in this window, else as the design
     // had it.

@@ -144,6 +144,22 @@ fn a_load_on_a_named_face_stays_exact_through_a_hole_and_a_longer_base() {
     assert!(shape.faces().len() > 8, "the hole's faces came too: {}", shape.faces().len());
 }
 
+/// A longer base moves the meshed end face: its old mesh lies on no face of the design there,
+/// which remeshing takes. No face was renamed, so nothing says one was.
+#[test]
+fn a_meshed_face_that_moved_is_not_reported_renamed() {
+    let mut h = bracket();
+    send(&mut h);
+    let meshed = sim(&mut h).run("mesh.tet.generate", json!({"size": 4.0, "order": "linear"}));
+    assert!(meshed.is_ok(), "{meshed:?}");
+    edit_and_update(&mut h, |h| {
+        h.app.run("parameters.change", json!({"name": "L", "expression": "80 mm"})).unwrap();
+    });
+    let status = h.call("simulate.execute", json!({"command": "link.status", "params": {}}));
+    let warnings = status["result"]["last"]["warnings"].to_string();
+    assert!(!warnings.contains("renamed") && !warnings.contains("another face"), "{status}");
+}
+
 #[test]
 fn a_cut_away_face_breaks_its_load_by_name_and_solving_is_refused() {
     let mut h = bracket();
@@ -239,6 +255,32 @@ fn a_study_saved_and_opened_again_links_to_the_open_design() {
     assert!(sim(&mut h).session.design.is_some(), "linked again: the design is open");
     let got = outcomes(&mut h);
     assert!(got.contains(&("set `end`".into(), end, "exact".into())), "{got:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The study's link is kept beside it in the design's file: a reopened design knows the study is
+/// out of date before Simulate opens it.
+#[test]
+fn a_reopened_design_knows_its_study_is_stale_before_simulate_opens_it() {
+    let mut h = bracket();
+    send(&mut h);
+    h.call("ui.workspace", json!({"workspace": "design"}));
+    h.frames(2);
+    let dir = std::env::temp_dir().join(format!("solidcraft-craft-reopen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bracket.sc");
+    let saved = execute(&mut h, "file.save_as", json!({"path": path}));
+    assert_eq!(saved["ok"], true, "{saved}");
+    h.app.run("parameters.change", json!({"name": "L", "expression": "75 mm"})).unwrap();
+    h.frames(2);
+    let saved = execute(&mut h, "file.save", json!({}));
+    assert_eq!(saved["ok"], true, "{saved}");
+    let mut again = Harness::new();
+    let opened = execute(&mut again, "doc.open", json!({"path": path}));
+    assert_eq!(opened["ok"], true, "{opened}");
+    again.frames(3);
+    assert!(again.app.craft_workspaces.hosts.simulate_ref().is_none(), "Simulate has not opened the study");
+    assert_eq!(crate::craft_stale::stale(&again.app), [crate::craft_workspaces::Craft::Simulate]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

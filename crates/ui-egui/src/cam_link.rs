@@ -16,6 +16,13 @@
 //!
 //! Show in Design goes back to the body; the browser badges a body Manufacture is linked to
 //! ([`badge`]).
+//!
+//! Manufacture can machine several bodies of one design, each linked. Sending a body while it
+//! machines another is a choice, asked on the strip (or given as `join` by a script): **Replace**
+//! takes the other bodies out of CamCraft's job, with the operations that machine them; **Add as
+//! a model** machines the body beside them; **Add in a new setup** machines it in a setup of its
+//! own. Bodies linked from another design are always taken out: the work follows the design
+//! shown.
 
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -35,17 +42,53 @@ pub(crate) struct Link {
     hash: String,
 }
 
+/// How a body joins Manufacture's work when Manufacture machines other bodies already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Join {
+    /// The other bodies leave CamCraft's job, with the operations that machine them.
+    Replace,
+    /// The body is machined beside them, as another model.
+    Model,
+    /// The body is machined in a new setup of its own.
+    Setup,
+}
+
+impl Join {
+    /// `replace`, `model` or `setup`.
+    pub(crate) fn parse(text: &str) -> Option<Join> {
+        match text {
+            "replace" => Some(Join::Replace),
+            "model" => Some(Join::Model),
+            "setup" => Some(Join::Setup),
+            _ => None,
+        }
+    }
+}
+
+/// A body sent while Manufacture machines others, waiting for the strip's answer.
+#[derive(Clone)]
+struct Asking {
+    body: String,
+    /// The bodies Manufacture machines now, by name.
+    others: Vec<String>,
+    /// They are of another design: only Replace is offered.
+    elsewhere: bool,
+}
+
 /// What the link is doing in this window.
 #[derive(Default)]
 pub(crate) struct State {
-    link: Option<Link>,
-    /// The source design's tab and revision the body was last compared at.
+    /// The linked bodies, in the order they were sent.
+    links: Vec<Link>,
+    /// A body waiting for the strip's Replace / Add answer.
+    asking: Option<Asking>,
+    /// The source design's tab and revision the bodies were last compared at.
     checked: Option<(String, u64)>,
-    /// The body differs from the design's now.
+    /// A body differs from the design's now.
     changed: bool,
     /// The source design is open in a tab.
     source_open: bool,
-    /// The body is gone from the design.
+    /// A body is gone from the design.
     gone: Option<String>,
     /// Wait for Update when the design changes (*Update automatically* off). Off by default:
     /// the update is quick, so the work follows the design by itself (docs/blueprint/shared-model.md).
@@ -110,56 +153,107 @@ pub(crate) fn source(app: &SolveApp, id: &str) -> Option<usize> {
     crate::documents::open_sessions(app).iter().position(|s| crate::craft_link::design_id(s).as_deref() == Some(id))
 }
 
+/// The links to bodies of the shown design.
+fn here<'a>(app: &'a SolveApp) -> impl Iterator<Item = &'a Link> + 'a {
+    let id = crate::craft_link::design_id(&app.session);
+    app.craft_workspaces.cam.links.iter().filter(move |l| id.as_deref() == Some(l.source_id.as_str()))
+}
+
 /// Take body `name` of the open design to Manufacture, linked: from the start page, a menu or a
-/// script. A refusal leaves the design as it was.
-pub(crate) fn send(app: &mut SolveApp, name: &str) -> Result<Value, String> {
+/// script. While Manufacture machines other bodies, `join` says how this one joins them; without
+/// it, `ask` asks on Manufacture's strip, else the send is refused, naming the choices. A refusal
+/// leaves the design as it was.
+pub(crate) fn send(app: &mut SolveApp, name: &str, join: Option<Join>, ask: bool) -> Result<Value, String> {
     let design = crate::documents::tab_name(app, &app.session);
     let feature = crate::open_meshing::session_world(&app.session).body(name).map(|b| b.feature);
     // Gathered before the id is made: a body that cannot be sent leaves the design as it was.
     payload(&app.session, &design, name, feature)?;
     let id = crate::craft_link::ensure_id(app)?;
+    let same = |l: &Link| l.source_id == id && (l.body == name || (feature.is_some() && l.feature == feature));
+    let others: Vec<&Link> = app.craft_workspaces.cam.links.iter().filter(|l| !same(l)).collect();
+    let elsewhere = others.iter().any(|l| l.source_id != id);
+    if !others.is_empty() && join.is_none_or(|j| elsewhere && j != Join::Replace) {
+        let names: Vec<String> = others.iter().map(|l| l.body.clone()).collect();
+        if !ask {
+            let choices = if elsewhere { "join: \"replace\"" } else { "join: \"replace\", \"model\" or \"setup\"" };
+            return Err(tr!("ui.cam_link.join_refused", bodies = &names.join(", "), choices = choices).to_owned());
+        }
+        app.craft_workspaces.cam.asking = Some(Asking { body: name.to_owned(), others: names, elsewhere });
+        return Ok(json!({"body": name, "design_id": id, "asking": true}));
+    }
     let (bytes, hash, feature) = payload(&app.session, &design, name, feature)?;
     let link = Link { source_id: id.clone(), design, path: app.session.path.clone(), body: name.to_owned(), feature: Some(feature), hash };
-    app.craft_workspaces.hosts.machine(name, bytes);
+    // Out: every body of another design, and with Replace every other body.
+    let join = join.unwrap_or(Join::Model);
+    let (out, kept): (Vec<Link>, Vec<Link>) = std::mem::take(&mut app.craft_workspaces.cam.links)
+        .into_iter()
+        .filter(|l| !same(l))
+        .partition(|l| l.source_id != id || join == Join::Replace);
+    let removed: Vec<String> = out.iter().map(|l| l.body.clone()).collect();
+    for body in &removed {
+        app.craft_workspaces.hosts.machine(crate::craft_workspaces::hosts::Handover::Remove(body.clone()));
+    }
+    let setup = join == Join::Setup && !kept.is_empty();
+    app.craft_workspaces.hosts.machine(crate::craft_workspaces::hosts::Handover::Model { name: name.to_owned(), bytes, setup });
     let state = &mut app.craft_workspaces.cam;
-    state.link = Some(link);
+    state.links = kept;
+    state.links.push(link);
+    state.asking = None;
     state.checked = None;
     state.changed = false;
     state.last = None;
-    Ok(json!({"body": name, "design_id": id}))
+    let bodies: Vec<&str> = state.links.iter().map(|l| l.body.as_str()).collect();
+    Ok(json!({"body": name, "design_id": id, "bodies": bodies, "removed": removed, "setup": setup}))
 }
 
-/// The link as the design keeps it in its file (`crate::craft_keep`, key `manufacture_link`);
-/// `None` without one.
+/// The links as the design keeps them in its file (`crate::craft_keep`, key `manufacture_link`):
+/// one link as an object (as earlier files have it), several as a list; `None` without one.
 pub(crate) fn kept(app: &SolveApp) -> Option<Value> {
-    serde_json::to_value(app.craft_workspaces.cam.link.as_ref()?).ok()
+    match app.craft_workspaces.cam.links.as_slice() {
+        [] => None,
+        [one] => serde_json::to_value(one).ok(),
+        many => serde_json::to_value(many).ok(),
+    }
 }
 
-/// The link a design kept, linked again: the body is compared with the design on Manufacture's
-/// next frame, as after any edit.
+/// The links a design kept, linked again: the bodies are compared with the design on the next
+/// frame, as after any edit.
 pub(crate) fn restore(app: &mut SolveApp, value: &Value) {
-    match serde_json::from_value::<Link>(value.clone()) {
-        Ok(link) => {
+    let links = match value {
+        Value::Array(_) => serde_json::from_value::<Vec<Link>>(value.clone()),
+        _ => serde_json::from_value::<Link>(value.clone()).map(|l| vec![l]),
+    };
+    match links {
+        Ok(links) => {
             let state = &mut app.craft_workspaces.cam;
-            state.link = Some(link);
+            state.links = links;
             state.checked = None;
         }
         Err(e) => log::warn!("the design's Manufacture link does not read: {e}"),
     }
 }
 
-/// Hand the linked body over again from the design, as it is now.
+/// Hand the linked bodies that changed over again from the design, as it is now.
 fn update(app: &mut SolveApp) -> Result<(), String> {
-    let Some(link) = app.craft_workspaces.cam.link.clone() else { return Ok(()) };
-    let tab = source(app, &link.source_id).ok_or_else(|| tr!("ui.craft_link.not_open", design = &link.design))?;
-    let session = crate::documents::open_sessions(app)[tab];
-    let (bytes, hash, feature) = payload(session, &link.design, &link.body, link.feature)?;
-    app.craft_workspaces.hosts.machine(&link.body, bytes);
-    let state = &mut app.craft_workspaces.cam;
-    if let Some(l) = state.link.as_mut() {
-        l.hash = hash;
-        l.feature = Some(feature);
+    let links = app.craft_workspaces.cam.links.clone();
+    let mut taken = Vec::new();
+    for (i, link) in links.iter().enumerate() {
+        let tab = source(app, &link.source_id).ok_or_else(|| tr!("ui.craft_link.not_open", design = &link.design))?;
+        let session = crate::documents::open_sessions(app)[tab];
+        let (bytes, hash, feature) = payload(session, &link.design, &link.body, link.feature)?;
+        if hash != link.hash {
+            taken.push((i, bytes, hash, feature));
+        }
     }
+    for (i, bytes, hash, feature) in taken {
+        let name = links[i].body.clone();
+        app.craft_workspaces.hosts.machine(crate::craft_workspaces::hosts::Handover::Model { name, bytes, setup: false });
+        if let Some(l) = app.craft_workspaces.cam.links.get_mut(i) {
+            l.hash = hash;
+            l.feature = Some(feature);
+        }
+    }
+    let state = &mut app.craft_workspaces.cam;
     state.changed = false;
     state.checked = None;
     state.regenerate = true;
@@ -185,8 +279,8 @@ pub(crate) fn tick(app: &mut SolveApp) {
             app.craft_workspaces.cam.last = Some((status, false));
         }
     }
-    let Some(link) = app.craft_workspaces.cam.link.clone() else { return };
-    let tab = source(app, &link.source_id);
+    let Some(first) = app.craft_workspaces.cam.links.first().cloned() else { return };
+    let tab = source(app, &first.source_id);
     app.craft_workspaces.cam.source_open = tab.is_some();
     let Some(tab) = tab else { return };
     let session = crate::documents::open_sessions(app)[tab];
@@ -194,14 +288,20 @@ pub(crate) fn tick(app: &mut SolveApp) {
     let named = crate::documents::tab_name(app, session);
     let key = (session.document_id.clone(), session.revision);
     if app.craft_workspaces.cam.checked.as_ref() != Some(&key) {
-        let (changed, gone) = match payload(session, &link.design, &link.body, link.feature) {
-            Ok((_, hash, _)) => (hash != link.hash, None),
-            Err(why) => (true, Some(why)),
-        };
+        let (mut changed, mut gone) = (false, None);
+        for link in app.craft_workspaces.cam.links.iter().filter(|l| l.source_id == first.source_id) {
+            match payload(session, &link.design, &link.body, link.feature) {
+                Ok((_, hash, _)) => changed |= hash != link.hash,
+                Err(why) => {
+                    changed = true;
+                    gone = gone.or(Some(why));
+                }
+            }
+        }
         let state = &mut app.craft_workspaces.cam;
         (state.changed, state.gone, state.checked) = (changed, gone, Some(key));
-        if let Some(l) = state.link.as_mut() {
-            l.design = named;
+        for l in state.links.iter_mut().filter(|l| l.source_id == first.source_id) {
+            l.design = named.clone();
         }
     }
     let state = &app.craft_workspaces.cam;
@@ -220,14 +320,31 @@ pub(crate) fn tick(app: &mut SolveApp) {
 /// was taken (not counting a body gone, which Update cannot mend).
 pub(crate) fn stale(app: &SolveApp) -> bool {
     let state = &app.craft_workspaces.cam;
-    state.link.as_ref().is_some_and(|l| crate::craft_link::design_id(&app.session).as_deref() == Some(l.source_id.as_str()))
-        && state.changed
-        && state.gone.is_none()
+    here(app).next().is_some() && state.changed && state.gone.is_none()
 }
 
-/// The permanent id of the design the link is to, if there is one.
+/// The linked body's name as the shown design has it now (it follows a rename), else as it was
+/// linked.
+fn current_name(app: &SolveApp, link: &Link) -> String {
+    if crate::craft_link::design_id(&app.session).as_deref() == Some(link.source_id.as_str()) {
+        let world = crate::open_meshing::session_world(&app.session);
+        if let Some(b) = find(&world, &link.body, link.feature) {
+            return b.name.clone();
+        }
+    }
+    link.body.clone()
+}
+
+/// The linked bodies' names as the shown design has them now ("Post, Lid"); `None` without a
+/// link.
+pub(crate) fn linked_body(app: &SolveApp) -> Option<String> {
+    let links = &app.craft_workspaces.cam.links;
+    (!links.is_empty()).then(|| links.iter().map(|l| current_name(app, l)).collect::<Vec<_>>().join(", "))
+}
+
+/// The permanent id of the design the links are to, if there is one.
 pub(crate) fn linked_design(app: &SolveApp) -> Option<String> {
-    app.craft_workspaces.cam.link.as_ref().map(|l| l.source_id.clone())
+    app.craft_workspaces.cam.links.first().map(|l| l.source_id.clone())
 }
 
 /// Update Manufacture's body from the design, from anywhere (Design's "out of date" notice).
@@ -242,10 +359,7 @@ pub(crate) fn update_stale(app: &mut SolveApp) -> Result<(), String> {
 /// once the design changed since).
 pub(crate) fn badge(app: &SolveApp, body: &str) -> Option<crate::ui_kit::IconBadge<'static>> {
     let state = &app.craft_workspaces.cam;
-    let link = state.link.as_ref()?;
-    if crate::craft_link::design_id(&app.session).as_deref() != Some(link.source_id.as_str()) || link.body != body {
-        return None;
-    }
+    here(app).find(|l| l.body == body || current_name(app, l) == body)?;
     let t = solidcraft_theme::Tokens::get();
     let (fill, ink) = if state.changed { (t.warning, t.on_accent) } else { (t.selected_bg, t.accent) };
     Some(crate::ui_kit::IconBadge { glyph: "cam", fill, ink, outlined: false })
@@ -253,6 +367,8 @@ pub(crate) fn badge(app: &SolveApp, body: &str) -> Option<crate::ui_kit::IconBad
 
 /// What the strip's buttons asked for.
 enum Action {
+    /// The answer to "Manufacture machines Post: add Lid how?" (`None`: Cancel).
+    Join(Option<Join>),
     Update,
     Auto(bool),
     ShowInDesign,
@@ -263,17 +379,45 @@ enum Action {
 /// rest of `ui`'s rect, for CamCraft.
 pub(crate) fn strip(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Rect {
     let full = ui.max_rect();
-    let Some(link) = app.craft_workspaces.cam.link.clone() else { return full };
+    let asking = app.craft_workspaces.cam.asking.clone();
+    let Some(link) = app.craft_workspaces.cam.links.first().cloned() else { return full };
+    let bodies = linked_body(app).unwrap_or_default();
     let broken = app.craft_workspaces.hosts.manufacture_shell().map(|s| s.host_link_broken()).unwrap_or_default();
     let state = &app.craft_workspaces.cam;
     let t = solidcraft_theme::Tokens::get();
     let mut action = None;
     // At the bottom of the workspace, as Design's History strip.
     let (strip_rect, rest) = crate::craft_link::link_strip(ui, "cam_link_strip", |ui| {
+        if let Some(asking) = &asking {
+            ui.horizontal_wrapped(|ui| {
+                let others = asking.others.join(", ");
+                let text = if asking.elsewhere {
+                    tr!("ui.cam_link.join_ask_elsewhere", bodies = &others, body = &asking.body)
+                } else {
+                    tr!("ui.cam_link.join_ask", bodies = &others, body = &asking.body)
+                };
+                ui.label(egui::RichText::new(text).color(t.text).strong());
+                let replace = tr!("ui.cam_link.join_replace", bodies = &others);
+                if published(crate::ui_kit::button(ui, replace, crate::ui_kit::Button::Normal), "join_replace").clicked() {
+                    action = Some(Action::Join(Some(Join::Replace)));
+                }
+                if !asking.elsewhere {
+                    if published(crate::ui_kit::button(ui, tr!("ui.cam_link.join_model"), crate::ui_kit::Button::Primary), "join_model").clicked() {
+                        action = Some(Action::Join(Some(Join::Model)));
+                    }
+                    if published(crate::ui_kit::button(ui, tr!("ui.cam_link.join_setup"), crate::ui_kit::Button::Normal), "join_setup").clicked() {
+                        action = Some(Action::Join(Some(Join::Setup)));
+                    }
+                }
+                if published(crate::ui_kit::button(ui, tr!("ui.craft_link.cancel"), crate::ui_kit::Button::Normal), "join_cancel").clicked() {
+                    action = Some(Action::Join(None));
+                }
+            });
+        }
         ui.horizontal(|ui| {
             let (icon, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
             crate::icons::paint_icon(ui.painter(), icon, "link", 1.0);
-            ui.label(egui::RichText::new(tr!("ui.craft_link.linked", bodies = &link.body, design = &link.design)).color(t.text));
+            ui.label(egui::RichText::new(tr!("ui.craft_link.linked", bodies = &bodies, design = &link.design)).color(t.text));
             if !state.source_open {
                 ui.label(egui::RichText::new(tr!("ui.craft_link.not_open", design = &link.design)).color(t.warning));
                 if let Some(path) = &link.path
@@ -317,6 +461,10 @@ pub(crate) fn strip(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Rect {
     crate::scenario::publish_rect("cam_link:strip", strip_rect);
     if let Some(action) = action {
         let result = match action {
+            Action::Join(join) => match (app.craft_workspaces.cam.asking.take(), join) {
+                (Some(asking), Some(join)) => send(app, &asking.body, Some(join), false).map(drop),
+                _ => Ok(()),
+            },
             Action::Update => update(app),
             Action::Auto(on) => {
                 app.craft_workspaces.cam.manual = !on;
@@ -343,7 +491,8 @@ fn published(response: egui::Response, name: &str) -> egui::Response {
 
 /// Show the linked body in Design: the design's tab, the body selected.
 fn show_in_design(app: &mut SolveApp) -> Result<(), String> {
-    let link = app.craft_workspaces.cam.link.clone().ok_or_else(|| tr!("ui.cam_link.no_link").to_owned())?;
+    let links = app.craft_workspaces.cam.links.clone();
+    let link = links.first().ok_or_else(|| tr!("ui.cam_link.no_link").to_owned())?;
     let tab = source(app, &link.source_id).ok_or_else(|| tr!("ui.craft_link.not_open", design = &link.design))?;
     let document = crate::documents::open_sessions(app)[tab].document_id.clone();
     crate::workspace::enter(app, "design")?;
@@ -351,21 +500,38 @@ fn show_in_design(app: &mut SolveApp) -> Result<(), String> {
         app.run("document.activate", json!({"document_id": document}))?;
     }
     let world = crate::open_meshing::session_world(&app.session);
-    let name = find(&world, &link.body, link.feature).map(|b| b.name.clone()).ok_or_else(|| format!("the design has no body `{}` any more", link.body))?;
-    app.run("select.set", json!({"items": [{"type": "body", "name": name}]}))?;
+    let items: Vec<Value> = links.iter().filter_map(|l| find(&world, &l.body, l.feature)).map(|b| json!({"type": "body", "name": b.name})).collect();
+    if items.is_empty() {
+        return Err(format!("the design has no body `{}` any more", link.body));
+    }
+    app.run("select.set", json!({"items": items}))?;
     Ok(())
 }
 
 /// `manufacture.execute` (the control channel, so scripts and agents reach Manufacture as they
 /// reach Design): `{tool, arguments}` is a CamCraft MCP tool call on Manufacture's document;
-/// `{command: "link.status"}` the link, whether the design changed, and the broken picks;
-/// `{command: "link", body}` takes a body to Manufacture, linked; `{command: "update"}` and
+/// `{command: "link.status"}` the links, whether the design changed, and the broken picks;
+/// `{command: "link", body, join?}` takes a body to Manufacture, linked (`join`: how it joins
+/// the bodies Manufacture machines already); `{command: "answer", join?}` answers the strip's
+/// question; `{command: "update"}` and
 /// `{command: "auto", on}` are the strip's.
 pub(crate) fn execute(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     match p.get("command").and_then(Value::as_str) {
         Some("link") => {
             let body = p.get("body").and_then(Value::as_str).ok_or("link takes body: a body of the open design")?.to_owned();
-            return send(app, &body);
+            let join = match p.get("join").and_then(Value::as_str) {
+                Some(text) => Some(Join::parse(text).ok_or("join is \"replace\", \"model\" or \"setup\"")?),
+                None => None,
+            };
+            return send(app, &body, join, false);
+        }
+        Some("answer") => {
+            // The strip's question, answered: `join` ("replace", "model", "setup"), or none to cancel.
+            let asking = app.craft_workspaces.cam.asking.take().ok_or("Manufacture asks nothing")?;
+            return match p.get("join").and_then(Value::as_str).and_then(Join::parse) {
+                Some(join) => send(app, &asking.body, Some(join), false),
+                None => Ok(json!({"cancelled": asking.body})),
+            };
         }
         Some("update") => return update(app).map(|()| json!({"updating": true})),
         Some("auto") => {
@@ -393,7 +559,9 @@ pub(crate) fn execute(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
             let status = app.craft_workspaces.hosts.manufacture_shell().map(|s| (s.host_status(), s.host_stale()));
             let state = &app.craft_workspaces.cam;
             return Ok(json!({
-                "link": state.link.as_ref().map(|l| json!({"design": l.design, "design_id": l.source_id, "body": l.body, "hash": l.hash})),
+                "link": state.links.first().map(|l| json!({"design": l.design, "design_id": l.source_id, "body": l.body, "hash": l.hash})),
+                "links": state.links.iter().map(|l| json!({"design": l.design, "design_id": l.source_id, "body": l.body, "hash": l.hash})).collect::<Vec<_>>(),
+                "asking": state.asking.as_ref().map(|a| json!({"body": a.body, "others": a.others, "elsewhere": a.elsewhere})),
                 "changed": state.changed,
                 "source_open": state.source_open,
                 "gone": state.gone,

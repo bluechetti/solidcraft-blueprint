@@ -126,7 +126,7 @@ pub(crate) fn badge(_app: &SolveApp, _body: &str) -> Option<crate::ui_kit::IconB
 }
 
 #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
-pub(crate) use live::{State, badge, ensure_id, execute, send, stale, strip, tick, update_stale};
+pub(crate) use live::{State, badge, ensure_id, execute, kept, send, stale, strip, tick, update_stale};
 #[cfg(all(test, feature = "crafts", not(target_arch = "wasm32")))]
 pub(crate) use live::{answer_replace, remove_first, repick_first, update_now};
 
@@ -176,6 +176,54 @@ mod live {
         /// was: its saved mesh stands (no remesh), and linking leaves it as saved, so opening a
         /// design and closing it asks nothing.
         quiet: bool,
+        /// The shown design's kept study, before Simulate has opened it: the design's tab and
+        /// revision it was compared at, and whether the design changed since the study last took
+        /// its bodies (by the hash kept beside the study, `crate::craft_keep`).
+        saved: Option<((String, u64), bool)>,
+        /// Update all was taken on that kept study (by the design's tab): the study takes the
+        /// design as it is when Simulate opens it.
+        saved_taken: Option<String>,
+    }
+
+    /// The study's link as the design's file keeps it beside the study (`crate::craft_keep`): only
+    /// what tells whether the design changed since, not every face's place.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Kept {
+        source_id: String,
+        bodies: Vec<BodyId>,
+        hash: String,
+    }
+
+    /// Simulate's link, for the design's file: a design opened again knows whether its study is
+    /// out of date before Simulate opens the study.
+    pub(crate) fn kept(app: &SolveApp) -> Option<Value> {
+        let link = sim_ref(app)?.session.sources.link.as_ref()?;
+        serde_json::to_value(Kept { source_id: link.source_id.clone(), bodies: link.bodies.clone(), hash: link.hash.clone() }).ok()
+    }
+
+    /// Compare the shown design with the study it kept, once per revision, while Simulate has
+    /// not opened that study.
+    fn check_saved(app: &mut SolveApp) {
+        let session = &app.session;
+        let key = (session.document_id.clone(), session.revision);
+        if app.craft_workspaces.link.saved.as_ref().is_some_and(|(at, _)| *at == key) {
+            return;
+        }
+        let kept = session
+            .doc
+            .metadata
+            .get(crate::craft_keep::KEY)
+            .and_then(|v| v.get(crate::craft_keep::SIM_LINK))
+            .and_then(|v| serde_json::from_value::<Kept>(v.clone()).ok())
+            .filter(|k| design_id(session).as_deref() == Some(k.source_id.as_str()));
+        let changed = kept.is_some_and(|k| gather(session, &k.bodies).map_or(true, |(_, _, hash)| hash != k.hash));
+        app.craft_workspaces.link.saved = Some((key, changed));
+    }
+
+    /// The study Simulate has is linked to the shown design.
+    fn live_here(app: &SolveApp) -> bool {
+        let id = design_id(&app.session);
+        sim_ref(app).and_then(|s| s.session.sources.link.as_ref()).is_some_and(|link| id.as_deref() == Some(link.source_id.as_str()))
     }
 
     /// What `geometry.link` replied, as the strip shows it.
@@ -491,6 +539,9 @@ mod live {
     /// Each Simulate frame, before FieldCraft draws: hand bodies over, compare the linked
     /// bodies with the design, link a reopened study again, update automatically, and remesh.
     pub(crate) fn tick(app: &mut SolveApp) {
+        if !live_here(app) {
+            check_saved(app);
+        }
         if let Some(out) = app.craft_workspaces.link.outbox.take() {
             let cw = &mut app.craft_workspaces;
             match cw.hosts.simulate_app() {
@@ -558,15 +609,24 @@ mod live {
     /// The study open in Simulate is linked to the shown design, and the design changed since its
     /// geometry was taken (not counting a body gone, which Update cannot mend).
     pub(crate) fn stale(app: &SolveApp) -> bool {
-        let Some(link) = sim_ref(app).and_then(|s| s.session.sources.link.as_ref()) else { return false };
         let state = &app.craft_workspaces.link;
-        design_id(&app.session).as_deref() == Some(link.source_id.as_str()) && state.changed && state.gone.is_none() && state.outbox.is_none()
+        if live_here(app) {
+            return state.changed && state.gone.is_none() && state.outbox.is_none();
+        }
+        // The study the design kept, not opened yet: by the hash kept beside it.
+        let doc = app.session.document_id.as_str();
+        state.saved.as_ref().is_some_and(|((at, _), changed)| *changed && at == doc) && state.saved_taken.as_deref() != Some(doc)
     }
 
     /// Update the study from the design, from anywhere (Design's "out of date" notice): its
-    /// geometry is handed over at once; remeshing runs when Simulate is next shown.
+    /// geometry is handed over at once; remeshing runs when Simulate is next shown. A study the
+    /// design kept and Simulate has not opened yet takes the design when it opens.
     pub(crate) fn update_stale(app: &mut SolveApp) -> Result<(), String> {
         if !stale(app) {
+            return Ok(());
+        }
+        if !live_here(app) {
+            app.craft_workspaces.link.saved_taken = Some(app.session.document_id.clone());
             return Ok(());
         }
         update(app)

@@ -214,7 +214,13 @@ The SolidCraft half is meant to be shared. Only the receiving end differs betwee
     to Simulate / Manufacture / Electronics*; scripts and agents call `craft.send_to {to, body?,
     component?, face?}`. The older ids stay as aliases: `craft.simulate`, `manufacture.execute
     {command: "link"}`, `electronics.execute {command: "board_from_face"}`, `ui.boardFromFace`.
-    Manufacture machines one body at a time, so a part of several bodies asks which.
+    Manufacture takes one body per send, so a part of several bodies asks which. It can
+    machine several bodies of one design, each linked: sending a body while it machines others
+    is an explicit choice, asked on Manufacture's strip (`join` for scripts, refused without
+    it): **Replace** takes the others out of CamCraft's job with the operations that machine
+    them, **Add as another model** machines it beside them, **Add in a new setup** gives it a
+    setup of its own with fitted stock. Bodies linked from another design are always taken out
+    (only Replace is offered), so the job never keeps models of a design that is not shown.
 12. **The Crafts' work is kept in the design's file.** On Save, the work the design owns
     (CamCraft's project text, FieldCraft's study and PCBCraft's packed project, the binary ones
     in base64) goes into the design property `org.solidcraft.blueprint.crafts`, written without
@@ -230,6 +236,13 @@ The SolidCraft half is meant to be shared. Only the receiving end differs betwee
     on screen. Out-of-date work has an **Out of date** badge on its row of the workspace menu, a
     warning on its row under the design in the browser, and, in Design, a small notice over the
     view ("Simulate is out of date", "Simulate, Manufacture are out of date") with **Update all**.
+    The badge is in the warning colour. The notice has a close: closed, it stays away until a
+    workspace goes stale that was not stale when it was closed (or the same one again after an
+    update), and it waits while the usage statistics notice is up, so a first run shows one at
+    a time. A reopened design knows its study is stale before Simulate opens it: the study's
+    link (design id, bodies, hash) is kept beside it (`simulate_link`) and compared with the
+    design once per revision; Update all on such a study lets it take the design when Simulate
+    opens it, as a reopened study does by itself.
 15. **Update automatically, by cost and by who it changes.** Manufacture's update takes about
     0.03 s and changes only CamCraft's own work, so *Update automatically* is on by default: its
     toolpaths follow the design in the background. Electronics' outline update is as cheap and is
@@ -249,4 +262,10 @@ The SolidCraft half is meant to be shared. Only the receiving end differs betwee
 17. **A first-visit tour.** Each linked workspace shows a four-step tour the first time it is
     shown, in SolidCraft's toast (`craft_tour.rs`): what it does, Send to, the link strip and
     Update. Skip Tour or the × ends it; Help ▸ Workspace Tour shows it again. The tours seen are
-    kept in SolidCraft's settings folder (`crafts/tours.json`).
+    kept in SolidCraft's settings folder (`crafts/tours.json`). It shows at the bottom centre of
+    the view, above the navigation bar, clear of the Crafts' side panels.
+18. **A renamed face is said only when it was renamed.** After an update, FieldCraft reports a
+    meshed face as renamed only when most of its mesh still lies on the design and mostly on a
+    face of another name (`names.rs`, `rename_stale`); a face that moved (a longer body) lies on
+    no face any more and is left to the remesh. The warning names the face, the name it lies on
+    now and the body to remesh.

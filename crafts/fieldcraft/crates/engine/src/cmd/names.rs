@@ -387,8 +387,8 @@ fn facets_by_tag(model: &Model) -> BTreeMap<u32, Vec<Vec<[f64; 3]>>> {
     out
 }
 
-/// A face tag of the mesh that lies on another face of the design than the one its name
-/// names: the design may give the name to another face now.
+/// A face tag of the mesh that lies, for the most part, on another face of the design than the
+/// one its name names: the design gives the name to another face now.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Mismatch {
     pub(crate) reference: GeometryRef,
@@ -398,10 +398,12 @@ pub(crate) struct Mismatch {
 
 impl Mismatch {
     pub(crate) fn message(&self) -> String {
+        let on = self.lies_on.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
         format!(
-            "the mesh on the {} lies on {} of the design: the design may give that name to another face now; check what names it, and remesh",
+            "the {} was renamed in the design: its mesh now lies on the design's {on}, and `{}` is another face's name now; remesh {}, and check the picks on it",
             self.reference,
-            self.lies_on.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")
+            self.reference.entity.name().unwrap_or_default(),
+            self.reference.body
         )
     }
 }
@@ -410,6 +412,8 @@ impl Mismatch {
 struct Footprints {
     /// Tag → (design face → facets landing there).
     by_tag: BTreeMap<u32, BTreeMap<u32, usize>>,
+    /// Tag → facets sampled (landed or not).
+    sampled: BTreeMap<u32, usize>,
 }
 
 impl Footprints {
@@ -417,12 +421,15 @@ impl Footprints {
     /// per tag, evenly spread.
     fn of(tags: &[u32], facets: &BTreeMap<u32, Vec<Vec<[f64; 3]>>>, at: &Located, every: bool) -> Footprints {
         let mut by_tag = BTreeMap::new();
+        let mut sampled = BTreeMap::new();
         for &t in tags {
             let list = facets.get(&t).map(Vec::as_slice).unwrap_or_default();
             let step = if every { 1 } else { list.len().div_ceil(CHECKED_FACETS).max(1) };
             let mut landed: BTreeMap<u32, usize> = BTreeMap::new();
+            let mut count = 0;
             for f in list.iter().step_by(step) {
                 let Some(reach) = at.reach(f) else { continue };
+                count += 1;
                 if let Some(c) = samples(f).first()
                     && let Some((g, _)) = at.nearest(*c, reach)
                 {
@@ -430,8 +437,9 @@ impl Footprints {
                 }
             }
             by_tag.insert(t, landed);
+            sampled.insert(t, count);
         }
-        Footprints { by_tag }
+        Footprints { by_tag, sampled }
     }
 
     /// The other tags whose mesh lies on design face `g`.
@@ -495,7 +503,11 @@ pub(crate) fn rename_stale(model: &mut Model, framed: Option<&Model>, design: &D
             }
             let total: usize = landed.values().sum();
             let own: usize = landed.iter().filter(|(g, _)| selects(r, &at.name(**g))).map(|(_, n)| *n).sum();
-            if 2 * own < total {
+            // Only a face whose mesh still lies on the design, mostly on another face, was
+            // renamed: a mesh that mostly lies on no face any more is of a face that moved (a
+            // longer body), which remeshing takes, not a name given to another face.
+            let sampled = prints.sampled.get(&t).copied().unwrap_or_default();
+            if 2 * own < total && 2 * total >= sampled {
                 mismatched.push(Mismatch { reference: r.clone(), lies_on: landed.keys().map(|g| at.name(*g)).collect() });
             }
         }

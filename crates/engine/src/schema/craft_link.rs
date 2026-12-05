@@ -35,9 +35,15 @@ pub struct CraftSendToParams {
     /// Simulate and Manufacture take the face's body.
     #[serde(default)]
     pub face: Option<usize>,
-    /// Replace a study Simulate has open on something else.
+    /// Replace a study Simulate has open on something else; for Manufacture, the same as
+    /// `join: "replace"`.
     #[serde(default)]
     pub replace: Option<bool>,
+    /// Manufacture, while it machines other bodies: how this body joins them: `replace` (the
+    /// others leave, with their operations), `model` (machined beside them) or `setup` (in a new
+    /// setup of its own). Without it, a send from a menu asks; a script's is refused.
+    #[serde(default)]
+    pub join: Option<String>,
 }
 
 /// What was sent.

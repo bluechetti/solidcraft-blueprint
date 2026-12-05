@@ -394,6 +394,15 @@ pub struct InlineNoticeShown {
     pub link: Rect,
     pub clicked: bool,
     pub held: bool,
+    /// The close (×), when the notice has one ([`inline_notice_closable`]).
+    pub close: Option<Rect>,
+    /// The close was taken this frame.
+    pub closed: bool,
+}
+
+/// Width the close (×) adds at the end of a closable inline notice.
+fn inline_close_width() -> f32 {
+    Tokens::get().space_24
 }
 
 const INLINE_NOTICE_HEIGHT: f32 = 34.0;
@@ -428,6 +437,13 @@ pub fn measure_inline_notice(ui: &egui::Ui, text: &str, action: &str, max_width:
     layout_inline_notice(ui, text, action, max_width).size
 }
 
+/// [`measure_inline_notice`] for [`inline_notice_closable`], its close (×) included.
+pub fn measure_inline_notice_closable(ui: &egui::Ui, text: &str, action: &str, max_width: f32) -> egui::Vec2 {
+    let close = inline_close_width();
+    let size = measure_inline_notice(ui, text, action, max_width - close);
+    if size == egui::Vec2::ZERO { size } else { size + vec2(close, 0.0) }
+}
+
 /// What leads an inline notice's text: the completion check, or a warning dot for something
 /// that waits for the user (linked work out of date).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -445,13 +461,25 @@ pub fn inline_notice(ui: &egui::Ui, free: Rect, id: egui::Id, text: &str, action
 
 /// [`inline_notice`] led by `mark`.
 pub fn inline_notice_marked(ui: &egui::Ui, free: Rect, id: egui::Id, text: &str, action: &str, mark: InlineMark) -> Option<InlineNoticeShown> {
+    inline_notice_with(ui, free, id, text, action, mark, false)
+}
+
+/// [`inline_notice_marked`] with a close (×) after its action, for a notice that waits for the
+/// user rather than passing (linked work out of date): `closed` says it was taken.
+pub fn inline_notice_closable(ui: &egui::Ui, free: Rect, id: egui::Id, text: &str, action: &str, mark: InlineMark) -> Option<InlineNoticeShown> {
+    inline_notice_with(ui, free, id, text, action, mark, true)
+}
+
+fn inline_notice_with(ui: &egui::Ui, free: Rect, id: egui::Id, text: &str, action: &str, mark: InlineMark, closable: bool) -> Option<InlineNoticeShown> {
     if !free.is_finite() || !free.is_positive() || free.height() < INLINE_NOTICE_HEIGHT || free.width() < 80.0 {
         return None;
     }
     let t = Tokens::get();
     let link_ink = solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main).ink;
     let painter = ui.painter().with_clip_rect(free);
-    let InlineNoticeLayout { message, action: action_text, action_width, size } = layout_inline_notice(ui, text, action, free.width());
+    let close_width = if closable { inline_close_width() } else { 0.0 };
+    let InlineNoticeLayout { message, action: action_text, action_width, size } = layout_inline_notice(ui, text, action, free.width() - close_width);
+    let size = size + vec2(close_width, 0.0);
     let rect = Rect::from_center_size(pos2(free.center().x, free.bottom() - size.y / 2.0), size);
     let frame = Container::completion_notice_frame(ui.ctx());
     Container::paint_frame(ui.painter(), frame, rect.shrink(frame.stroke.width));
@@ -472,8 +500,8 @@ pub fn inline_notice_marked(ui: &egui::Ui, free: Rect, id: egui::Id, text: &str,
         }
     }
     painter.galley(rect.left_center() + vec2(t.space_24, -message.size().y / 2.0), message, t.text);
-    let link =
-        Rect::from_min_max(pos2(rect.right() - t.space_12 - action_width, rect.top() + 3.0), pos2(rect.right() - t.space_12, rect.bottom() - 3.0));
+    let end = rect.right() - close_width;
+    let link = Rect::from_min_max(pos2(end - t.space_12 - action_width, rect.top() + 3.0), pos2(end - t.space_12, rect.bottom() - 3.0));
     let blocked = crate::input_blocked() || !ui.is_enabled();
     let response = ui.interact(link, id.with("link"), if blocked { Sense::hover() } else { Sense::click() });
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !blocked, action));
@@ -488,11 +516,25 @@ pub fn inline_notice_marked(ui: &egui::Ui, free: Rect, id: egui::Id, text: &str,
     // egui keeps interaction hits for the final release even after PointerGone. A retained
     // hit is not a hovering pointer; only the current hover position can hold the notice.
     let hovering = ui.input(|input| input.pointer.hover_pos().is_some_and(|at| rect.contains(at))) && (status.hovered() || response.hovered());
+    let (close, closed) = if closable {
+        let at = Rect::from_center_size(pos2(rect.right() - t.space_12 - t.space_2, rect.center().y), vec2(t.space_16, t.space_16));
+        let mut close_ui = egui::Ui::new(ui.ctx().clone(), id.with("close_ui"), egui::UiBuilder::new().layer_id(ui.layer_id()).max_rect(at));
+        close_ui.set_clip_rect(ui.clip_rect().intersect(rect));
+        if blocked {
+            close_ui.disable();
+        }
+        let taken = close_button(&close_ui, at, id.with("close"), None).clicked() && !blocked;
+        (Some(at), taken)
+    } else {
+        (None, false)
+    };
     Some(InlineNoticeShown {
         rect,
         link,
         clicked: response.clicked() && !blocked,
         held: hovering || (ui.input(|input| input.focused) && response.has_focus()),
+        close,
+        closed,
     })
 }
 

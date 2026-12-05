@@ -105,6 +105,9 @@ pub(crate) struct State {
     pub(crate) start: crate::craft_start::State,
     /// The first-visit tour of each Craft's workspace (`crate::craft_tour`).
     pub(crate) tour: crate::craft_tour::State,
+    /// The stale workspaces Design's notice was closed on (`crate::craft_stale`): it stays closed
+    /// until another goes stale, and a workspace brought up to date leaves the list.
+    pub(crate) stale_closed: Vec<Craft>,
 }
 
 /// The Craft's workspace shown, if one is.
@@ -565,6 +568,20 @@ pub(crate) fn documents(app: &SolveApp) -> Vec<(Craft, String, &'static str)> {
             Some(linked) => id.as_deref() == Some(linked.as_str()),
             None => owns,
         })
+        .map(|(craft, label, icon)| {
+            // A linked setup or board is named after the body it is linked to now, not the
+            // Craft's document (which keeps the first body's name when the work is made again
+            // from another one, and misses a rename).
+            let body = match craft {
+                Craft::Manufacture => crate::cam_link::linked_body(app).map(|b| ("CAM setup", b)),
+                Craft::Electronics => crate::pcb_link::linked_body(app).map(|b| ("Board", b)),
+                Craft::Simulate => None,
+            };
+            match body {
+                Some((kind, body)) => (craft, format!("{} · {body}", solidcraft_ui_text::tr_label(kind)), icon),
+                None => (craft, label, icon),
+            }
+        })
         .collect();
     // Work the design kept in its file but whose Craft has not been shown since it was opened
     // (`crate::craft_keep`): listed too, so a design reopened shows all of it at once.
@@ -576,7 +593,20 @@ pub(crate) fn documents(app: &SolveApp) -> Vec<(Craft, String, &'static str)> {
                     Craft::Electronics => ("Board", "settings_plug"),
                     Craft::Simulate => ("Study", "curvature_map"),
                 };
-                out.push((craft, solidcraft_ui_text::tr_label(kind).to_owned(), icon));
+                // Named after the bodies the kept link takes, as the live rows are.
+                let link = match craft {
+                    Craft::Manufacture => kept.get("manufacture_link"),
+                    Craft::Electronics => kept.get("electronics_link"),
+                    Craft::Simulate => None,
+                };
+                let bodies: Vec<&str> = match link {
+                    Some(serde_json::Value::Array(links)) => links.iter().filter_map(|l| l.get("body")?.as_str()).collect(),
+                    Some(one) => one.get("body").and_then(serde_json::Value::as_str).into_iter().collect(),
+                    None => Vec::new(),
+                };
+                let kind = solidcraft_ui_text::tr_label(kind);
+                let label = if bodies.is_empty() { kind.to_owned() } else { format!("{kind} · {}", bodies.join(", ")) };
+                out.push((craft, label, icon));
             }
         }
     }
@@ -904,11 +934,110 @@ pub(crate) mod hosts {
         /// File menu rows, bar buttons, commands and modes picked for a Craft, run in order on
         /// its next frame.
         queued: Vec<(Craft, String)>,
-        /// A body for Manufacture to machine (its name, and its B-rep and face names as
-        /// `crate::cam_link` hands them over), handed over on Manufacture's next frame.
-        machine: Option<(String, Vec<u8>)>,
+        /// What waits to be handed to Manufacture (`crate::cam_link`), in order, on its next
+        /// frame (or at once while another workspace is shown, once CamCraft is made).
+        machine: Vec<Handover>,
         /// Work a design kept for each Craft (`crate::craft_keep`), opened on its next frame.
         restore: [Option<String>; 3],
+    }
+
+    /// One thing for Manufacture to take from the design (`crate::cam_link`).
+    pub(crate) enum Handover {
+        /// A linked body to machine (an update when CamCraft has a model of that name): its name,
+        /// and its B-rep and face names as `crate::cam_link` hands them over. `setup`: in a new
+        /// setup of its own, named after it, with its stock fitted.
+        Model { name: String, bytes: Vec<u8>, setup: bool },
+        /// A model no link takes any more (the body was replaced, or it is of another design):
+        /// taken out of CamCraft's job with the operations that machine it.
+        Remove(String),
+    }
+
+    /// A CamCraft MCP tool call on Manufacture's job: its answer, or why it was refused.
+    fn tool(shell: &mut blueprint_crafts::cam::egui_app::EmbeddedShell, name: &str, arguments: serde_json::Value) -> Result<serde_json::Value, String> {
+        let line = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}).to_string();
+        let reply: serde_json::Value = serde_json::from_str(&shell.host_mcp(&line).ok_or("no answer")?).map_err(|e| e.to_string())?;
+        if let Some(error) = reply.get("error") {
+            return Err(error.to_string());
+        }
+        let result = reply.get("result").cloned().unwrap_or_default();
+        let text = result["content"][0]["text"].as_str().unwrap_or_default().to_owned();
+        if result.get("isError").and_then(serde_json::Value::as_bool) == Some(true) {
+            return Err(text);
+        }
+        Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)))
+    }
+
+    /// The setup a body added in a setup of its own gets: "Lid setup".
+    fn setup_name(body: &str) -> String {
+        format!("{body} setup")
+    }
+
+    /// Hand `what` to CamCraft, in order. A model that cannot be taken out (a stock is made from
+    /// it) stays, and the log says why.
+    fn hand_over(shell: &mut blueprint_crafts::cam::egui_app::EmbeddedShell, what: Vec<Handover>) {
+        for item in what {
+            match item {
+                Handover::Model { name, bytes, setup } => {
+                    let new = !shell.model_names().contains(&name);
+                    // Not the body's own name: CamCraft's names are one namespace, so a setup
+                    // named like the model would refuse the model.
+                    if setup
+                        && new
+                        && !shell.model_names().is_empty()
+                        && let Err(why) = tool(shell, "add_setup", serde_json::json!({"name": setup_name(&name)}))
+                    {
+                        log::warn!("Manufacture: no setup for {name}: {why}");
+                    }
+                    match shell.host_link_model(&name, &bytes) {
+                        Ok(status) => log::info!("Manufacture: machining {name}: {status}"),
+                        Err(why) => log::warn!("Manufacture: {name} not taken: {why}"),
+                    }
+                    if setup
+                        && new
+                        && let Err(why) = tool(shell, "fit_stock", serde_json::json!({}))
+                    {
+                        log::warn!("Manufacture: the stock of {name}'s setup was not fitted: {why}");
+                    }
+                }
+                Handover::Remove(name) => {
+                    if !shell.model_names().contains(&name) {
+                        continue;
+                    }
+                    let setup = setup_name(&name);
+                    // `delete_model` refuses while an operation machines the model: those go
+                    // first, one at a time, as the refusal names them.
+                    let mut tries = 0;
+                    loop {
+                        match tool(shell, "delete_model", serde_json::json!({"name": name})) {
+                            Ok(_) => {
+                                log::info!("Manufacture: {name} taken out");
+                                // The setup it was added in goes with it, once nothing machines in it.
+                                if tool(shell, "delete_setup", serde_json::json!({"name": setup})).is_ok() {
+                                    log::info!("Manufacture: {setup} taken out");
+                                }
+                                break;
+                            }
+                            Err(why) => {
+                                let op = why.split_once("used by operation '").and_then(|(_, rest)| rest.split_once('\'')).map(|(op, _)| op.to_owned());
+                                tries += 1;
+                                match op {
+                                    Some(op) if tries < 64 => {
+                                        if let Err(e) = tool(shell, "delete_operation", serde_json::json!({"name": op})) {
+                                            log::warn!("Manufacture: {name} stays: its operation {op} was not deleted: {e}");
+                                            break;
+                                        }
+                                    }
+                                    _ => {
+                                        log::warn!("Manufacture: {name} stays: {why}");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A Craft document's row: its kind ("Study") and its name, translated; the Crafts' own
@@ -1019,8 +1148,12 @@ pub(crate) mod hosts {
 
         /// Machine body `name` on Manufacture's next frame: `bytes` are its B-rep and face names
         /// as `crate::cam_link` hands them over.
-        pub(crate) fn machine(&mut self, name: &str, bytes: Vec<u8>) {
-            self.machine = Some((name.to_owned(), bytes));
+        pub(crate) fn machine(&mut self, item: Handover) {
+            // A body handed over again replaces the copy still waiting.
+            if let Handover::Model { name, .. } = &item {
+                self.machine.retain(|m| !matches!(m, Handover::Model { name: n, .. } if n == name));
+            }
+            self.machine.push(item);
         }
 
         /// Hand a waiting body to Manufacture while another workspace is shown, once Manufacture
@@ -1028,18 +1161,15 @@ pub(crate) mod hosts {
         pub(crate) fn take_machine(&mut self) {
             if let Some(manufacture) = self.manufacture.as_mut()
                 && self.restore[Craft::Manufacture.index()].is_none()
-                && let Some((name, bytes)) = self.machine.take()
+                && !self.machine.is_empty()
             {
-                match manufacture.shell.host_link_model(&name, &bytes) {
-                    Ok(status) => log::info!("Manufacture: machining {name}: {status}"),
-                    Err(why) => log::warn!("Manufacture: {name} not taken: {why}"),
-                }
+                hand_over(&mut manufacture.shell, std::mem::take(&mut self.machine));
             }
         }
 
         /// A body waits to be handed to Manufacture.
         pub(crate) fn machine_pending(&self) -> bool {
-            self.machine.is_some()
+            !self.machine.is_empty()
         }
 
         /// CamCraft's shell, once Manufacture is made.
@@ -1140,7 +1270,7 @@ pub(crate) mod hosts {
         pub(crate) fn restore(&mut self, craft: Craft, text: String) {
             self.restore[craft.index()] = Some(text);
             if craft == Craft::Manufacture {
-                self.machine = None;
+                self.machine.clear();
             }
         }
 
@@ -1152,7 +1282,7 @@ pub(crate) mod hosts {
             }
             match craft {
                 Craft::Manufacture => {
-                    self.machine.is_some() || self.manufacture.as_ref().is_some_and(|m| !m.shell.model_names().is_empty())
+                    !self.machine.is_empty() || self.manufacture.as_ref().is_some_and(|m| !m.shell.model_names().is_empty())
                 }
                 Craft::Electronics => self.electronics.as_ref().is_some_and(|e| !e.app.host_at_home()),
                 Craft::Simulate => self.simulate.as_ref().is_some_and(|s| {
@@ -1297,11 +1427,8 @@ pub(crate) mod hosts {
                             log::info!("Manufacture: {}", manufacture.shell.status());
                             ui.ctx().request_repaint();
                         }
-                        if let Some((name, bytes)) = self.machine.take() {
-                            match manufacture.shell.host_link_model(&name, &bytes) {
-                                Ok(status) => log::info!("Manufacture: machining {name}: {status}"),
-                                Err(why) => log::warn!("Manufacture: {name} not taken: {why}"),
-                            }
+                        if !self.machine.is_empty() {
+                            hand_over(&mut manufacture.shell, std::mem::take(&mut self.machine));
                             ui.ctx().request_repaint();
                         }
                         for id in &queued {

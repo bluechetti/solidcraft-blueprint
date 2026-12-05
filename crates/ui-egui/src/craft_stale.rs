@@ -6,7 +6,10 @@
 //! on by default) and the rest is known to be stale at once. Stale work shows:
 //! - an **Out of date** badge on its row of the workspace menu;
 //! - a warning on its row under the design in the browser;
-//! - in Design, a small notice over the view, "Simulate is out of date", with **Update all**.
+//! - in Design, a small notice over the view, "Simulate is out of date", with **Update all**
+//!   and a close (×): closed, it stays away until another workspace goes stale (or the same one
+//!   again, after an update). It waits while the usage statistics notice is up, so a first run
+//!   does not stack the two.
 //!
 //! Simulate never updates by itself unless its setting says so: an update remeshes, and the
 //! results then need a new solve. Update all hands the geometry over at once; the remeshing runs
@@ -31,6 +34,34 @@ pub(crate) fn watch(app: &mut SolveApp, ctx: &egui::Context) {
     if shown != Some(Craft::Simulate) {
         crate::craft_link::tick(app);
     }
+    forget_closed(app);
+}
+
+/// A workspace brought up to date leaves the closed notice's list, so its next change shows the
+/// notice again.
+#[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
+fn forget_closed(app: &mut SolveApp) {
+    if app.craft_workspaces.stale_closed.is_empty() {
+        return;
+    }
+    let now = stale(app);
+    app.craft_workspaces.stale_closed.retain(|craft| now.contains(craft));
+}
+
+/// The notice was closed on every workspace now stale.
+fn closed(app: &SolveApp, now: &[Craft]) -> bool {
+    !now.is_empty() && now.iter().all(|craft| app.craft_workspaces.stale_closed.contains(craft))
+}
+
+/// The usage statistics notice is up: the stale notice waits for it.
+#[cfg(feature = "usage-stats")]
+fn usage_notice(app: &SolveApp) -> bool {
+    crate::usage_stats::notice_pending(app)
+}
+
+#[cfg(not(feature = "usage-stats"))]
+fn usage_notice(_app: &SolveApp) -> bool {
+    false
 }
 
 #[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
@@ -101,6 +132,9 @@ pub(crate) fn show_notice(app: &mut SolveApp, ui: &egui::Ui) {
     if app.sketch_notices.has_for(app.session.uid, window) || app.session.active_sketch.is_some() {
         return;
     }
+    if usage_notice(app) || closed(app, &stale(app)) {
+        return;
+    }
     let Some(text) = notice_text(app) else { return };
     let action = tr!("ui.craft_stale.update_all");
     let t = solidcraft_theme::Tokens::get();
@@ -109,15 +143,22 @@ pub(crate) fn show_notice(app: &mut SolveApp, ui: &egui::Ui) {
         rect.max.y -= crate::ui_kit::NavigationMetrics::for_size(app.preferences.navigation_bar.size).height() + crate::ui_kit::NAV_BOTTOM + t.space_8;
     }
     let free = rect.shrink(t.space_8);
-    let size = crate::ui_kit::measure_inline_notice(ui, &text, action, free.width());
+    let size = crate::ui_kit::toast::measure_inline_notice_closable(ui, &text, action, free.width());
     if size.y <= 0.0 {
         return;
     }
     let band = egui::Rect::from_min_max(egui::pos2(free.left(), free.bottom() - size.y), free.max);
     let id = egui::Id::unique("craft_stale_notice");
-    let Some(shown) = crate::ui_kit::toast::inline_notice_marked(ui, band, id, &text, action, crate::ui_kit::toast::InlineMark::Warning) else { return };
+    let Some(shown) = crate::ui_kit::toast::inline_notice_closable(ui, band, id, &text, action, crate::ui_kit::toast::InlineMark::Warning) else { return };
     crate::scenario::publish_rect("craft_stale:notice", shown.rect);
     crate::scenario::publish_target("craft_stale:update_all", shown.link);
+    if let Some(close) = shown.close {
+        crate::scenario::publish_target("craft_stale:close", close);
+    }
+    if shown.closed {
+        app.craft_workspaces.stale_closed = stale(app);
+        return;
+    }
     if shown.clicked
         && let Err(why) = update_all(app)
     {
@@ -134,9 +175,12 @@ pub(crate) fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde
     }
     let stale: Vec<&str> = stale(app).into_iter().map(|craft| craft.id()).collect();
     let at = crate::scenario::rects("craft_stale:").into_iter().map(|(name, r)| (name, serde_json::json!([r.center().x, r.center().y])));
+    let now = self::stale(app);
     Ok(serde_json::json!({
         "stale": stale,
         "notice": notice_text(app),
+        "closed": closed(app, &now),
+        "waits_for_usage_notice": usage_notice(app),
         "buttons": at.collect::<serde_json::Map<_, _>>(),
     }))
 }

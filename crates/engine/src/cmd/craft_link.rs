@@ -22,7 +22,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SEND_TO_CONTRACT)
         .params(
             "to: simulate|manufacture|electronics, body?: a body's name, component?: a part's id, face?: a face index of body, \
-             replace?: bool (default: the selected body, part or face) → what the workspace took. One way into the three linked \
+             replace?: bool, join?: replace|model|setup (Manufacture, while it machines other bodies: they leave with \
+             their operations, or the body is machined beside them, or in a new setup) (default: the selected body, part or \
+             face) → what the workspace took. One way into the three linked \
              workspaces, as the body, part and face menus' Send to: Simulate and Manufacture take the body (a part: Simulate takes \
              all of its bodies, Manufacture one body), linked to this design; Electronics makes a board from a flat face (from a \
              body or part: its largest flat face), linked. craft.simulate is the same as to: simulate. Only the app has the \

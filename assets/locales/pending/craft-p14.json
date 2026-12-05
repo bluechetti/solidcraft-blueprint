@@ -1,0 +1,10 @@
+{
+  "en": {
+    "ui.cam_link.join_refused": "Manufacture machines {bodies} already. Say how this body joins: {choices}.",
+    "ui.cam_link.join_ask": "Manufacture machines {bodies}. Add {body}:",
+    "ui.cam_link.join_ask_elsewhere": "Manufacture machines {bodies} from another design. Replace with {body}?",
+    "ui.cam_link.join_replace": "Replace {bodies}",
+    "ui.cam_link.join_model": "Add as another model",
+    "ui.cam_link.join_setup": "Add in a new setup"
+  }
+}

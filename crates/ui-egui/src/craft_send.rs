@@ -139,7 +139,8 @@ pub(crate) fn send(app: &mut SolveApp, params: &Value, ask: bool) -> Result<Valu
             let [body] = bodies.as_slice() else {
                 return Err(tr!("ui.craft_send.one_body", bodies = &bodies.join(", ")).to_string());
             };
-            manufacture(app, body)
+            let join = p.join.as_deref().or(if p.replace == Some(true) { Some("replace") } else { None });
+            manufacture(app, body, join, ask)
         }
         Craft::Electronics => {
             let (body, face) = match (&p.body, p.face) {
@@ -157,18 +158,23 @@ pub(crate) fn send(app: &mut SolveApp, params: &Value, ask: bool) -> Result<Valu
     }
 }
 
-/// Take body `name` to Manufacture, linked, and show it there.
-pub(crate) fn manufacture(app: &mut SolveApp, name: &str) -> Result<Value, String> {
+/// Take body `name` to Manufacture, linked, and show it there. While Manufacture machines other
+/// bodies, `join` says how it joins them; without it, `ask` asks on Manufacture's strip.
+pub(crate) fn manufacture(app: &mut SolveApp, name: &str, join: Option<&str>, ask: bool) -> Result<Value, String> {
     #[cfg(all(feature = "crafts", not(target_arch = "wasm32")))]
     {
-        let reply = crate::cam_link::send(app, name)?;
+        let join = match join {
+            Some(text) => Some(crate::cam_link::Join::parse(text).ok_or_else(|| format!("craft.send_to: `join` is replace, model or setup, not `{text}`"))?),
+            None => None,
+        };
+        let reply = crate::cam_link::send(app, name, join, ask)?;
         crate::craft_keep::claim(app);
         crate::workspace::enter(app, Craft::Manufacture.id())?;
         Ok(reply)
     }
     #[cfg(not(all(feature = "crafts", not(target_arch = "wasm32"))))]
     {
-        let _ = (app, name);
+        let _ = (app, name, join, ask);
         Err("Manufacture isn't in this build".into())
     }
 }
@@ -344,5 +350,70 @@ mod tests {
         assert_eq!(reply["result"]["bodies"].as_array().map(Vec::len), Some(2), "{reply}");
         // The board comes from the part's largest flat face: the plate's top.
         assert_eq!(super::board_face(&h.app, &bodies).map(|(b, _)| b).as_deref(), Some("Plate"));
+    }
+
+    /// Plate and a Post standing on it.
+    fn plate_and_post() -> Harness {
+        let mut h = plate();
+        let made = h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 30, "corner": [25, 15, 8], "body_name": "Post", "operation": "new"}));
+        assert!(made.is_ok(), "the post: {made:?}");
+        h.frames(2);
+        h
+    }
+
+    fn send_to(h: &mut Harness, params: serde_json::Value) -> serde_json::Value {
+        h.call("engine.execute", json!({"command": "craft.send_to", "params": params}))
+    }
+
+    #[test]
+    fn a_second_body_for_manufacture_is_a_choice_and_replace_takes_the_others_out() {
+        let mut h = plate_and_post();
+        let first = send_to(&mut h, json!({"to": "manufacture", "body": "Plate"}));
+        assert_eq!(first["ok"], true, "{first}");
+        // A script must say how; a menu asks on Manufacture's strip.
+        let refused = send_to(&mut h, json!({"to": "manufacture", "body": "Post"}));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(refused.to_string().contains("join"), "{refused}");
+        super::interactive(&mut h.app, &json!({"to": "manufacture", "body": "Post"}));
+        let status = h.call("manufacture.execute", json!({"command": "link.status"}));
+        assert_eq!(status["result"]["asking"]["others"], json!(["Plate"]), "{status}");
+        let added = h.call("manufacture.execute", json!({"command": "answer", "join": "setup"}));
+        assert_eq!(added["result"]["bodies"], json!(["Plate", "Post"]), "{added}");
+        assert_eq!(added["result"]["setup"], true, "{added}");
+        assert_eq!(crate::cam_link::linked_body(&h.app).as_deref(), Some("Plate, Post"));
+        // Replace: the other body leaves.
+        let replaced = send_to(&mut h, json!({"to": "manufacture", "body": "Plate", "join": "replace"}));
+        assert_eq!(replaced["result"]["removed"], json!(["Post"]), "{replaced}");
+        assert_eq!(replaced["result"]["bodies"], json!(["Plate"]), "{replaced}");
+    }
+
+    #[test]
+    fn a_closed_stale_notice_stays_closed_until_another_workspace_goes_stale() {
+        let mut h = plate_and_post();
+        let sent = send_to(&mut h, json!({"to": "simulate", "body": "Plate"}));
+        assert_eq!(sent["ok"], true, "{sent}");
+        h.frames(3);
+        let sent = send_to(&mut h, json!({"to": "manufacture", "body": "Post"}));
+        assert_eq!(sent["ok"], true, "{sent}");
+        h.call("manufacture.execute", json!({"command": "auto", "on": false}));
+        crate::workspace::enter(&mut h.app, "design").unwrap();
+        h.frames(2);
+        h.app.run("parameters.change", json!({"name": "L", "expression": "75 mm"})).unwrap();
+        h.frames(2);
+        assert_eq!(crate::craft_stale::stale(&h.app), [Craft::Simulate]);
+        // Closed, as its × does.
+        h.app.craft_workspaces.stale_closed = crate::craft_stale::stale(&h.app);
+        let shown = h.call("crafts.stale", json!({}));
+        assert_eq!(shown["result"]["closed"], true, "{shown}");
+        // The post changes: Manufacture goes stale too, and the notice is back.
+        h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [28, 18, 30], "operation": "cut", "targets": ["Post"]})).unwrap();
+        h.frames(2);
+        let shown = h.call("crafts.stale", json!({}));
+        assert_eq!(shown["result"]["closed"], false, "{shown}");
+        assert_eq!(shown["result"]["stale"], json!(["manufacture", "simulate"]), "{shown}");
+        crate::craft_stale::update_all(&mut h.app).unwrap();
+        h.frames(2);
+        assert!(crate::craft_stale::stale(&h.app).is_empty());
+        assert!(h.app.craft_workspaces.stale_closed.is_empty(), "up to date: the next change shows it again");
     }
 }
