@@ -317,6 +317,8 @@ pub(crate) enum Message {
     Named(String),
     Note(String),
     Finished(Result<(PathBuf, Option<tempfile::TempDir>), String>),
+    /// The estimate for a fetch about to start: shown before any call is spent.
+    Estimated(u32),
     /// The Onshape link needs about this many calls, more than the app spends unasked.
     NeedsApproval(String, u32),
 }
@@ -487,6 +489,10 @@ impl Inbox {
                                 ctx.request_repaint();
                                 return Ok(None);
                             }
+                            // Under the threshold it starts without asking, but says first
+                            // how many calls it will use.
+                            let _ = sender.send(Message::Estimated(calls));
+                            ctx.request_repaint();
                         }
                         let (again, token) = (link.clone(), bearer_token_file.clone());
                         let mut calls = Calls {
@@ -626,6 +632,21 @@ mod tests {
             "https://example.test/a.exe",
         ] {
             assert_eq!(classify(vec![], link), Input::Other, "{link}");
+        }
+    }
+
+    #[test]
+    fn onshape_browser_link_variants_stay_onshape() {
+        let root = "https://cad.onshape.com/documents/aaaaaaaaaaaaaaaaaaaaaaaa";
+        for link in [
+            root.to_owned(),
+            format!("{root}/w/bbbbbbbbbbbbbbbbbbbbbbbb"),
+            ONSHAPE.into(),
+            ONSHAPE.replace("/w/", "/v/"),
+            format!("{ONSHAPE}?renderMode=0&uiState=test#tab"),
+            ONSHAPE.replace("cad.onshape", "company.onshape"),
+        ] {
+            assert_eq!(classify(vec![], &link), Input::Onshape(link));
         }
     }
 

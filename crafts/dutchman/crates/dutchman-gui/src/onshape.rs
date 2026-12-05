@@ -374,6 +374,13 @@ impl Panel {
             ui.small(KEYCHAIN_NOTE);
         }
         // The document link comes first: both routes use it.
+        if !self.connected && dutchman::onshape::DocumentUrl::parse(self.link.trim(), None).is_ok()
+        {
+            ui.label(crate::i18n::text(
+                self.locale,
+                crate::i18n::Text::OnshapeLinkKeys,
+            ));
+        }
         let focus = std::mem::take(&mut self.focus_link);
         let field = if keyed {
             link_field_ui(
@@ -389,19 +396,38 @@ impl Panel {
                 &mut self.link,
                 "Paste your Onshape document link",
                 focus,
-                false,
+                true,
             )
         };
-        // The route that needs no key.
+        // The route that needs no key comes first, and Enter in the link field takes it.
         ui.separator();
+        let locale = self.locale;
+        ui.label(
+            RichText::new(crate::i18n::text(
+                locale,
+                crate::i18n::Text::OnshapeNoKeyHeading,
+            ))
+            .strong(),
+        );
+        ui.label(crate::i18n::text(
+            locale,
+            crate::i18n::Text::OnshapeNoKeyWhy,
+        ));
         let ready = can_open && !self.lifeboat.active() && lifeboat::source(&self.link).is_ok();
-        if ui
-            .add_enabled(
-                ready,
-                egui::Button::new("Open with CAD Lifeboat (no API key)"),
+        let enter = ready && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let p = theme::palette(ui);
+        let primary = ui.add_enabled(
+            ready,
+            egui::Button::new(
+                RichText::new(crate::i18n::text(
+                    locale,
+                    crate::i18n::Text::OnshapeNoKeyButton,
+                ))
+                .color(p.on_spectre),
             )
-            .clicked()
-        {
+            .fill(p.spectre),
+        );
+        if primary.clicked() || enter {
             // Like an API fetch: save into the output folder when there is one, else ask
             // for a folder.
             let folder = self.output_dir.clone().or_else(|| {
@@ -419,7 +445,13 @@ impl Panel {
         self.lifeboat.ui(ui);
         // The route with the user's own keys.
         ui.separator();
-        ui.label(RichText::new("Or use your own API keys").strong());
+        ui.label(
+            RichText::new(crate::i18n::text(
+                locale,
+                crate::i18n::Text::OnshapeApiHeading,
+            ))
+            .strong(),
+        );
         if self.bearer {
             ui.label("Using an OAuth bearer token for fetching.");
         }
@@ -457,7 +489,6 @@ impl Panel {
             if link_open_ui(
                 ui,
                 &self.link,
-                field,
                 can_open && !self.busy,
                 &mut self.assembly_step,
                 self.locale,
@@ -592,7 +623,10 @@ impl Panel {
 }
 
 pub(crate) fn looks_like_link(text: &str) -> bool {
-    dutchman::onshape::DocumentUrl::parse(text.trim(), None).is_ok()
+    url::Url::parse(text.trim()).ok().is_some_and(|url| {
+        url.host_str()
+            .is_some_and(|host| host == "onshape.com" || host.ends_with(".onshape.com"))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -624,11 +658,10 @@ fn link_field_ui(
 }
 
 /// The API route's own controls under the link field: key host check, the assembly choice
-/// and the Open button. `field` is the link field's response (Enter in it also opens).
+/// and the Open button. Enter in the link field opens with CAD Lifeboat instead.
 fn link_open_ui(
     ui: &mut egui::Ui,
     link: &str,
-    field: egui::Response,
     enabled: bool,
     assembly_step: &mut bool,
     locale: crate::i18n::Locale,
@@ -652,10 +685,6 @@ fn link_open_ui(
     let enabled = enabled && mismatch.is_none();
     ui.add_enabled(enabled && looks_like_link(link), egui::Button::new("Open"))
         .clicked()
-        || (enabled
-            && looks_like_link(link)
-            && field.lost_focus()
-            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
 }
 
 /// Calls a continued fetch may use, at most. The replies already fetched are reused and
@@ -1369,5 +1398,27 @@ mod step_tests {
             }
         }
         assert!(super::step_bytes(&dir.path().join("missing")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod link_feedback_tests {
+    #[test]
+    fn missing_element_says_which_address_to_copy() {
+        let root = "https://cad.onshape.com/documents/aaaaaaaaaaaaaaaaaaaaaaaa";
+        for link in [
+            root.to_owned(),
+            format!("{root}/w/bbbbbbbbbbbbbbbbbbbbbbbb"),
+        ] {
+            assert!(super::looks_like_link(&link));
+            let error = dutchman::onshape::DocumentUrl::parse(&link, None).unwrap_err();
+            assert_eq!(error.message, dutchman::onshape::LINK_HELP);
+            assert!(error.message.contains("Part Studio’s own address"));
+            assert!(error.message.contains("/e/ followed by the tab’s ID"));
+        }
+        for kind in ["w", "v"] {
+            let link = format!("{root}/{kind}/bbbbbbbbbbbbbbbbbbbbbbbb/e/cccccccccccccccccccccccc?renderMode=0#tab");
+            assert!(dutchman::onshape::DocumentUrl::parse(&link, None).is_ok());
+        }
     }
 }

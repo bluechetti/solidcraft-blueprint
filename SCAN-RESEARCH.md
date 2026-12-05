@@ -150,6 +150,300 @@ The idea: a coarse mesh only finds the faces near each scan point, the kernel's 
   one tree with each node's ways marked in place of 26) give the same answers now that ties go to
   the first triangle (`nearest2_first`), and every scan tool's trees with them.
 
+### The 0.126 mm between the exact distances and the mesh: the mesh, at faces that hit the refinement's cap (2026-12-03, Pro)
+Measured with `crates/kernel/examples/chord_probe.rs` on the own scan's wrap as it is laid now
+(30,853 patches, 5,467 mm across; the patches from `wrap_bench`'s `WRAP_DUMP`, sewn as Wrap Scan
+sews them, meshed by `Body::mesh` as the verdict meshes its model). Every triangle's middle is
+measured to its own patch by the probe's own closest point (a grid, then Gauss-Newton), not the
+kernel's.
+
+| Chord asked | Triangles | Faces whose mesh lies past the chord | Worst | The plan's own `over_tolerance` |
+|---|---|---|---|---|
+| 0.025 | 10,959,882 | 92 (53 past two chords, 31 past five) | 2.13 mm | 106 faces, worst sag 2.95 mm |
+| 0.0025 | 39,833,129 | (158 past 0.0055 mm) | 2.13 mm | 197 faces, worst sag 2.94 mm |
+| 0.001 | 39,833,129 (the same mesh) | (158 past 0.0055 mm) | 2.13 mm | 197 faces |
+
+- **It is the mesh.** The faces past the chord each have 40,0xx triangles: the sag refinement
+  stopped at its cap (`MAX_REFINE`, 20,000 points a face, `Cap::Refine`). They are the wrap's
+  folded and wavy patches, 0.1 % of its area: 105 faces off by more than 0.025 mm, 43 by more than
+  0.1, 16 by more than 0.3, 3 by more than 1.
+- **The mesher says so and nothing reads it.** Each such face is in `PlanStats::over_tolerance`
+  with its measured sag. `Body::mesh` drops the stats; the verdict's "distances read are the
+  surface's to a thousandth of a millimetre" and `clearance_to`'s `chord` take the chord asked.
+- **The exact solve is right.** `Body::nearest_face_within` at 300 triangle middles (the 150 worst
+  faces and 150 across the rest), against the probe's own closest point: the same at 251, nearer
+  at 49 (another patch nearer than the triangle's own), never farther, never none (130 ms each).
+- **The chord has a floor.** Never finer than a millionth of the body
+  (`solidcore-tess/src/tolerance.rs`): on this 5.5 m wrap 0.0055 mm, so the verdict's 0.001 mm
+  and 0.0025 mm give one and the same mesh. Harmless against 0.1 mm, but not what the comment says.
+- **To do:** the mesh given with what it really holds (the chord used, and the faces over it with
+  their sag), and the verdict to read that: say the faces and how far, and give `clearance_to` the
+  bound that is true at the points it asks about. The share within the tolerance moves by 0.1 %
+  of the area at most; a deepest or nearest distance can be off by the worst sag.
+
+
+### The verdict's trees: one, built once, its nodes 36 bytes; faces evaluated a batch at a time: 17.0 to 9.1 GB, 26 to 17 s (2026-12-03, Pro)
+Measured first, on the own scan's wrap as saved by the thinning-first Wrap (55,469,569 triangles
+at the verdict's chord; `runs/wrap-speed-2026-12-02/verdict/`, resident memory read at each
+stage): 2.4 GB with the design open, 8.5 after the model is meshed, 17.8 after `measure_over`,
+a peak of 19.8 in `facing`. The mesh itself is 2.3 GB of that; the trees were the 9 GB on top:
+a node was 64 bytes, the halves of a tree split side by side were joined into a new list at
+every level (all the nodes copied again each time), and `facing` sorted the same triangles into
+26 more trees.
+- **Built:** `TriangleTree` nodes hold their box in single precision, each side rounded outward
+  (36 bytes); a tree's nodes are made once at their greatest count and each half writes its own
+  part; `TriangleTree::over_kinds` takes each triangle's kind and every node knows the kinds
+  under it, so `nearest_of(p, kinds, reach)` finds in the one tree what a tree of those
+  triangles alone found. `deviation::Model` is that tree with the faces' 26 ways as kinds:
+  `measure_on` and `facing_on` share it, and `facing` no longer searches past its reach or
+  past the face it already has.
+- **Ties:** `nearest` now gives, of triangles exactly as near, the first in the mesh (the rule
+  `verdict-pieces` has as `nearest2_first`), so the answer does not depend on how the tree was
+  built. A point over an edge is as far from the faces on both sides; which of them it was read
+  against was whichever the search met first.
+- **Result, same file:** peak 19.8 → 13.1 GB, `scan.verdict` 26.1 → 16.9 s. The reply is the
+  same but for the areas of three places, 0.012 % smaller (128,409 → 128,393 mm²): the ties.
+  Run with the old rule in the new tree they differ from the old trees' too (128,408): the
+  areas always turned on which of two equal faces was met first.
+- **The meshing stage, measured:** 2.4 GB before the plan, 5.0 with it (its lists are 1.1 GB;
+  the rest is what the mesher freed, still resident), 6.2 with every face's points evaluated,
+  8.4 once they are joined into the 2.3 GB mesh. **Built:** `TessPlan::evaluate` evaluates and
+  joins 1,024 faces at a time (`EVALUATE_BATCH`); a body of fewer is evaluated as before. The
+  stage ends at 7.2 GB, the verdict's reply the same.
+- **Resident is not what is held:** a freed list stays in the resident figure (`ps`) on macOS;
+  the 1.3 GB of centres a tree is split by is still counted after it is dropped. By the
+  footprint (`top`'s MEM, what Activity Monitor shows; `verdict/foot.sh`) the verdict's peak is
+  **17.0 GB before all of this and 9.1 GB after** (resident 18.5 and 10.9).
+- **What is left of the 9 GB:** the design open (2.4), the mesh (2.3), the plan while it is
+  evaluated (1.1 and what the mesher left), the tree (1.5; 1.5 more while it is built). Lower
+  than that is a coarser chord (`FINE_CHORD` asks a micron of a model 5.5 m long, 55 million
+  triangles; not the same numbers) or `verdict-pieces`' mesh a run of faces at a time.
+- **Checked:** `cargo xtask fast -p solidcraft-geom -p solidcraft-scan` 1,114 tests pass; the
+  engine's scan, compare, deviation and verdict tests 364 of 365 (the one,
+  `edit_surface_command_stays_within_its_budget`, a timing that fails without this too);
+  `cargo test -p solidcore-tess` in `solidcore/` passes.
+- **Tests:** `cargo test -p solidcraft-geom --lib compare` (`a_tree_of_kinds_finds_what_a_tree_of_each_kinds_triangles_finds`,
+  `of_triangles_exactly_as_near_the_first_in_the_mesh_is_taken`).
+
+### The verdict names the model's faces its mesh lies off; its mesh within a tenth of the tolerance (2026-12-03, Pro)
+- **Built:** `Body::mesh_measured` gives the mesh with the faces the mesher measured past the
+  chord (`PlanStats::over_tolerance`, which `Body::mesh` drops). `scan.deviation` replies
+  `model_mesh_off {faces, worst, share}` for those farther off than a quarter of the tolerance
+  (the share is of the surface those faces are; the part of each that lies off is far less:
+  0.1 % of the area where 0.3 % of the faces were named, above), and `scan.verdict` says it as
+  the issue `model_mesh_off`, which does not fail the verdict. On the own scan's saved wrap:
+  295 faces, the worst 9.70 mm, those faces 11.6 % of the surface.
+- **The chord by the tolerance, not a micron (measured):** same wrap, tolerance 0.1 mm.
+
+  | chord | footprint | `scan.verdict` | scan within | model within | worst place |
+  |---|---|---|---|---|---|
+  | 0.001 asked (0.0055, today) | 9.0 GB | 17.6 s | 30.10 % | 22.7 % | 128,393 mm² |
+  | tolerance / 10 (0.01) | 5.7 GB | 12.9 s | 30.12 % | 21.4 % | 128,576 mm² |
+  | tolerance / 4 (0.025) | 3.9 GB | 8.7 s | 30.21 % | 21.9 % | 129,612 mm² |
+
+  The scan's share moves 0.03 of a point at a tenth of the tolerance. The model's share moves
+  over a point and not one way: it is read at places sampled off the mesh's triangles, so
+  another mesh is another sample (`deviation::places`); that share carries about a point of
+  sampling noise today, whatever the chord. Runs: `runs/wrap-speed-2026-12-02/verdict/chord.sh`.
+- **The model's share was not sampling noise.** `deviation::places` took the middles of evenly
+  spaced triangles of a mesh finer than its places, each standing for its own area alone; it
+  now takes the small triangles a run at a time, a place standing for the whole run, never
+  across two faces. With that the wrap's model share still reads 22.3 / 19.5 / 21.6 % at the
+  three chords: it follows the faces meshed off (295, 259 and 199 of them, 11.6 / 23.5 / 15.9 %
+  of the surface), which differ at each chord. The wrap's folded patches, not the chord.
+- **Clean models, same three chords** (`verdict/clean.sh`, recipes' stages with their models
+  built): holes, housing and pipe read the same to four places; the spring's model share
+  77.51 → 77.59 %, the manifold's 6.31 → 6.43 %; the scan's shares the same; the verdict
+  2.78 → 1.04 s on the manifold, 0.77 → 0.12 s on the spring.
+- **Built:** the verdict's model is meshed within a tenth of the tolerance
+  (`CHORD_OF_TOLERANCE`), not a micron. Own scan's wrap: 9.0 → about 6 GB, 17.6 → 12.7 s.
+- **Test:** `cmd::scan::tests::faces_meshed_farther_off_than_a_quarter_of_the_tolerance_are_named`,
+  `deviation::tests::places_on_a_fine_mesh_stand_for_all_of_its_surface`. Engine and scan tests of scan,
+  deviation, verdict and places: 461 of 462 (the same timing test).
+
+### The wrap's faces that mesh off: the whole fit was thrown away for two patches that folded (2026-12-03, Pro)
+Why a few hundred of the own scan's wrap's faces cannot be meshed closely, researched on its
+patches (`wrap_bench`'s `WRAP_DUMP`, `WRAP_COARSE`; `runs/wrap-speed-2026-12-02/folds/`).
+- **What the patches are like:** of 30,853, in 3,161 the normal turns more than 90° from the
+  patch's own mean, in 9,851 more than 60°; a third rise more than a fifth of their size off
+  their corners. The faces that mesh off are among these (78 % of them turn past 60°).
+- **Not thin walls, not the wrong side:** 98.2 % of the coarse mesh's area faces as the scan
+  nearest it does; 2 % of the scan has its other side within 7 mm. Choosing each scan point's
+  patch by which way it faces (tried in the fit) changed nothing here.
+- **The folds in the coarse mesh are the scan's:** at 86 % of its edges folded past 135° (1,162,
+  7.4 % of them, 1 % of the area, median 5.7 mm long) the scan's normals within reach point all
+  ways. Features a few millimetres across, far smaller than a patch on a scan that asks
+  1,097,497 patches of the 60,000 a wrap may have.
+- **The cause of most of it:** the fit of the whole network (`refit`: least squares with a
+  bending weight, which is what smooths the patches laid one by one) returned nothing when any
+  net still folded after mending. Two of 30,853 did, so every patch stayed as laid, and the
+  25 s the fit took bought nothing.
+- **Built:** a net that still folds is laid as it was before the fit, its sides with it, and
+  the nets beside it checked again (`UNFIT_ROUNDS`); the rest keep their fit. Same build, one
+  run each:
+
+  | | fit thrown away | fit kept |
+  |---|---|---|
+  | scan within 0.1 mm of the patches (Wrap's own) | 43.5 % | 57.3 % |
+  | verdict: scan within / model within | 42.9 % / 39.7 % | 46.5 % / 44.3 % |
+  | faces meshed past a quarter of the tolerance | 141, up to 7.08 mm | 24, up to 0.69 mm |
+  | validity tests failed | 301 | 30 |
+  | triangles at chord 0.01 | 24.1 M | 13.6 M |
+  | patches turning past 90° / 60° | 3,161 / 9,851 | 2,165 / 5,190 |
+  | Wrap Scan, peak footprint | 209 s, 7.8 GB | 204 s, 6.8 GB |
+
+  (Times with another session compiling on the machine, load 70: against each other only.)
+- **Left:** 2,165 patches still turn past 90°: the scan's small features under patches too
+  large for them. That is the cap (18 times more patches asked than a wrap may have), not the
+  fit; the layout by features (creases kept as patch sides) is what would address it.
+- **Checked:** `cargo xtask fast -p solidcraft-scan`.
+
+### A capped wrap's coarse mesh: its small holes closed and its triangles made even (2026-12-03, Pro)
+What is left after the fit is kept (above): patches that curl, faces the mesher cannot follow,
+a body that fails validity. Researched on the own scan (`runs/wrap-speed-2026-12-02/folds/`).
+- **Tried and dropped, each measured:** choosing each scan point's patch by which way it faces
+  (no change: the scan has one side); stiffening and then flattening a net that turns past 80°
+  as one that folds is (more faces meshed off, 28 → 47, and 54.9 % within, not 57.6); the
+  coarse mesh from Remesh's even grid (66–75 % within but 99 % of the scan only within 29–39 mm,
+  and a body that would not sew: vertices where two sheets touch).
+- **What the coarse mesh is:** 12,273 triangles, 5,347 of its 7,012 vertices on a rim. 1,219
+  rims; 1,117 of them of four vertices or fewer, 1,154 shorter than 200 mm. 84 % of the
+  triangles touch a rim, 47 % have an angle under 20°, and 88 % of those touch a rim. The
+  reduction keeps every hole's rim, so cut to the most patches it is rings of slivers round a
+  thousand small holes; what is left of it follows the scan's features in crumples.
+- **Built (`scan/src/even.rs`, `wrap_scan::evened`: a capped wrap's coarse mesh, when a quarter
+  or more of its triangles have an angle under 20°):**
+  1. Holes no wider than a side of its triangles are closed (`close_small_holes`: a rim round a
+     hole, not round the outside of a small piece). The command replies `holes_closed`.
+  2. The mesh is made even (`even`): sizes from the mesh itself, graded; long sides split,
+     short ones collapsed, sides flipped to even the corners, vertices relaxed along the surface
+     and put back on the scan; into about as many patches as the reduction would have laid.
+     A crease is where the scan's own normal jumps between two triangles' middles, not where a
+     coarse mesh merely turns (it turns as much on any rounded part); creases and rims keep
+     their line and their corners; a jag or a crumple smaller than half the size asked is
+     passed over, and a triangle may turn if it then faces as the scan under it does.
+- **Own scan, Wrap Scan as a command, same day's build each:**
+
+  | | before today | fit kept | evened, default | evened, `max_patches` 60,000 |
+  |---|---|---|---|---|
+  | patches | 30,670 | 30,670 | 30,834 | 52,215 |
+  | scan within 0.1 mm of the patches | 43.5 % | 57.3 % | 66.5 % | 85.8 % |
+  | 99 % of the scan within | 8.80 mm | 8.66 mm | 11.50 mm | 1.23 mm |
+  | farthest | | 73 mm | 109 mm | 12.3 mm |
+  | verdict, scan / model within | 42.9 / 39.7 % | 46.5 / 44.3 % | 52.5 / 51.5 % | 64.3 / 63.5 % |
+  | faces meshed past a quarter of the tolerance | 141, 7.08 mm | 24, 0.69 mm | 11, 0.31 mm | 3, 0.05 mm |
+  | validity tests failed | 301 | 30 | 13 | 12 |
+  | holes closed | | | 1,093 | 1,054 |
+  | time, peak footprint | 209 s, 7.8 GB | 204 s, 6.8 GB | 144 s, 5.6 GB | 166 s, 6.5 GB |
+
+  (Times against each other only: another session's builds ran beside the first two.)
+- **Only a reduction that is mostly slivers:** a closed blob's capped reduction (6 to 12 % of
+  its triangles slivers, no rim) held 99.5 % of its scan and, evened, 99.47 %
+  (`the_whole_network_fitted_at_once_holds_the_scan_at_a_capped_patch_count`): its sizes follow
+  the scan's detail more closely than even ones do. The own scan's is 47 % slivers.
+- **The tail at the default, found and mended:** as first built, 99 % of the scan lay within
+  11.5 mm, not 8.7, and the farthest point 109 mm off. Every 20th scan point measured
+  (`wrap_bench`'s `WRAP_FAR`): 93 % of the points more than 5 mm off, and all of those more than
+  20 mm off, are where the coarse mesh has no surface at all, in the old wrap as in the new;
+  the new one had more of them beyond 20 mm (0.29 % of the scan, not 0.16 %), on the small pieces
+  that lie apart and within 15 mm of the rim. Two causes in `even`: a small piece's last
+  triangles could be collapsed away, and a rim's vertex gave way wherever both its sides were
+  under half the size asked (up to 20 mm). Now a piece's last triangles stay and a rim gives
+  way by no more than 0.15 of the size (`RIM_OFF`). Wrap Scan as a command after it:
+
+  | | fit kept | evened, default | evened, `max_patches` 60,000 |
+  |---|---|---|---|
+  | patches | 30,670 | 30,800 | 52,541 |
+  | scan within 0.1 mm | 57.3 % | 66.9 % | 86.1 % |
+  | 99 % of the scan within / farthest | 8.66 / 73 mm | 8.30 / 73 mm | 1.21 / 12.5 mm |
+  | verdict, scan / model within | 46.5 / 44.3 % | 52.7 / 51.6 % | 64.9 / 64.2 % |
+  | faces meshed past a quarter of the tolerance | 24, 0.69 mm | 8, 0.80 mm | 5, 0.13 mm |
+  | validity tests failed | 30 | 9 | 2 |
+  | time, peak footprint | 204 s, 6.8 GB | 142 s, 5.7 GB | 184 s, 7.1 GB |
+
+  The table above this one is the first build's.
+- **Left, in order:** (1) the scan's parts the coarse mesh has no surface for (2 % of it more
+  than 5 mm off, old and new): the reduction's; and sizes by the fit's own error, finer where
+  the patches miss; (2) the holes are closed after the
+  reduction has spent its triangles on their rims; closed before it, the triangles go to the
+  surface; (3) a wrap that meets its tolerance is not evened: its patches' corners are as they
+  were (39 % with one under 30°); (4) the 12 validity failures left.
+- **Tests:** `even::tests` (needles made even; a ridge kept; only holes smaller than asked
+  closed). `cargo xtask fast -p solidcraft-scan`, the engine's wrap and scan tests.
+
+### What is left of the capped wrap, researched: close the holes before reducing; the cap, not the fit, sets the result (2026-12-03 night, Pro)
+Measured on the own scan with `wrap_bench` (experiments not kept in the code;
+`runs/wrap-speed-2026-12-02/folds/cover*.sh`, `first.sh`).
+- **Where the scan is left bare:** the held reduction, not the fit. Scan points farther than
+  5 mm from the coarse mesh: 24.4 % at `max_patches` 12,000 (budgets scaled 196 times, 19.6 mm),
+  0.05 % at 60,000 (scaled 20 times). The patches' fit brings most back; the 2 % it cannot are
+  what was reported as the tail.
+- **The cap does not do what it says, because of the rims.** Asked 12,000 it lays 30,853 (the
+  holes' rims cannot be reduced), 99 % within 8.2 mm; asked 30,000 it lays 28,866 by the unheld
+  cut, 99 % within 51 mm; asked 60,000 it lays 53,317, 89.6 % within the tolerance, 99 % within
+  0.55 mm. The rims take about 30,000 patches whatever is asked.
+- **Holes closed before the reduction** (`close_small_holes` on the working scan, 40 mm: 1,074
+  closed in 0.1 s), nothing else changed, no evening:
+
+  | `max_patches` | patches laid | within 0.1 mm | 99 % within | farthest |
+  |---|---|---|---|---|
+  | 12,000 | 12,495 | 17.1 % | 148 mm | 320 mm |
+  | 30,000 | 26,402 | 70.5 % | 2.14 mm | 10.3 mm |
+  | 60,000 | 48,544 | 91.1 % | 0.41 mm | 5.5 mm |
+
+  The cap is then kept, and 26,000 patches do more than 31,000 did (66.9 %, 8.3 mm). 12,000
+  cannot hold this scan at all; they only seemed to because 30,853 were laid.
+- **Evening costs accuracy wherever the reduction is sound.** On top of holes closed first:
+  64.5 % not 70.5 at 30,000, 88.1 % not 91.1 at 60,000; without them at 60,000, 85.5 % not 89.6.
+  It mends shape (triangles under 0.35: 843 not 1,511) and was a gain only on the reduction the
+  rims had wrecked. A reduction by error puts its triangles where the error is; even ones of the
+  same number do not.
+- **The validity failures:** 9 at the default: 5 corners where a patch's two sides are
+  parallel, 2 nets that double back, a gap of 0.0034 against 0.0027, a face with sides that
+  partly coincide. About 50 patches have a corner under 2° or over 178°, whatever the cap or
+  the evening (49 to 74); their shortest side is about 1.3 mm where patches are 4 to 8: the
+  coarse mesh's few triangles far smaller than their neighbours, which nothing collapses
+  because a crease or a rim holds their vertices.
+- **The sharp sides left are real:** 92.5 % of the coarse mesh's sides that turn past 40° lie
+  in chains longer than five triangle sizes (the wall's ribs), and 93 % of its slivers lie
+  along them: the narrow bands between two bend lines, which are thin whatever lays them.
+- **Recommended, in order:** (1) close the holes smaller than the triangles the cap affords
+  before the reduction, in place of after it; (2) a wrap that cannot reach its tolerance takes
+  the most patches a wrap may have, and says what a smaller number would have held; (3) keep
+  the evening for a reduction that is still mostly slivers after (1), expected rare, and check
+  it is not worse before keeping its result; (4) collapse a triangle far smaller than those
+  round it even at a crease or rim (it moves the crease by less than a tenth of the size), for
+  the degenerate corners. Not researched: wraps that meet their tolerance.
+
+### Built: holes closed before the reduction, the most patches when the tolerance is out of reach (2026-12-03 night, Pro)
+The four steps recommended above, built (`wrap_scan::without_small_holes`, `wrap_core`;
+`even::without_degenerate`; `scan_wrap_scan.rs`). Own scan, Wrap Scan as a command:
+
+| | default (takes 60,000) | `max_patches` 30,000 |
+|---|---|---|
+| patches, holes closed | 48,647, 1,034 | 25,907, 1,077 |
+| scan within 0.1 mm of the patches | 91.4 % | 69.7 % |
+| 99 % of the scan within / farthest | 0.39 / 6.0 mm | 2.26 / 11.0 mm |
+| verdict, scan / model within | 71.1 / 70.3 % | 57.9 / 57.2 % |
+| faces meshed past a quarter of the tolerance | 11, 0.26 mm | 9, 0.35 mm |
+| validity tests failed | 12 | 8 |
+| Wrap Scan, peak footprint | 216 s, 5.7 GB | 186 s, 4.8 GB |
+
+(Times with other sessions' jobs running beside them.) The day began at 43.5 % within, 99 %
+within 8.8 mm, 301 validity failures.
+- **The validity failures, found and mended: the body passes the kernel's check.** Each patch
+  asked alone (`kernel/examples/net_validity.rs`, 48,480 in 78 s): the check refuses a net for
+  two things a fitted net does. Its control points double back: two successive steps of a row
+  or column lean more than about 170° against each other (the twelve refused were the twelve
+  past 170°, cosine under -0.985, and no other net was). Or a corner is flat: its two sides
+  within half a degree of one line (six). Both are the fit's bending of the sides, not the
+  coarse mesh's triangles, so `without_degenerate` had not touched them. `refit` now mends a
+  net that fails either (`checks_out`, at 160° and 2°) as it does one that folds: stiffer, then
+  its sides straight, then as it was laid. After it no patch is refused for either, the whole
+  body's check passes, and the wrap holds as much (91.4 %, 99 % within 0.40 mm).
+- **Checked:** scan tests 555 of 555; the engine's wrap, scan and schema tests 1,356 of 1,357
+  (`edit_surface_command_stays_within_its_budget`, a timing that fails without this).
+
 ### The held reduction (`Reducer::run`): four identical speed-ups before blocks
 1. **Verdicts on threads, taken in the heap's order.** `collapse` (`reduce.rs:621`) split into a
    read-only verdict and an apply; a batch of live entries judged with `par::map`, applied in
