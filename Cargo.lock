@@ -9494,6 +9494,7 @@ dependencies = [
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-profile",
+ "solidcraft-testkit",
 ]
 
 [[package]]
