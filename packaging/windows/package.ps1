@@ -100,6 +100,13 @@ if ($Phase -ne 'package') {
   Copy-Item (Join-Path $Bin 'solidcraft-cli-bundle.exe') (Join-Path $Stage 'solidcraft-cli.exe')
   Copy-Item (Join-Path $Bin 'solidcraft-cli.exe') (Join-Path $Stage 'solidcraft-cli-full.exe')
   foreach ($f in 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD-PARTY-LICENSES.txt') { Copy-Item (Join-Path $Root $f) $Stage }
+  # Manufacture's posts and machines, in assets\ beside solidcraft.exe, where CamCraft looks for
+  # them (crafts/camcraft/crates/post/src/data_dir.rs, candidate 1). Without them Post fails.
+  New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'assets') | Out-Null
+  foreach ($kind in 'posts', 'machines') { Copy-Item -Recurse (Join-Path $Root "crafts/camcraft/assets/$kind") (Join-Path $Stage "assets\$kind") }
+}
+foreach ($need in 'assets\posts\fanuc.cps', 'assets\machines') {
+  if (-not (Test-Path (Join-Path $Stage $need))) { throw "Missing CamCraft data in the package: $need" }
 }
 $CheckDir = $Stage
 
@@ -181,6 +188,7 @@ $Portable = Join-Path $TargetDir "windows-package\solidcraft-$Version-windows-$A
 Remove-Item -Recurse -Force $Portable -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Portable | Out-Null
 Copy-Item (Join-Path $Stage 'solidcraft.exe'), (Join-Path $Stage 'solidcraft-cli.exe') $Portable
+Copy-Item -Recurse (Join-Path $Stage 'assets') (Join-Path $Portable 'assets')
 foreach ($f in 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD-PARTY-LICENSES.txt') { Copy-Item (Join-Path $Root $f) $Portable }
 $Zip = Join-Path $Dist "solidcraft-$Version-windows-$Arch-portable.zip"
 Remove-Item -Force $Zip -ErrorAction SilentlyContinue

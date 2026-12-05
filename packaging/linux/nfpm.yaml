@@ -79,6 +79,10 @@ contents:
   - src: ${STAGE}/usr/lib/solidcraft/bundled-plugins/
     dst: /usr/lib/solidcraft/bundled-plugins/
     type: tree
+  # Manufacture's posts and machines (CamCraft's data lookup).
+  - src: ${STAGE}/usr/lib/solidcraft/assets/
+    dst: /usr/lib/solidcraft/assets/
+    type: tree
   - src: ${STAGE}/usr/share/
     dst: /usr/share/
     type: tree

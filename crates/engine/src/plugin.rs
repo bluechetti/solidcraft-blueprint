@@ -40,6 +40,14 @@ pub fn configure_compile_cache() {
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     craft_plugin_wasm::set_compile_cache_dir(crate::recovery::cache_dir().map(|dir| dir.join("plugin-compile")));
 }
+/// Hands memory the allocator holds free back to the system after a plugin call or compile ends
+/// (`relief`, the app's own: the allocator calls need `unsafe`). Call it once at startup.
+pub fn configure_memory_relief(relief: fn()) {
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    craft_plugin_wasm::set_memory_relief(relief);
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let _ = relief;
+}
 pub fn configure_process_host_limits(limits: HostLimits) -> Result<()> {
     limits.validate()?;
     PROCESS_HOST_LIMITS.set(limits).map_err(|_| error("process plugin host limits are already configured"))

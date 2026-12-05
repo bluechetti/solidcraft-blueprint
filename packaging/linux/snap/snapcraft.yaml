@@ -79,6 +79,8 @@ parts:
     organize:
       bin/: usr/bin/
       share/: usr/share/
+      # lib/solidcraft beside bin: Manufacture's posts and machines, the bundled plugins.
+      lib/: usr/lib/
     override-pull: |
       craftctl default
       craftctl set version="$(cat "$CRAFT_PROJECT_DIR/version.txt")"

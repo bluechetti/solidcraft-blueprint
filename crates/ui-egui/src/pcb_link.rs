@@ -513,6 +513,7 @@ fn send_to_design(app: &mut SolveApp, show: bool) -> Result<Value, String> {
     }
     sketches.retain(|s| !s.is_null());
     let estimated_refs: Vec<String> = estimated.iter().map(|(p, _)| p.reference.clone()).collect();
+    let was_auto = auto(&app.craft_workspaces.pcb);
     let state = &mut app.craft_workspaces.pcb;
     if let Some(l) = state.link.as_mut() {
         l.placed = Some(Placed { sketches, body: body.clone(), components, estimated: estimated_refs.clone() });
@@ -529,9 +530,18 @@ fn send_to_design(app: &mut SolveApp, show: bool) -> Result<Value, String> {
         said = format!("{said} {}", tr!("ui.pcb_link.mounts_made", count = &items.len().to_string()));
     }
     state.last = Some((said, false));
+    // Once in Design the board is placed there: it stops following the face by itself, which
+    // unticks Update automatically. Said once, so the box doesn't seem to lose its setting.
+    if was_auto && !auto(state) {
+        app.set_status(tr!("ui.pcb_link.auto_off_after_send"), false);
+    }
     if show {
         crate::workspace::enter(app, "design")?;
         app.run("select.set", json!({"items": [{"type": "body", "name": body}]}))?;
+        // Shown, not just selected: turned to face the board's side of the face, then framed. A
+        // board on the underside was hidden behind the part (P15).
+        face_the_board(app, n);
+        app.animate_view("fit");
     }
     Ok(json!({
         "body": body,
@@ -541,6 +551,22 @@ fn send_to_design(app: &mut SolveApp, show: bool) -> Result<Value, String> {
         "estimated": estimated.iter().map(|(p, why)| json!({"reference": p.reference, "why": why})).collect::<Vec<_>>(),
         "mounts": items.iter().map(|m| json!({"name": m.name, "hole": m.id, "center": m.center, "diameter": m.diameter})).collect::<Vec<_>>(),
     }))
+}
+
+/// Turn the camera, if the board's side of the face `n` points away from it, to look at that
+/// side: from below or above for a face that points down or up, else from the face's side.
+fn face_the_board(app: &mut SolveApp, n: [f64; 3]) {
+    let world = solidcore_record::Vec3::new(n[0], n[1], n[2]);
+    let back = app.cam.back();
+    if back.x * world.x + back.y * world.y + back.z * world.z > 0.25 {
+        return;
+    }
+    let f = app.cam.to_frame(world);
+    if f.z.abs() >= 0.5 {
+        app.cam.pitch = f.z.signum() * app.cam.pitch.abs().max(0.5);
+    } else {
+        app.cam.yaw = (-f.x).atan2(-f.y);
+    }
 }
 
 /// A loop's signed area (positive counterclockwise).
@@ -726,6 +752,16 @@ fn check_mounts(app: &mut SolveApp) {
     (state.design_moved, state.design_broken) = (moved, broken);
 }
 
+/// Make Standoffs can work: the board has a round hole, or standoffs were made (Remake stays).
+fn can_mount(app: &mut SolveApp) -> bool {
+    let Some(link) = app.craft_workspaces.pcb.link.as_ref() else { return false };
+    if link.mounts.is_some() {
+        return true;
+    }
+    let skip = link.face_drawings.clone();
+    app.craft_workspaces.hosts.electronics_app().is_some_and(|pcb| !pcb.host_board_mounts(&skip).is_empty())
+}
+
 /// Make standoffs `height` mm tall on the face at the board's round holes, the board on top of
 /// them, linked both ways: then send the board to Design.
 fn make_mounts(app: &mut SolveApp, height: f64) -> Result<Value, String> {
@@ -835,6 +871,7 @@ enum Action {
 pub(crate) fn strip(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Rect {
     let full = ui.max_rect();
     let Some(link) = app.craft_workspaces.pcb.link.clone() else { return full };
+    let can_mount = can_mount(app);
     let state = &app.craft_workspaces.pcb;
     let t = solidcraft_theme::Tokens::get();
     let mut action = None;
@@ -883,8 +920,13 @@ pub(crate) fn strip(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Rect {
                     action = Some(Action::ShowInDesign);
                 }
                 let label = if link.mounts.is_some() { tr!("ui.pcb_link.remake_standoffs") } else { tr!("ui.pcb_link.make_standoffs") };
-                let make = ui.add_enabled_ui(state.gone.is_none(), |ui| crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal)).inner;
-                if published(make.on_hover_text(tr!("ui.pcb_link.make_standoffs_tip")), "make_standoffs").clicked() {
+                let make = ui.add_enabled_ui(state.gone.is_none() && can_mount, |ui| crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal)).inner;
+                let make = make.on_hover_text(tr!("ui.pcb_link.make_standoffs_tip")).on_disabled_hover_text(if can_mount {
+                    tr!("ui.pcb_link.make_standoffs_tip")
+                } else {
+                    tr!("ui.pcb_link.no_mounts")
+                });
+                if published(make, "make_standoffs").clicked() {
                     action = Some(Action::MakeMounts);
                 }
             }
@@ -1041,6 +1083,7 @@ pub(crate) fn execute(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
             }))
         }
         Some("link.status") => {
+            let can_mount = can_mount(app);
             let state = &app.craft_workspaces.pcb;
             Ok(json!({
                 "link": state.link.as_ref().map(|l| json!({"design": l.design, "design_id": l.source_id, "body": l.body, "face": l.face, "hash": l.hash, "board": l.placed.as_ref().map(|p| &p.body)})),
@@ -1058,6 +1101,7 @@ pub(crate) fn execute(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
                 "mounts_moved_board": state.board_moved,
                 "mounts_moved_design": state.design_moved.iter().map(|(n, at)| json!({"mount": n, "at": at})).collect::<Vec<_>>(),
                 "mounts_broken": broken(state),
+                "can_make_standoffs": can_mount,
                 "buttons": crate::scenario::rects("pcb_link:")
                     .into_iter()
                     .map(|(name, r)| (name, json!([r.center().x, r.center().y])))

@@ -3139,14 +3139,16 @@ fn a_cache_miss_starts_on_winch_and_caches_the_cranelift_code_for_the_next_sessi
     while cache().optimizing.load(Ordering::Acquire) {
         std::thread::yield_now();
     }
-    // The background compile swapped in Cranelift's code and wrote it to the disk cache.
+    // The background compile swapped in Cranelift's code and wrote it to the disk cache, then read
+    // it back into an engine that never compiled: the compiler's scratch went with the one that
+    // did (P16).
     assert_eq!(cached_tier(&component), Some(Tier::Optimized));
-    assert_eq!((disk.cache_misses(), cache_entries(&root).len()), (1, 1));
+    assert_eq!((disk.cache_hits(), disk.cache_misses(), cache_entries(&root).len()), (1, 1, 1));
     // A new session, which starts with nothing in memory, loads that entry: no Winch.
     *cache().compiled.lock().unwrap() = None;
     let next = import_with(&component, &importer_manifest(false), folder.join("bracket.smp"), false).unwrap();
     assert_eq!(cached_tier(&component), Some(Tier::Optimized));
-    assert_eq!((disk.cache_hits(), disk.cache_misses()), (1, 1));
+    assert_eq!((disk.cache_hits(), disk.cache_misses()), (2, 1));
     assert_eq!((first.design, next.design), (b"design bytes".to_vec(), b"design bytes".to_vec()));
     std::fs::remove_dir_all(folder).unwrap();
     // Best effort: Wasmtime's cache worker may still be writing here.

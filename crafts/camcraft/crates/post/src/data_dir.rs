@@ -11,6 +11,8 @@
 //! 1. `<exe dir>/assets/<kind>` - the zip, the installer, the Linux
 //!    tarball, deb/rpm (`/usr/lib/camcraft`), AppImage, flatpak, snap;
 //! 2. `<app>/Contents/Resources/assets/<kind>` - the macOS app bundle;
+//!    `<prefix>/lib/<exe name>/assets/<kind>` - an exe in an FHS `bin`
+//!    (SolidCraft's deb/rpm, tarball, AppImage, flatpak, snap);
 //! 3. `<profile>/../../assets/<kind>` - a dev run from `target/<profile>/`;
 //! 4. `<this crate>/../../assets/<kind>` - the source tree, for the test
 //!    binaries in `target/*/deps/` (a path, not a compiled-in copy).
@@ -74,7 +76,7 @@ pub fn cargo_profile_dir<'a>(exe_dir: &'a Path, is_dir: &dyn Fn(&Path) -> bool) 
 /// in a cargo build tree, which alone allows the dev candidates.
 #[must_use]
 pub fn candidates(kind: &str, exe: Option<&Path>, manifest: Option<&Path>, is_dir: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
-    let mut out = Vec::with_capacity(4);
+    let mut out = Vec::with_capacity(5);
     let exe_dir = exe.and_then(Path::parent);
     if let Some(dir) = exe_dir {
         out.push(dir.join("assets").join(kind));
@@ -82,6 +84,14 @@ pub fn candidates(kind: &str, exe: Option<&Path>, manifest: Option<&Path>, is_di
             && let Some(contents) = dir.parent()
         {
             out.push(contents.join("Resources").join("assets").join(kind));
+        }
+        // An FHS install keeps data out of `bin`: `<prefix>/bin/<exe>` reads
+        // `<prefix>/lib/<exe>/assets/<kind>` (deb/rpm, tarball, AppImage, flatpak, snap of an
+        // app that ships its exe in `bin`, as SolidCraft's bundled plugins already are).
+        if dir.file_name().is_some_and(|n| n == std::ffi::OsStr::new("bin"))
+            && let (Some(prefix), Some(stem)) = (dir.parent(), exe.and_then(Path::file_stem))
+        {
+            out.push(prefix.join("lib").join(stem).join("assets").join(kind));
         }
     }
     let Some(profile) = exe_dir.and_then(|d| cargo_profile_dir(d, is_dir)) else {

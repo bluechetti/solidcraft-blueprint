@@ -16,6 +16,10 @@ use crate::craft_workspaces::Craft;
 pub(crate) struct State {
     /// The page was left for the Craft's own Open (its chooser is answered while it draws).
     passed: [bool; 3],
+    /// The body a click picked: the page draws once saying so, then hands it over. Handing over
+    /// takes a few hundred ms (a study, a CAM setup or a board made), which would otherwise pass
+    /// with the page frozen and nothing said (P15).
+    taking: Option<(Craft, String, bool)>,
 }
 
 /// What a click on the page asks for.
@@ -32,6 +36,16 @@ pub(crate) fn page(app: &mut SolveApp, ui: &mut egui::Ui, craft: Craft) -> bool 
     if linking || app.craft_workspaces.start.passed[i] || app.craft_workspaces.hosts.has_work(craft) {
         return false;
     }
+    // The picked body goes in once the page has been drawn saying so.
+    if let Some((c, name, drawn)) = app.craft_workspaces.start.taking.clone()
+        && c == craft
+        && drawn
+    {
+        app.craft_workspaces.start.taking = None;
+        take(app, craft, &name);
+        ui.ctx().request_repaint();
+    }
+    let taking = app.craft_workspaces.start.taking.as_ref().filter(|(c, _, _)| *c == craft).map(|(_, name, _)| name.clone());
     let bodies = bodies(app);
     let (title, lines, runs): (&str, Vec<&str>, Vec<(&'static str, &str)>) = match craft {
         Craft::Manufacture if bodies.is_empty() => {
@@ -64,8 +78,17 @@ pub(crate) fn page(app: &mut SolveApp, ui: &mut egui::Ui, craft: Craft) -> bool 
     } else {
         bodies
     };
-    match draw(app, ui, craft, title, &lines, &shown, &runs) {
-        Some(Pick::Body(name)) => take(app, craft, &name),
+    let busy = taking.as_ref().map(|body| tr!("ui.craft_start.picking", workspace = solidcraft_ui_text::tr_label(craft.label()), body = body).to_string());
+    let picked = draw(app, ui, craft, title, &lines, &shown, &runs, busy.as_deref());
+    if let Some(state) = app.craft_workspaces.start.taking.as_mut() {
+        state.2 = true;
+        ui.ctx().request_repaint();
+    }
+    match picked {
+        Some(Pick::Body(name)) => {
+            app.craft_workspaces.start.taking = Some((craft, name, false));
+            ui.ctx().request_repaint();
+        }
         Some(Pick::Run(id)) => {
             if craft != Craft::Electronics {
                 app.craft_workspaces.start.passed[i] = true;
@@ -110,6 +133,7 @@ fn draw(
     lines: &[&str],
     bodies: &[String],
     runs: &[(&'static str, &str)],
+    busy: Option<&str>,
 ) -> Option<Pick> {
     let t = solidcraft_theme::Tokens::get();
     let rect = ui.max_rect();
@@ -132,6 +156,16 @@ fn draw(
             ui.add_space(t.space_6);
         }
         ui.add_space(t.space_16);
+        // A body was picked: say what is being made, and take no other click meanwhile.
+        if let Some(busy) = busy {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(t.font_body));
+                ui.label(egui::RichText::new(busy).size(t.font_body).color(t.text));
+            });
+            crate::scenario::publish_rect("craft_start:busy", ui.min_rect());
+            ui.add_space(t.space_8);
+            ui.disable();
+        }
         for name in bodies.iter().take(12) {
             let button = wide_button(ui, &format!("body:{name}"), name, crate::ui_kit::Button::Primary);
             if published(button, &format!("body:{name}")).clicked() {
@@ -168,4 +202,36 @@ fn wide_button(ui: &mut egui::Ui, id: &str, label: &str, style: crate::ui_kit::B
     let width = (t.space_24 * 10.0).min(ui.available_width());
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, t.control_height), egui::Sense::hover());
     crate::ui_kit::button_at(ui, &format!("craft_start_{id}"), rect, label, style)
+}
+
+#[cfg(all(test, feature = "crafts", not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    /// A body picked on Simulate's page: the next frame says what is being made, with no study
+    /// yet; the one after makes it (P16).
+    #[test]
+    fn a_picked_body_is_said_for_a_frame_before_it_goes_in() {
+        let mut h = crate::scenario::Harness::new();
+        let made = h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 8, "corner": [0, 0, 0], "body_name": "Plate"}));
+        assert!(made.is_ok(), "the plate: {made:?}");
+        crate::workspace::enter(&mut h.app, "simulate").unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("craft_start:body:Plate").is_some(), "the page offers the plate");
+        let linked = |h: &mut crate::scenario::Harness| crate::craft_link::linked_design(&h.app, Craft::Simulate).is_some();
+        h.app.craft_workspaces.start.taking = Some((Craft::Simulate, "Plate".into(), false));
+        h.frame();
+        assert!(matches!(h.app.craft_workspaces.start.taking, Some((Craft::Simulate, _, true))), "drawn saying so");
+        assert!(crate::scenario::rect_of("craft_start:busy").is_some(), "the page says what is being opened");
+        assert!(!linked(&mut h), "nothing made yet");
+        h.frame();
+        assert!(h.app.craft_workspaces.start.taking.is_none(), "handed over");
+        for _ in 0..30 {
+            if linked(&mut h) {
+                break;
+            }
+            h.frame();
+        }
+        assert!(linked(&mut h), "then the study is made");
+    }
 }

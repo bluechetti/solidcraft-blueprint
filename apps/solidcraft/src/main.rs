@@ -34,6 +34,7 @@ mod desktop_theme;
 mod desktop_transparency;
 mod device_lost;
 mod device_recovery;
+mod memory_relief;
 mod gpu_probe;
 #[cfg(target_os = "windows")]
 mod native_crash;
@@ -1820,6 +1821,9 @@ fn main() -> eframe::Result {
     solidcraft_cli::install_kernel();
     // A large importer plugin compiles once per version, not at the first file of every session.
     solidcraft_engine::plugin::configure_compile_cache();
+    // An importer's call and its background compile peak far above what they keep: hand that
+    // back to the system when they end (P16).
+    solidcraft_engine::plugin::configure_memory_relief(memory_relief::release);
     // The plugins that come with the app (BluePrint: Dutchman) are installed and approved, off
     // the start-up path: unpacking a large importer takes a moment.
     std::thread::Builder::new().name("bundled-plugins".into()).spawn(solidcraft_engine::plugin::bundled::install_bundled).ok();

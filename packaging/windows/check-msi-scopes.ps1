@@ -50,6 +50,9 @@ New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 Copy-Item "$env:SystemRoot\System32\where.exe" (Join-Path $Stage 'solidcraft.exe')
 Copy-Item "$env:SystemRoot\System32\where.exe" (Join-Path $Stage 'solidcraft-cli.exe')
 foreach ($f in 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD-PARTY-LICENSES.txt') { Copy-Item (Join-Path $Root $f) $Stage }
+# CamCraft's data, as package.ps1 stages it (the installer's assets\ folder).
+New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'assets') | Out-Null
+foreach ($kind in 'posts', 'machines') { Copy-Item -Recurse (Join-Path $Root "crafts/camcraft/assets/$kind") (Join-Path $Stage "assets\$kind") }
 $Icon = Join-Path $Root 'assets/icons/app/windows/exports/solidcraft.ico'
 
 function Build-Msi([string] $Version, [string] $Wxs, [string] $Name) {

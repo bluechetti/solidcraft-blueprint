@@ -1763,7 +1763,8 @@ fn compile_fresh_reporting(
         Ok((engine, component)) => Ok((engine, component, Tier::Baseline)),
         Err(error) => {
             ::log::debug!(target: "craft_plugin_wasm", "baseline compile refused the component, using Cranelift: {error}");
-            let (engine, component) = optimize_and_cache(bytes, stack_bytes, true, disk.as_ref())?;
+            let compiled = optimize_and_cache(bytes, stack_bytes, true, disk.as_ref())?;
+            let (engine, component) = without_compiler_scratch(bytes, stack_bytes, disk.as_ref(), compiled);
             Ok((engine, component, Tier::Optimized))
         }
     }
@@ -1832,6 +1833,25 @@ fn optimize_and_cache(bytes: &[u8], stack_bytes: usize, parallel: bool, disk: Op
     Ok((engine, component))
 }
 
+/// The engine that compiled with Cranelift keeps its compiler's scratch for the session: buffers
+/// sized for the largest function it met (512 MB, 64 MB, 32 MB, ... for Dutchman; about 1 GB in
+/// all, P16), which the cached component would otherwise hold on to through its engine. Once the
+/// code is in the disk cache, it is loaded from there into a fresh engine that never compiles, and
+/// the compiling one is dropped with its scratch. No disk cache, or the load fails: `compiled`.
+fn without_compiler_scratch(bytes: &[u8], stack_bytes: usize, disk: Option<&wasmtime::Cache>, compiled: (Engine, Component)) -> (Engine, Component) {
+    let Some(disk) = disk else { return compiled };
+    let Ok(engine) = engine_for(stack_bytes, Tier::Optimized, true, Some(disk.clone())) else { return compiled };
+    if !optimized_marker(disk, &engine, bytes).is_some_and(|marker| marker.is_file()) {
+        return compiled;
+    }
+    let hits = disk.cache_hits();
+    match compile_component(&engine, bytes) {
+        // A hit read the code; anything else compiled again, and keeps the code it has.
+        Ok(component) if disk.cache_hits() > hits => (engine, component),
+        _ => compiled,
+    }
+}
+
 /// Where [`optimize_and_cache`] notes that the disk cache holds Cranelift's code for `bytes` under
 /// `engine`'s settings: beside Wasmtime's own folder, whose cleanup removes files it didn't write.
 /// The note only chooses which compiler to start with: Wasmtime still checks the entry itself, and
@@ -1850,6 +1870,29 @@ fn optimized_marker(disk: &wasmtime::Cache, engine: &Engine, bytes: &[u8]) -> Op
 /// after a call finishes, so the compile does not compete with it. A failure keeps Winch's code,
 /// which works.
 pub(super) fn optimize_in_background() -> Option<std::thread::JoinHandle<()>> {
+    let started = start_optimizing();
+    if started.is_none() {
+        relieve_in_background();
+    }
+    started
+}
+
+/// What hands the allocator's free memory back to the system ([`crate::set_memory_relief`]).
+static RELIEF: OnceLock<fn()> = OnceLock::new();
+
+pub(super) fn set_memory_relief(relief: fn()) -> bool {
+    RELIEF.set(relief).is_ok()
+}
+
+/// After a call (its store and instance dropped) or a compile: free pages back to the system, on a
+/// thread of its own so a panel's call on the window thread never waits for it.
+fn relieve_in_background() {
+    if let Some(relief) = RELIEF.get().copied() {
+        let _ = std::thread::Builder::new().name("plugin-memory-relief".into()).spawn(relief);
+    }
+}
+
+fn start_optimizing() -> Option<std::thread::JoinHandle<()>> {
     let cache = cache();
     let (bytes, stack_bytes) = match cache.compiled.lock() {
         Ok(cached) => match cached.as_ref() {
@@ -1877,7 +1920,7 @@ pub(super) fn optimize_in_background() -> Option<std::thread::JoinHandle<()>> {
         let _gate = cache.gate.lock();
         // On one thread: slower, but it leaves the other cores to the app and peaks at far less
         // memory than a compile spread over every core (5 GB for a 55 MB importer).
-        match optimize_and_cache(&bytes, stack_bytes, false, disk.as_ref()) {
+        match optimize_and_cache(&bytes, stack_bytes, false, disk.as_ref()).map(|compiled| without_compiler_scratch(&bytes, stack_bytes, disk.as_ref(), compiled)) {
             Ok((engine, component)) => {
                 if let Ok(mut cached) = cache.compiled.lock()
                     && let Some(cached) = cached.as_mut()
@@ -1888,6 +1931,11 @@ pub(super) fn optimize_in_background() -> Option<std::thread::JoinHandle<()>> {
                 }
             }
             Err(error) => ::log::debug!(target: "craft_plugin_wasm", "background Cranelift compile failed; keeping the baseline code: {error}"),
+        }
+        // The compile peaked far above what its code keeps (P16: about 1.2 GB stayed after one
+        // small import), and the replaced baseline code is gone: hand that memory back.
+        if let Some(relief) = RELIEF.get().copied() {
+            relief();
         }
     });
     // A thread that could not start drops `idle` with the closure, clearing `busy`.

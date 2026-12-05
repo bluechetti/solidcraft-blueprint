@@ -662,6 +662,8 @@ pub fn notice_toast(app: &mut SolveApp, ui: &egui::Ui, free: egui::Rect) -> Opti
     let text = tr!(app, "usage.notice").to_string();
     let toast = crate::viewport::paint_toast_ext(ui, free, text, crate::ui_kit::toast::Lead::Dot(false), &actions, extras)?;
     crate::scenario::publish_rect("toast:usage_stats", toast.rect);
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx().data_mut(|d| d.insert_temp(notice_rect_id(), (pass, toast.rect)));
     for (index, button) in toast.buttons.iter().enumerate() {
         crate::scenario::publish_rect(&format!("toast:usage_stats:button:{index}"), *button);
     }
@@ -670,6 +672,17 @@ pub fn notice_toast(app: &mut SolveApp, ui: &egui::Ui, free: egui::Rect) -> Opti
         act(app, action);
     }
     Some(toast.rect)
+}
+
+fn notice_rect_id() -> egui::Id {
+    egui::Id::unique("usage_stats_notice_rect")
+}
+
+/// Where the notice was drawn this pass or the last one, while it is up: other notices keep
+/// clear of it (the stale notice, `craft_stale`).
+pub fn notice_rect(app: &SolveApp, ctx: &egui::Context) -> Option<egui::Rect> {
+    let (pass, rect) = ctx.data(|d| d.get_temp::<(u64, egui::Rect)>(notice_rect_id()))?;
+    (notice_pending(app) && ctx.cumulative_pass_nr() <= pass + 1).then_some(rect)
 }
 
 /// Whether the notice shows: at every start until the person chooses OK, or turns sharing off

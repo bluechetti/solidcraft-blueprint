@@ -331,6 +331,59 @@ mod tests {
         assert!(crate::craft_stale::stale(&h.app).is_empty(), "updated from Design");
     }
 
+    /// A board from the plate's underside: Make Standoffs is off without a round hole, and the
+    /// board sent to Design is selected, turned to and framed, with a word on why Update
+    /// automatically went off (P16).
+    #[test]
+    fn a_board_sent_to_design_is_shown_and_says_why_it_stops_following() {
+        let mut h = plate();
+        let made = h.call("electronics.execute", json!({"command": "board_from_face", "body": "Plate", "at": [30, 20, 0]}));
+        assert_eq!(made["ok"], true, "{made}");
+        h.frames(4);
+        let status = h.call("electronics.execute", json!({"command": "link.status"}));
+        assert_eq!(status["result"]["can_make_standoffs"], false, "a plain plate has no round hole: {status}");
+        assert_eq!(status["result"]["auto"], true, "{status}");
+        let refused = h.call("electronics.execute", json!({"command": "mounts"}));
+        assert_eq!(refused["ok"], false, "{refused}");
+        let sent = h.call("electronics.execute", json!({"command": "send"}));
+        assert_eq!(sent["ok"], true, "{sent}");
+        h.frames(2);
+        assert_eq!(crate::craft_workspaces::active(&h.app), None, "in Design");
+        let board = sent["result"]["body"].as_str().unwrap_or("Board").to_owned();
+        assert!(h.app.session.selection.iter().any(|s| matches!(s, solidcraft_engine::Sel::Body { name } if *name == board)), "the board is selected");
+        assert!(h.app.cam.back().z < 0.0, "turned to look from below, at the board: {:?}", h.app.cam.back());
+        let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(said, tr!("ui.pcb_link.auto_off_after_send"));
+        let status = h.call("electronics.execute", json!({"command": "link.status"}));
+        assert_eq!(status["result"]["auto"], false, "{status}");
+    }
+
+    /// The stale notice doesn't wait for the usage statistics notice: it shows above it, and
+    /// Update all is there to press (P16).
+    #[cfg(feature = "usage-stats")]
+    #[test]
+    fn the_stale_notice_shows_above_the_usage_notice() {
+        let mut h = plate();
+        let reply = h.call("engine.execute", json!({"command": "craft.send_to", "params": {"to": "simulate", "body": "Plate"}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.frames(3);
+        crate::workspace::enter(&mut h.app, "design").unwrap();
+        h.app.usage.hosted = true;
+        h.app.usage.env_off = false;
+        h.app.usage.store.notice_ok = false;
+        h.app.preferences.usage_statistics = true;
+        h.app.run("parameters.change", json!({"name": "L", "expression": "75 mm"})).unwrap();
+        h.frames(4);
+        assert!(crate::usage_stats::notice_pending(&h.app), "the usage notice is up");
+        let shown = h.call("crafts.stale", json!({}));
+        assert_eq!(shown["result"]["usage_notice_up"], true, "{shown}");
+        assert!(shown["result"]["buttons"]["craft_stale:update_all"].is_array(), "Update all shows: {shown}");
+        let (Some(stale), Some(usage)) = (crate::scenario::rect_of("craft_stale:notice"), crate::scenario::rect_of("toast:usage_stats")) else {
+            panic!("both notices are drawn: {shown}");
+        };
+        assert!(!stale.intersects(usage), "{stale:?} clear of {usage:?}");
+    }
+
     #[test]
     fn a_part_of_two_bodies_goes_to_simulate_whole_and_manufacture_asks_which() {
         let mut h = plate();

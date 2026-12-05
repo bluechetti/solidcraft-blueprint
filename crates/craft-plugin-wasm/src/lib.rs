@@ -43,6 +43,21 @@ pub fn set_compile_cache_dir(dir: Option<PathBuf>) -> bool {
     }
 }
 
+/// The app's way to hand memory its allocator holds free back to the system, run after a plugin
+/// call ends and after a background compile (both can peak far above what they keep). Set it once;
+/// `false` when it was already set. Without it the memory stays with the allocator for reuse.
+pub fn set_memory_relief(relief: fn()) -> bool {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        native::set_memory_relief(relief)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = relief;
+        false
+    }
+}
+
 /// Synchronously warm every execution configuration of a component. Returns true for an
 /// existing cache hit, false when code was written. Runs no guest code.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

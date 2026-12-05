@@ -53,14 +53,26 @@ fn closed(app: &SolveApp, now: &[Craft]) -> bool {
     !now.is_empty() && now.iter().all(|craft| app.craft_workspaces.stale_closed.contains(craft))
 }
 
-/// The usage statistics notice is up: the stale notice waits for it.
+/// Where the usage statistics notice is while it is up: the stale notice goes above it, so
+/// neither waits for the other (the usage notice keeps its own OK, P16).
 #[cfg(feature = "usage-stats")]
-fn usage_notice(app: &SolveApp) -> bool {
+fn usage_notice(app: &SolveApp, ctx: &egui::Context) -> Option<egui::Rect> {
+    crate::usage_stats::notice_rect(app, ctx)
+}
+
+#[cfg(not(feature = "usage-stats"))]
+fn usage_notice(_app: &SolveApp, _ctx: &egui::Context) -> Option<egui::Rect> {
+    None
+}
+
+/// The usage statistics notice is up (the stale notice shows above it).
+#[cfg(feature = "usage-stats")]
+fn usage_notice_up(app: &SolveApp) -> bool {
     crate::usage_stats::notice_pending(app)
 }
 
 #[cfg(not(feature = "usage-stats"))]
-fn usage_notice(_app: &SolveApp) -> bool {
+fn usage_notice_up(_app: &SolveApp) -> bool {
     false
 }
 
@@ -132,7 +144,7 @@ pub(crate) fn show_notice(app: &mut SolveApp, ui: &egui::Ui) {
     if app.sketch_notices.has_for(app.session.uid, window) || app.session.active_sketch.is_some() {
         return;
     }
-    if usage_notice(app) || closed(app, &stale(app)) {
+    if closed(app, &stale(app)) {
         return;
     }
     let Some(text) = notice_text(app) else { return };
@@ -147,7 +159,12 @@ pub(crate) fn show_notice(app: &mut SolveApp, ui: &egui::Ui) {
     if size.y <= 0.0 {
         return;
     }
-    let band = egui::Rect::from_min_max(egui::pos2(free.left(), free.bottom() - size.y), free.max);
+    let mut band = egui::Rect::from_min_max(egui::pos2(free.left(), free.bottom() - size.y), free.max);
+    if let Some(usage) = usage_notice(app, ui.ctx())
+        && usage.intersects(band)
+    {
+        band = band.translate(egui::vec2(0.0, usage.top() - t.space_8 - band.bottom()));
+    }
     let id = egui::Id::unique("craft_stale_notice");
     let Some(shown) = crate::ui_kit::toast::inline_notice_closable(ui, band, id, &text, action, crate::ui_kit::toast::InlineMark::Warning) else { return };
     crate::scenario::publish_rect("craft_stale:notice", shown.rect);
@@ -180,7 +197,7 @@ pub(crate) fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde
         "stale": stale,
         "notice": notice_text(app),
         "closed": closed(app, &now),
-        "waits_for_usage_notice": usage_notice(app),
+        "usage_notice_up": usage_notice_up(app),
         "buttons": at.collect::<serde_json::Map<_, _>>(),
     }))
 }

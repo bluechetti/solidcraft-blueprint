@@ -265,6 +265,9 @@
         <RegistryValue Root="HKMU" Key="Software\SolidCraft" Name="CliOnPath" Value="user" Type="string" KeyPath="yes" />
         <Environment Id="SolidcraftUserPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="no" Permanent="no" />
       </Component>
+      <!-- Manufacture's posts and machines, in assets\ beside solidcraft.exe (CamCraft's data
+           lookup, crafts/camcraft/crates/post/src/data_dir.rs). -->
+      <Files Include="$(var.BinDir)\assets\**" Subdirectory="assets" />
       <!-- Several unversioned files: an explicit GUID (WIX0367). -->
       <Component Id="SolidcraftLicences" Guid="CDEDEE8D-4BE9-4872-A2EA-EE623A6C7E91">
         <File Id="LicenseMit" Source="$(var.BinDir)\LICENSE-MIT" KeyPath="yes" />

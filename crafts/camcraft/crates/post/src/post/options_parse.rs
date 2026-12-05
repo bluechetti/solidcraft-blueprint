@@ -54,6 +54,32 @@ var __cam_decl_opt_json = (function() {
 ///
 /// Scripts without `declaredOptions` return an empty vector.
 pub fn declared_options(cps: &str) -> Result<Vec<DeclaredOption>, PostError> {
+    // Reading them runs the whole script, a few hundred ms for a large post: the Post dialog asks
+    // at every open, and Post asks again. A script's options depend on its text alone, so each
+    // text's are kept (a few posts per session; an edited file is new text).
+    static SEEN: std::sync::Mutex<Vec<(u64, std::sync::Arc<str>, Vec<DeclaredOption>)>> = std::sync::Mutex::new(Vec::new());
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        cps.hash(&mut h);
+        h.finish()
+    };
+    if let Ok(seen) = SEEN.lock()
+        && let Some((_, _, schema)) = seen.iter().find(|(k, text, _)| *k == key && text.as_ref() == cps)
+    {
+        return Ok(schema.clone());
+    }
+    let schema = read_declared_options(cps)?;
+    if let Ok(mut seen) = SEEN.lock() {
+        if seen.len() >= 16 {
+            seen.remove(0);
+        }
+        seen.push((key, std::sync::Arc::from(cps), schema.clone()));
+    }
+    Ok(schema)
+}
+
+fn read_declared_options(cps: &str) -> Result<Vec<DeclaredOption>, PostError> {
     let mut script = Script::load(cps)?;
     script.eval_src(EXTRACT_DECLARED_JS)?;
     let Some(raw) = script.string_global("__cam_decl_opt_json")? else {

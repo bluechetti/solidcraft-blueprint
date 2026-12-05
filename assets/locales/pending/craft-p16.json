@@ -1,0 +1,6 @@
+{
+  "en": {
+    "ui.pcb_link.auto_off_after_send": "Update automatically is off now that the board is in Design: update it from Electronics when the face changes.",
+    "ui.craft_start.picking": "Opening {workspace} for {body}…"
+  }
+}

@@ -94,6 +94,17 @@ fn the_macos_bundle_resources_are_found() {
     assert_eq!(resolve("posts", Some(&exe), None, dirs(&[want])), Ok(p(want)));
 }
 
+/// An exe in an FHS `bin` reads `<prefix>/lib/<exe name>/assets` (SolidCraft's Linux packages),
+/// and still `bin/assets` first; never `/usr/assets`.
+#[test]
+fn an_fhs_install_finds_its_lib_assets() {
+    let exe = p("/usr/bin/solidcraft");
+    let got = candidates("posts", Some(&exe), None, &|_| false);
+    assert_eq!(got, vec![p("/usr/bin/assets/posts"), p("/usr/lib/solidcraft/assets/posts")]);
+    let want = "/usr/lib/solidcraft/assets/posts";
+    assert_eq!(resolve("posts", Some(&exe), None, dirs(&[want, "/usr/assets/posts"])), Ok(p(want)));
+}
+
 /// Done means (#2282): a test pins the error for a missing directory.
 #[test]
 fn a_missing_directory_is_a_named_error_not_a_crash() {

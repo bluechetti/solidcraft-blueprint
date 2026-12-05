@@ -79,6 +79,14 @@ mkdir -p "$STAGE/usr/lib/solidcraft/bundled-plugins"
 if ! (cd "$ROOT" && cargo xtask bundle-plugins --into "$STAGE/usr/lib/solidcraft/bundled-plugins"); then
   echo "::warning::NO BUNDLED PLUGINS in the Linux packages: cargo xtask bundle-plugins failed (is the wasm32-unknown-unknown target installed?). They cannot open Fusion, Inventor, SolidWorks or FreeCAD files." >&2
 fi
+# Manufacture's posts and machines, where CamCraft looks for them beside an exe in `bin`
+# (crafts/camcraft/crates/post/src/data_dir.rs: <prefix>/lib/<exe>/assets). Without them Post fails.
+mkdir -p "$STAGE/usr/lib/solidcraft/assets"
+for kind in posts machines; do
+  cp -R "$ROOT/crafts/camcraft/assets/$kind" "$STAGE/usr/lib/solidcraft/assets/$kind"
+done
+test -s "$STAGE/usr/lib/solidcraft/assets/posts/fanuc.cps"
+test -d "$STAGE/usr/lib/solidcraft/assets/machines"
 install -Dm644 "$ROOT/assets/platforms/linux/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 # solidcraft:// links: a hidden entry of their own, so the visible one opens files as it always has.
 install -Dm644 "$ROOT/assets/platforms/linux/$APP_ID.workshop-links.desktop" "$STAGE/usr/share/applications/$APP_ID.workshop-links.desktop"
