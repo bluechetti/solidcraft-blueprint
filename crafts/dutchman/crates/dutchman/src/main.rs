@@ -423,6 +423,7 @@ fn quiet_when_stdout_closes() {
         if is_closed_stdout(message) {
             share_scratch::exit(READER_CLOSED);
         }
+        eprintln!("{}", dutchman::identity::header(&serde_json::Value::Null));
         report(info);
     }));
 }
@@ -533,7 +534,8 @@ fn run_cli() -> ExitCode {
                 eprintln!("Install the Dutchman desktop app, then try again.");
                 return ExitCode::FAILURE;
             };
-            match std::process::Command::new(program)
+            // visible: Open the app, file, folder or installer requested by the user.
+            match dutchman_launcher::visible_command(program)
                 .arg("from-solidcraft")
                 .arg(file)
                 .spawn()
@@ -1028,7 +1030,10 @@ fn run_cli() -> ExitCode {
                 Ok(anon) => anon,
                 Err(code) => return code,
             };
-            if input.is_dir() || batch::extension_of(&input) == "zip" {
+            if input.is_dir()
+                || (batch::extension_of(&input) == "zip"
+                    && !dutchman_core::module::zip_is_board(&input))
+            {
                 let out_dir = explicit.unwrap_or_else(|| batch::default_output(&default_input));
                 let settings = match batch::Settings::isolated() {
                     Ok(settings) => settings,
@@ -1043,6 +1048,7 @@ fn run_cli() -> ExitCode {
                         batch::plan(std::slice::from_ref(&input), &out_dir).description
                     );
                 }
+                activity_next_to(log.as_deref(), &out_dir);
                 let report = match batch::convert_all(
                     std::slice::from_ref(&input),
                     &out_dir,
@@ -1242,6 +1248,7 @@ fn run_cli() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            activity_next_to(log.as_deref(), &out_dir);
             let progress = dutchman::progress::StderrProgress::new(quiet, json, verbose);
             let report = match batch::convert_all_with_progress(
                 &inputs,
@@ -2006,6 +2013,14 @@ fn memory_refusal(report: &Value) -> bool {
         .is_some_and(|message| message.starts_with("this conversion needs about "))
 }
 
+/// Puts a folder run's activity log, when it is recorded, next to its `dutchman.log`.
+fn activity_next_to(log: Option<&std::path::Path>, out_dir: &std::path::Path) {
+    let folder = log.map_or(out_dir, |log| {
+        log.parent().unwrap_or(std::path::Path::new(""))
+    });
+    dutchman_core::activity::set_default(folder.join(dutchman_core::activity::FILE_NAME));
+}
+
 fn print_json(value: &Value) {
     println!("{value}");
 }
@@ -2270,7 +2285,9 @@ mod output_tests {
             if command != "convert" {
                 args.extend(["--out-dir", "out"]);
             }
-            for version in ["0.18.2", "0.25.1", "0.50.0", "0.53.2", "0.54.1"] {
+            for version in [
+                "0.18.2", "0.25.1", "0.50.0", "0.53.2", "0.54.1", "0.55.0", "0.56.0",
+            ] {
                 let mut valid = args.clone();
                 valid.extend(["--solidcraft-version", version, "--no-verify"]);
                 let cli = Cli::try_parse_from(valid).unwrap();
