@@ -55,7 +55,12 @@ dutchman sync out/ --watch
 This keeps running, like [`dutchman watch`](command-line.md#watch-a-folder). Every `--interval`
 seconds (default 5) it looks at each record's source; a source that was saved is converted again
 once its size and modified time have stayed the same for `--settle` seconds (default 10), so a
-save in progress is not converted half written. Stop it with Ctrl+C.
+save in progress is not converted half written. Files with future modification times (for
+example, from a network folder with a different clock) settle after the same observation
+period. Stop it with Ctrl+C.
+
+Unreadable link records are reported as failures in Sync too, using the record path when
+the design cannot be identified. Convert the source again to replace an unreadable record.
 
 For scripts, `--json` prints one `dutchman.sync-event/1` object per line, as
 `dutchman watch --json` does:
@@ -78,7 +83,8 @@ other files it read (local imports, `package.json`, `tsconfig.json`, lock files,
 follow-build mode the saved `circuit.json`) as `source_inputs`. Dutchman records them in the link
 record, as `source.inputs`: paths relative to the project root (the nearest folder above the
 board with a `package.json`) with their SHA-256, and how many folders above the board that root
-is, so the record still works when the source and output folders move together.
+is, so the record still works when the source and output folders move together. The root is found from the chosen file itself, so it is the same
+wherever the output folder is, including a folder below the board such as `out/`.
 
 A design with recorded inputs counts as **changed** when the file you chose, or any recorded
 input, has other bytes. An input that is gone counts as changed too, never as unchanged. The app

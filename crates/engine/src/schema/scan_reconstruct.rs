@@ -665,12 +665,20 @@ pub struct ScanToCadParams {
     /// Rounds of Reconstruct the Rest after the proposed steps, 0 to 20 (0: none). Default: 6.
     #[serde(default)]
     pub rest: Option<u64>,
-    /// Whether a part the route builds badly (under the plan's target share of the scan within
-    /// the tolerance of the model, or nothing built) is also wrapped (Wrap Scan), and the wrap
+    /// Whether a part the route builds badly (the scan and the model not each within the
+    /// tolerance of the other over the plan's target share, a place a feature wide off, or
+    /// nothing built) is also wrapped (Wrap Scan), and the wrap
     /// kept in the route's place when it holds clearly more of the scan. Default: true. False
     /// keeps the route's own model, whatever it holds: features to edit, not a freeform body.
     #[serde(default)]
     pub second_try: Option<bool>,
+    /// The kind of model wanted: editable (the route's features, whatever they hold of the scan:
+    /// as `second_try: false`) | exact (the closest copy: the scan is wrapped as well, and the
+    /// wrap kept unless the features hold as much; the other stays hidden beside it) | best (the
+    /// features where they hold the scan as the plan asks, else as `second_try` says). Default:
+    /// the plan's (`scan.plan {want}`), else best.
+    #[serde(default)]
+    pub want: Option<String>,
 }
 
 /// One step Scan to CAD ran: the command, whether it is in the design, and for a build step its
@@ -683,7 +691,7 @@ pub struct ScanToCadStep {
     pub verdict: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explained: Option<f64>,
-    /// Why it was not kept: the step's error, or "worse" (taken back).
+    /// Why it was not kept: the step's error, "worse" or "changed nothing" (taken back).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
@@ -717,9 +725,9 @@ pub struct ScanSecondTry {
     /// `wrap` (the wrap is in the design, the route's features taken out) or `route` (the
     /// route's model is, the wrap taken back).
     pub kept: String,
-    /// The share of the scan within the tolerance of the route's model (0 when it built none),
-    /// and the least of the two shares, scan to wrap and wrap to scan, for the wrap (absent when
-    /// the wrap was refused).
+    /// What each holds: the least of the two shares within the tolerance, the scan of the model
+    /// and the model of the scan (the route's 0 when it built none; the wrap's absent when the
+    /// wrap was refused).
     pub route: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wrap: Option<f64>,
@@ -888,10 +896,20 @@ pub struct ScanFitSample {
     /// the scan does not have (a face the scanner did not see counts too).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub added: Option<f64>,
+    /// The share of the body's surface within the scan's tolerance of the scan: with `within`, the
+    /// agreement of the two at one tolerance, read both ways.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_on: Option<f64>,
     /// Root mean square distance over the scan within reach of the body (mm), by area.
     pub rms: f64,
     /// The places on the scan read.
     pub points: usize,
+    /// The body's volume (mm³, absent for a body that encloses none) and how many faces it has:
+    /// what tells a step that changed the body from one that left it as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub faces: Option<usize>,
 }
 
 /// How a Reconstruct step changed the fit of the body it builds to the scan.
@@ -904,7 +922,11 @@ pub struct ScanStepFit {
     pub after: ScanFitSample,
     /// first (the step made the body), better, same or worse.
     pub verdict: String,
-    /// What to do about a step that made the fit worse.
+    /// Whether the step changed the body at all (its volume or its faces); absent when the step
+    /// made it or that cannot be told. A step that reads `same` and changed nothing built nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    /// What to do about a step that made the fit worse, or changed nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }

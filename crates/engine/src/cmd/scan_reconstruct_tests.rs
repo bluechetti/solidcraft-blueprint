@@ -2757,6 +2757,53 @@ fn scan_to_cad_wraps_a_part_its_route_builds_badly_unless_told_not_to() {
     assert!(s.execute("scan.to_cad", &json!({"second_try": "yes"})).is_err_and(|e| e.to_string().contains("`second_try`")));
 }
 
+/// The kind of model wanted, on a part the route builds well (a block with a boss): asked for
+/// nothing, or for features to edit, Scan to CAD keeps the route's model and wraps nothing; asked
+/// for the closest copy (`want: exact`, here or kept in the plan) the scan is wrapped as well,
+/// whatever the route holds, and the one that holds more is shown with the other hidden beside
+/// it, `second_try` saying which. Exact with `second_try` false is refused, as is a kind there is not.
+#[test]
+fn scan_to_cad_builds_the_kind_of_model_asked_for_or_the_plans() {
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Part"}));
+    run(&mut part, "solid.cylinder", json!({"radius": 8, "height": 6, "center": [30, 20, 10], "operation": "join", "targets": ["Part"]}));
+    let (mut s, scan) = scanned(&part, "Part", 1, "to-cad-want");
+    let route_body = format!("{scan} Reconstructed");
+    let wrapped = |r: &Value| r["steps"].as_array().unwrap().iter().any(|st| st["command"] == "scan.wrap_scan");
+
+    for params in [json!({"clean": false}), json!({"clean": false, "want": "best"}), json!({"clean": false, "want": "editable"})] {
+        let done = run(&mut s, "scan.to_cad", params.clone());
+        assert!(!wrapped(&done) && done.get("second_try").is_none() && done["solid"] == json!(route_body), "{params}: {done}");
+        assert_eq!(done["verdict"]["verdict"], "met", "{params}: {done}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+
+    let exact = run(&mut s, "scan.to_cad", json!({"clean": false, "want": "exact"}));
+    let second = &exact["second_try"];
+    assert!(wrapped(&exact) && second["route_body"] == json!(route_body), "{exact}");
+    let (route, wrap) = (second["route"].as_f64().unwrap(), second["wrap"].as_f64().unwrap());
+    let wrap_body = second["wrap_body"].as_str().expect("the wrap is kept, shown or hidden").to_owned();
+    assert_eq!(second["kept"], if wrap >= route { "wrap" } else { "route" }, "the one that holds more: {exact}");
+    let shown = if wrap >= route { &wrap_body } else { &route_body };
+    let hidden = if wrap >= route { &route_body } else { &wrap_body };
+    assert!(exact["solid"] == json!(shown) && s.body_visible(shown) && !s.body_visible(hidden), "{exact}");
+    run(&mut s, "edit.undo", json!({}));
+
+    // Kept in the plan, it is what Scan to CAD builds when it is not told; told, it builds that.
+    let plan = run(&mut s, "scan.plan", json!({"want": "exact"}));
+    assert!(plan["want"] == "exact" && plan["changed"] == true, "{plan}");
+    assert!(wrapped(&run(&mut s, "scan.to_cad", json!({"clean": false}))));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!wrapped(&run(&mut s, "scan.to_cad", json!({"clean": false, "want": "editable"}))));
+    run(&mut s, "edit.undo", json!({}));
+    let plan = run(&mut s, "scan.plan", json!({"want": "best"}));
+    assert!(plan.get("want").is_none() && plan["changed"] == true, "{plan}");
+
+    assert!(s.execute("scan.to_cad", &json!({"want": "exact", "second_try": false})).is_err_and(|e| e.to_string().contains("give one")));
+    assert!(s.execute("scan.to_cad", &json!({"want": "pretty"})).is_err_and(|e| e.to_string().contains("`want`")));
+    assert!(s.execute("scan.plan", &json!({"want": "pretty"})).is_err_and(|e| e.to_string().contains("`want`")));
+}
+
 // Measurements on real scans. Each prints and asserts nothing, is `#[ignore]`d, and needs the
 // scans folder of `cargo xtask scan-jobs` in `SOLIDCRAFT_SCANS`:
 // `SOLIDCRAFT_SCANS=DIR cargo test -p solidcraft-engine --lib <name> -- --ignored --nocapture`.
@@ -3002,7 +3049,7 @@ fn the_corpus_blocks_steps_and_what_each_leaves_past_the_scan() {
         "size {}; tolerance kept for the scan: {:?}; read at {tolerance} mm; pieces found past {} mm",
         inserted["size"],
         s.doc.scan_tolerances.get(&scan),
-        super::super::step_fit::limit(tolerance)
+        solidcraft_scan::budget::Budget::new(tolerance).explained()
     );
     let read = run(&mut s, "scan.reconstruct", json!({}));
     println!("find all: tolerance {:?}, noise {:?}, in_shapes {}", read["tolerance"], read["noise"], read["in_shapes"]);
@@ -3214,24 +3261,42 @@ fn cut_back_it_leaves_a_boss_that_stands_on_the_face() {
     assert!(refused.contains("unexplained"), "{refused}");
 }
 
-/// A slab thinner than the rounds can see is left, and this holds that it is: at a tolerance of
-/// 0.2 mm a piece is what lies more than 1 mm (five tolerances) from the body, so a body 0.6 mm
-/// too tall has no piece, the rounds end with "the body explains the scan", and the 0.6 mm stays
-/// though the verdict counts it out at 0.2 mm. Open in the scan audit (rank 6, its second cause):
-/// when the rounds find pieces at the tolerance the verdict judges at, this test changes.
+/// A slab thinner than five tolerances is seen by the rest rounds and cut back: at a tolerance of
+/// 0.2 mm a body 0.3, 0.6 or 1.0 mm too tall has its top face as a piece (beyond the tolerance
+/// the verdict judges at, over a patch a feature wide), the rounds cut it back to the scan, and
+/// a second run finds nothing left. The same block built right has no piece: the scan's noise
+/// (0.02 mm) and the rounds of its edges are not features. (Scan audit, rank 6, its second
+/// cause: a piece used to be what lay more than five tolerances off, so 0.6 mm stayed.)
 #[test]
-fn a_slab_under_five_tolerances_is_not_seen_by_the_rest_rounds() {
+fn a_slab_under_five_tolerances_is_seen_by_the_rest_rounds_and_cut_back() {
+    for over in [0.3, 0.6, 1.0] {
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Part"}));
+        let (mut s, scan) = scanned_with_noise(&part, "Part", 0.02, &format!("slab-thin-{over}"));
+        run(&mut s, "scan.tolerance", json!({"tolerance": 0.2}));
+        run(&mut s, "scan.find_all", json!({}));
+        let built = format!("{scan} Reconstructed");
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20.0 + over, "body_name": built}));
+        let pieces = run(&mut s, "scan.select", json!({"body": scan, "unexplained": {"body": built}}));
+        assert_eq!(pieces["pieces"][0]["side"], "extra", "{over}: {pieces}");
+        assert!((pieces["pieces"][0]["area"].as_f64().unwrap() - 2400.0).abs() < 240.0, "the top face, {over}: {pieces}");
+        run(&mut s, "scan.select", json!({"body": scan, "none": true}));
+        let rest = run(&mut s, "scan.reconstruct_rest", json!({}));
+        assert!(rest["kept"].as_u64().unwrap() >= 1, "{over}: {rest}");
+        let v = volume(&s, &built);
+        assert!((v - 48_000.0).abs() < 2400.0 * 0.2, "{over}: {v} mm³ against the part's 48,000: {rest}");
+        let again = run(&mut s, "scan.reconstruct_rest", json!({}));
+        assert_eq!((again["kept"].as_u64(), again["stop"].as_str()), (Some(0), Some("the body explains the scan")), "{over}: {again}");
+    }
+    // The block built right: nothing is unexplained.
     let mut part = Session::default();
     run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Part"}));
-    let (mut s, scan) = scanned_with_noise(&part, "Part", 0.02, "slab-thin");
+    let (mut s, scan) = scanned_with_noise(&part, "Part", 0.02, "slab-none");
     run(&mut s, "scan.tolerance", json!({"tolerance": 0.2}));
-    run(&mut s, "scan.find_all", json!({}));
     let built = format!("{scan} Reconstructed");
-    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20.6, "body_name": built}));
-    let rest = run(&mut s, "scan.reconstruct_rest", json!({}));
-    assert_eq!(rest["kept"], 0, "{rest}");
-    assert_eq!(rest["stop"], "the body explains the scan", "{rest}");
-    assert!((volume(&s, &built) - 60.0 * 40.0 * 20.6).abs() < 1.0);
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": built}));
+    let pieces = run(&mut s, "scan.select", json!({"body": scan, "unexplained": {"body": built}}));
+    assert_eq!(pieces["pieces"].as_array().map(Vec::len), Some(0), "{pieces}");
 }
 
 /// What Stack It holds a slab's outline against the scan's slices by is the outline's exact box:
