@@ -4,7 +4,7 @@
 //! Each copper layer, the top and bottom solder mask, paste and silkscreen, and the
 //! Board Outline get one Gerber file in millimeters with nanometer resolution (format 4.6).
 //! Plated holes (vias and through-hole pads) go in one Excellon file. Circular non-plated
-//! footprint holes, when present, go in a separate non-plated Excellon file. Each drill file
+//! footprint holes and non-plated slots, when present, go in a separate non-plated Excellon file. Each drill file
 //! names its content in XNC standard-comment file attributes (`Plated,1,N,PTH` or
 //! `NonPlated,1,N,NPTH` over all N copper layers). A drill chart lists every tool of those
 //! files with its hole count, from the same hole census. An outline view gives the closed
@@ -14,7 +14,10 @@
 //! Openings use the pad exporter without process expansion: mask includes pads on the outer
 //! copper layer, while paste excludes through-hole pads. Rounded pad macros use circular
 //! primitives; exceptional snapped contours and obround strokes retain their existing fallbacks.
-//! Vias receive no automatic mask opening; authored mask artwork can still open them.
+//! Vias receive no automatic mask opening unless their stated protection opens that face (open
+//! vias and the uncovered face of a one-sided tent), at the via pad diameter; authored mask
+//! artwork can still open any via. A via protection schedule lists every via with a stated
+//! protection beside the drill files; see [`via_schedule`].
 //! Mounting-side pads follow the placement side; silkscreen follows the top or bottom legend.
 //! X2 aperture functions describe the emitted features without changing their geometry.
 //! Copper object attributes describe intended nets and component pins.
@@ -26,6 +29,8 @@ mod drill_chart;
 mod object_attributes;
 mod outline_view;
 mod pours;
+mod via_schedule;
+pub(super) use pours::check_island as check_pour_island;
 
 pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};
@@ -827,7 +832,8 @@ impl BoardView<'_> {
     /// Refuses circular copper before generating any output files. Copper zones are written from
     /// the current fill DRC uses; a removed, pending or failed fill, or a zone left without fill
     /// because its net is unavailable, is refused before any output file is generated.
-    /// Outputs include an independent non-plated drill file only when the board has such holes.
+    /// Outputs include an independent non-plated drill file only when the board has circular
+    /// non-plated holes or non-plated slots.
     /// Returns an error if a plated or non-plated drill diameter rounds to zero at the output resolution.
     /// Sanitized layer names are disambiguated against all outputs, preserving fixed file names.
     /// X2 attributes describe pad, track and via functions and intended copper membership.
@@ -1005,6 +1011,11 @@ impl BoardView<'_> {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
+            for via in self.vias() {
+                if self.via_protection(via).is_some_and(|protection| protection.opens_mask(surface == Side::Back)) {
+                    gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::Material));
+                }
+            }
             for footprint in board.footprints() {
                 let Some(definition) = board.definition_for(footprint) else { continue };
                 let mounting = (surface == Side::Back) == footprint.bottom;
@@ -1031,6 +1042,10 @@ impl BoardView<'_> {
                 let inherited = || layer.filter(|_| !pad.through_hole).and_then(|layer| pad.aperture_copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, true).unwrap_or_else(inherited) {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
+                }
+                // A windowed stencil flashes each separate opening; its single aperture is empty.
+                for land in pad.paste_openings(surface) {
+                    gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);
@@ -1095,6 +1110,9 @@ impl BoardView<'_> {
                 if let Some(contents) = machining_schedule(frame, self.machined_recesses_for(Some(plated))) {
                     files.push(Output { name: format!("{base}{suffix}"), contents });
                 }
+            }
+            if let Some(contents) = via_schedule::schedule(self, frame)? {
+                files.push(Output { name: format!("{base}{}", via_schedule::SUFFIX), contents });
             }
         }
         if selection.assembly_layers() {

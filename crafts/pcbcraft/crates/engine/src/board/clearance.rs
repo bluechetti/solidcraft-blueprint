@@ -7,8 +7,8 @@ use super::{
     pad_groups::{DirectPadTies, allows_direct_pad_tie},
     pair_index::{PairStep, PairWalk},
     post_machining::NpthStack,
-    track::{Copper, Land, Via, islands, lands, with_logical_pad_contacts},
-    view::{BoardTarget, BoardView},
+    track::{Copper, Land, Via, islands, lands, lands_from_footprints, with_logical_pad_contacts},
+    view::{BoardTarget, BoardView, FootprintView},
 };
 use crate::{CommandError, Project, Session, schematic::Point};
 use std::{
@@ -268,6 +268,7 @@ impl Session {
         ClearanceQuery::from_geometry(
             &super::work::Source {
                 fill_authority: snapshot.fill_authority(),
+                fill_slot_stamp: None,
                 snapshot,
                 session: self.clearance_identity.clone(),
                 target,
@@ -282,7 +283,7 @@ impl Session {
 
 impl ClearanceQuery {
     /// Resolve policy over prepared contacts, preserving the source's session and board authority.
-    fn from_geometry(source: &super::work::Source, geometry: Arc<BoardGeometry>) -> Result<Self, CommandError> {
+    pub(super) fn from_geometry(source: &super::work::Source, geometry: Arc<BoardGeometry>) -> Result<Self, CommandError> {
         let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable".into()))?;
         let rules = source.effective.clone();
         let copper_layers = view.layers().into_iter().filter(|l| l.purpose == super::setup::LayerPurpose::Copper).map(|l| l.id).collect();
@@ -319,6 +320,7 @@ impl ClearanceQuery {
         let source = super::work::Source {
             snapshot: self.authority.snapshot.clone(),
             fill_authority: self.authority.fill_authority.clone(),
+            fill_slot_stamp: None,
             session: self.authority.session.clone(),
             target: self.authority.target,
             opening: self.authority.opening,
@@ -881,31 +883,62 @@ impl BoardGeometry {
         self.index.get().cloned().unwrap_or(index)
     }
     /// Resolve supported contours and the complete intended membership of every routed island.
-    /// Keep legacy clearance islands separate from direct-pad contact traversal used for shorts.
     pub(crate) fn new(view: BoardView<'_>) -> Self {
+        Self::from_linear_lands(view, || lands(view))
+    }
+
+    /// Keep legacy clearance islands separate from direct-pad contact traversal used for shorts.
+    fn from_linear_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Self {
         #[cfg(test)]
         assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
-        let lands = lands(view);
+        let lands = load_lands();
         let (copper, members) = islands(&lands, view.tracks(), view.vias());
         Self::from_islands(view, lands, copper, members)
     }
 
     /// Prepare arcs once and retain the existing projection for boards containing straight copper.
     pub(super) fn try_with_arcs(view: BoardView<'_>) -> Result<Self, String> {
-        if view.arc_tracks().is_empty()
-            && !view.project().board.definitions.values().any(|definition| definition.pads.iter().any(|pad| pad.has_analytic_lands()))
-        {
+        if Self::uses_linear_projection(view) {
             return Ok(Self::new(view));
         }
         Self::try_with_physical_islands(view).map(|(geometry, _, _)| geometry)
     }
 
+    /// Keep the legacy straight-copper island semantics, but require the same post-machining
+    /// and material preflight on both paths. Observe each canonical placed footprint during
+    /// land projection without replacing the lands or suppressing its artwork errors.
+    pub(super) fn try_with_validated_lands<'a>(view: BoardView<'a>, observe: impl FnMut(&FootprintView<'a>)) -> Result<Self, String> {
+        let load_lands = || lands_from_footprints(view.footprints().inspect(observe));
+        if Self::uses_linear_projection(view) {
+            let lands = Self::load_validated_lands(view, load_lands)?;
+            return Ok(Self::from_linear_lands(view, || lands));
+        }
+        Self::physical_islands_from_lands(view, load_lands).map(|(geometry, _, _)| geometry)
+    }
+
+    /// Use the original straight-copper projection unless curved copper or authored analytic pad lands require the physical path.
+    fn uses_linear_projection(view: BoardView<'_>) -> bool {
+        view.arc_tracks().is_empty()
+            && !view.project().board.definitions.values().any(|definition| definition.pads.iter().any(|pad| pad.has_analytic_lands()))
+    }
+
     /// Return shared clearance contours plus their original routed islands for fill to merge.
     /// Copper indices address the unmerged members, while `Self::members` includes pad contacts.
     pub(super) fn try_with_physical_islands(view: BoardView<'_>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+        Self::physical_islands_from_lands(view, || lands(view))
+    }
+
+    /// Reject unsupported machining and unresolved material before proving copper contacts.
+    fn load_validated_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<Vec<Land>, String> {
         view.require_post_machining_support()?;
-        let lands = lands(view);
+        let lands = load_lands();
         lands.iter().try_for_each(Land::validate_material)?;
+        Ok(lands)
+    }
+
+    /// Keep the checked land projection and prepared arc contours together with their physical islands.
+    fn physical_islands_from_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+        let lands = Self::load_validated_lands(view, load_lands)?;
         let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
         let arcs = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
         let (copper, members) =
@@ -930,6 +963,13 @@ impl BoardGeometry {
 
     pub(super) fn is_tie_bridge(&self, node: usize) -> bool {
         self.items.get(node).is_some_and(|item| self.tie_clearance.bridges.contains_key(&item.name))
+    }
+
+    /// Whether this membership owns a pad in a geometrically proven placed tie.
+    /// This captures direct pad ties with no bridge artwork too. Each validated
+    /// bridge's member nets come from the same pad map, not the logical islands.
+    pub(super) fn participates_in_net_tie(&self, membership: usize) -> bool {
+        self.tie_clearance.pads.values().any(|&(_, net)| net == Some(membership))
     }
 
     /// Enumerate exact unauthorized bridge contacts independently of requested spacing.
@@ -1217,6 +1257,26 @@ impl BoardGeometry {
             None
         })
     }
+    /// Free at most `budget` objects, lands, islands or net-tie entries, returning the unused
+    /// budget, for a job that owns the geometry after its last query. What stays for the final
+    /// drop is one allocation per emptied list and the lazily built query index, which holds one
+    /// group per copper layer plus the spanning group.
+    pub(in crate::board) fn release(&mut self, mut budget: usize) -> usize {
+        while budget > 0 && (self.items.pop().is_some() || self.lands.pop().is_some() || self.members.pop().is_some()) {
+            budget -= 1;
+        }
+        if let Some(ties) = Arc::get_mut(&mut self.tie_clearance) {
+            while budget > 0
+                && (ties.pads.pop_first().is_some()
+                    || ties.bridges.pop_first().is_some()
+                    || ties.resolved_routes.pop_first().is_some()
+                    || ties.resolved_pads.pop_first().is_some())
+            {
+                budget -= 1;
+            }
+        }
+        budget
+    }
     /// Bound every pair search by the largest authored pad request or supplied class rule.
     fn local_clearance_floor(&self, requested: i64) -> i64 {
         self.items.iter().map(|item| item.local_clearance_nm).fold(requested, i64::max)
@@ -1267,6 +1327,12 @@ impl BoardGeometry {
             }
         })
     }
+    /// Items whose bounds lie within `clearance_nm` of `bounds` on any of `layers`, in source
+    /// order, from the shared lazily built index. Callers apply their own exact predicate.
+    pub(super) fn candidates_near(&self, bounds: [f64; 4], clearance_nm: f64, layers: &[Uuid]) -> Vec<usize> {
+        self.index().candidates(bounds, clearance_nm, layers)
+    }
+
     /// Inspect only the local mechanical neighbors of an already resolved copper contour.
     pub(super) fn mechanical_violation(&self, index: usize, clearance_nm: i64) -> bool {
         let item = &self.items[index];
