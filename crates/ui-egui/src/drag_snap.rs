@@ -686,8 +686,7 @@ mod tests {
                 let painter = ui.ctx().layer_painter(egui::LayerId::background());
                 show(app, &painter, &proj);
             });
-            // Unapplied texture uploads panic when dropped: a failed assertion below would then
-            // abort the test (SIGABRT) instead of reporting what failed.
+            // Nothing is painted: drop the frame's texture changes.
             out.textures_delta.clear();
             out
         };

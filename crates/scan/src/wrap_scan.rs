@@ -183,6 +183,9 @@ pub struct Coarse {
     /// fitting within the most patches (a try goes on from an earlier one's mesh, so it costs far
     /// less than the round's first).
     pub reductions: usize,
+    /// Holes of the coarse mesh closed because they were smaller than its triangles (a capped
+    /// wrap's: [`evened`]).
+    pub holes_closed: usize,
 }
 
 impl Coarse {
@@ -324,6 +327,71 @@ fn reduce_once(scan: &Scan, tree: &TriangleTree, budget: &[f64], cap: usize) -> 
 
 /// About how many patches the layout lays on a coarse mesh: three to a triangle, four to each pair
 /// laid as one quad (a little margin, as the tidy pass may pair a few triangles differently).
+/// A triangle is a sliver with an angle under this (20°), and a capped mesh is made even when
+/// this share of its triangles are.
+const SLIVER: f64 = 0.349;
+const SLIVERS: f64 = 0.25;
+/// Tries at making a capped mesh even with as many patches as it had.
+const EVEN_TRIES: usize = 4;
+/// Rounds of splitting, collapsing, flipping and relaxing in each.
+const EVEN_ROUNDS: usize = 6;
+
+/// A capped coarse mesh that is mostly slivers made fit to lay patches on, with about as many
+/// patches as it would have laid: its holes no wider than a side of its triangles (were they all alike) closed
+/// ([`even::close_small_holes`]) and its triangles made even ([`even::even`]). How many holes
+/// were closed; `None` where the mesh is left as it is.
+///
+/// A reduction cut to the most patches keeps what costs most to lose, so on a scan of many small
+/// holes and features it is rings of slivers round the holes and crumples round the features
+/// (of the own scan's 12,273 triangles 84 % touched a rim, 1,117 of its 1,219 rims had four
+/// vertices or fewer, and 47 % had an angle under 20°). Patches laid on those curl and fold, and
+/// the mesher cannot follow them. Even triangles of the same number, with the holes the
+/// triangles cannot go round closed: 66 % of that scan within the tolerance, not 58; half the
+/// patches that turn past a right angle.
+fn evened(r: &mut reduce::Reduced, under: &Under) -> Option<usize> {
+    let had = patches_laid(&r.positions, &r.triangles);
+    // Only a reduction that is mostly slivers: one of well-shaped triangles lays the scan as
+    // well as its number allows (a closed blob's, 6 to 12 % of them slivers, held 99.5 % of it
+    // and evened 99.47), and its sizes follow the scan's detail more closely than even ones do.
+    let corners = |t: &[u32; 3]| Some([*r.positions.get(t[0] as usize)?, *r.positions.get(t[1] as usize)?, *r.positions.get(t[2] as usize)?]);
+    let slivers = r.triangles.iter().filter(|t| corners(t).is_none_or(|c| smallest_angle(c) < SLIVER)).count();
+    if (slivers as f64) < SLIVERS * r.triangles.len() as f64 {
+        return None;
+    }
+    let whole: f64 = r
+        .triangles
+        .iter()
+        .filter_map(|t| Some([*r.positions.get(t[0] as usize)?, *r.positions.get(t[1] as usize)?, *r.positions.get(t[2] as usize)?]))
+        .map(|[a, b, c]| (b - a).cross(c - a).len() / 2.0)
+        .sum();
+    if r.triangles.is_empty() || !(whole > 0.0) {
+        return None;
+    }
+    // The side of the triangles were they all alike and equal-sided.
+    let side = (whole / r.triangles.len() as f64 * 4.0 / 3f64.sqrt()).sqrt();
+    let closed = crate::even::close_small_holes(&mut r.positions, &mut r.triangles, side);
+    let nearest = |p: Vec3| {
+        let (_, t) = under.tree.nearest(p)?;
+        let [a, b, c] = under.scan.corners(t as usize)?;
+        Some(((b - a).cross(c - a).normalized()?, closest_on_triangle(p, a, b, c)))
+    };
+    let project = |p: Vec3, n: Vec3| nearest(p).filter(|(m, _)| m.dot(n) >= FACING).map(|(_, q)| q);
+    let facing = |p: Vec3| nearest(p).map(|(m, _)| m);
+    let (positions, triangles) = (r.positions.clone(), r.triangles.clone());
+    let mut most = r.triangles.len();
+    for _ in 0..EVEN_TRIES {
+        (r.positions, r.triangles) = (positions.clone(), triangles.clone());
+        crate::even::even(&mut r.positions, &mut r.triangles, 0.0, most, EVEN_ROUNDS, &project, &facing);
+        let laid = patches_laid(&r.positions, &r.triangles);
+        // Within a fourteenth under what it had: near enough.
+        if laid <= had && laid * 14 >= had * 13 {
+            break;
+        }
+        most = ((most as f64) * (had as f64) * 0.97 / (laid.max(1) as f64)) as usize;
+    }
+    Some(closed)
+}
+
 fn patches_laid(positions: &[Vec3], triangles: &[[u32; 3]]) -> usize {
     let paired = pairs(positions, triangles).iter().filter(|p| p.is_some()).count();
     (3 * triangles.len()).saturating_sub(paired) + triangles.len() / 32
@@ -392,6 +460,15 @@ impl Under<'_> {
         // scan's height. A sideways move as large as the tolerance would reorder the corners and
         // places of a thin face and fold its patches.
         Some(p + facing * (q - p).dot(facing))
+    }
+}
+
+impl Under<'_> {
+    /// The normal of the scan's triangle nearest `p`.
+    fn normal(&self, p: Vec3) -> Option<Vec3> {
+        let (_, t) = self.tree.nearest(p)?;
+        let [a, b, c] = self.scan.corners(t as usize)?;
+        (b - a).cross(c - a).normalized()
     }
 }
 
@@ -1003,8 +1080,9 @@ fn refit(scan: &Scan, quads: &[([u32; 4], Vec3)], nets: &[[Vec3; 16]], sampled: 
         if round < REFIT_ROUNDS {
             data = feet(scan, &current, sampled, REFIT_REACH * tolerance);
         } else {
-            // The places are kept; the nets that fold, and those round them, are made stiffer.
-            let folded: Vec<usize> = regular_nets(&current).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
+            // The places are kept; the nets that fold or that the kernel's check would refuse, and
+            // those round them, are made stiffer.
+            let folded: Vec<usize> = sound_nets(&current).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
             if folded.is_empty() {
                 break;
             }
@@ -1024,7 +1102,7 @@ fn refit(scan: &Scan, quads: &[([u32; 4], Vec3)], nets: &[[Vec3; 16]], sampled: 
     // its sides made straight (they are shared: the nets beside them are checked again).
     let mut laid_coons = vec![false; nets.len()];
     for _ in 0..=MEND_ROUNDS {
-        let folded: Vec<usize> = regular_nets(&current).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
+        let folded: Vec<usize> = sound_nets(&current).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
         if folded.is_empty() {
             return Some(current);
         }
@@ -1049,8 +1127,33 @@ fn refit(scan: &Scan, quads: &[([u32; 4], Vec3)], nets: &[[Vec3; 16]], sampled: 
         }
         current = ids.iter().map(|id| std::array::from_fn(|k| x[id[k]])).collect();
     }
+    // A net that folds even so is laid as it was before the fit, its sides with it: the nets
+    // beside it share them and are checked again. The few that will not fit do not cost the rest
+    // their fit (two of a wrap's 30,853 folded still, and all of it was laid unfitted).
+    let mut before: Vec<usize> = Vec::new();
+    for _ in 0..UNFIT_ROUNDS {
+        let folded: Vec<usize> = sound_nets(&current).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
+        if folded.is_empty() {
+            return Some(current);
+        }
+        // The same nets as last round: they are as they were laid, and no better for it.
+        if folded == before {
+            break;
+        }
+        before.clone_from(&folded);
+        for k in folded {
+            let Some(id) = ids.get(k) else { continue };
+            for &point in id {
+                x[point] = start[point];
+            }
+        }
+        current = ids.iter().map(|id| std::array::from_fn(|k| x[id[k]])).collect();
+    }
     regular_nets(&current).iter().all(|ok| *ok).then_some(current)
 }
+
+/// Rounds of laying a net that still folds, and then those beside it that fold for it, as before the fit.
+const UNFIT_ROUNDS: usize = 12;
 
 /// Rounds of mending folded patches: their sides, then their inner points, with room to spare.
 const MEND_ROUNDS: usize = 4;
@@ -1094,6 +1197,42 @@ fn regular_nets(nets: &[[Vec3; 16]]) -> Vec<bool> {
         solidcraft_kernel::services::surface::regular_within(&surfaces, REGULAR_BUDGET).unwrap_or_else(|_| vec![true; part.len()])
     });
     answers.into_iter().flatten().collect()
+}
+
+/// Two successive steps of a net's row or column of control points double back when they lean
+/// more than this against each other (a cosine: 160°). The kernel's check refuses a net as
+/// doubling back on itself past about 170° (of a wrap's 48,480 nets the twelve it refused were
+/// the twelve past 170°, and no other); the margin is the fit's.
+const BACK: f64 = -0.94;
+/// A net's corner is flat when its two sides there lean within this of one line (a cosine: 2°,
+/// of the angle or of what is left of a straight one). The kernel's check refuses one within half
+/// a degree.
+const FLAT_CORNER: f64 = 0.99939;
+
+/// Whether a net is one the kernel's validity check takes, by the two tests a fitted net fails:
+/// no row or column of its control points doubles back ([`BACK`]), and no corner is flat
+/// ([`FLAT_CORNER`]).
+fn checks_out(net: &[Vec3; 16]) -> bool {
+    let lines = (0..4).flat_map(|k| [[4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3], [k, k + 4, k + 8, k + 12]]);
+    for line in lines {
+        let steps: Vec<Option<Vec3>> = line.windows(2).map(|w| (net[w[1]] - net[w[0]]).normalized()).collect();
+        if steps.windows(2).any(|w| matches!((w[0], w[1]), (Some(a), Some(b)) if a.dot(b) < BACK)) {
+            return false;
+        }
+    }
+    // Each corner with the control points next to it along its two sides.
+    [(0, 1, 4), (3, 2, 7), (12, 13, 8), (15, 14, 11)].into_iter().all(|(corner, along, up)| {
+        match ((net[along] - net[corner]).normalized(), (net[up] - net[corner]).normalized()) {
+            (Some(a), Some(b)) => a.dot(b).abs() < FLAT_CORNER,
+            _ => false,
+        }
+    })
+}
+
+/// Whether each net is one the fit keeps as it is: regular ([`regular_nets`]) and taken by the
+/// kernel's check ([`checks_out`]).
+fn sound_nets(nets: &[[Vec3; 16]]) -> Vec<bool> {
+    regular_nets(nets).into_iter().zip(nets).map(|(regular, net)| regular && checks_out(net)).collect()
 }
 
 /// A bicubic net (u fastest) as the record's surface: one Bézier patch on [0, 1]².
@@ -2106,6 +2245,117 @@ fn walked(triangles: &[[u32; 3]]) -> Vec<usize> {
 /// The whole scan wrapped in patches (see the module): rounds of reduce, lay, fit and measure,
 /// detail kept round the scan points the patches miss, until they meet the share or the cap.
 pub fn wrap(scan: &Scan, settings: &Settings) -> Result<Wrap, WrapError> {
+    if let Some(thin) = thinned(scan, settings) {
+        let reduced = Scan::new(&thin.positions, &thin.triangles);
+        if let Some(w) = wrap_fitted(&reduced, scan, settings, thin.wanted)? {
+            return Ok(w);
+        }
+    }
+    wrap_whole(scan, settings)
+}
+
+/// [`wrap`] of the scan as it is, never of a reduction of it ([`thinned`]): for a caller that
+/// asked [`thinned`] itself.
+pub fn wrap_whole(scan: &Scan, settings: &Settings) -> Result<Wrap, WrapError> {
+    wrap_on(scan, scan, settings, 0)
+}
+
+/// A scan reduced within the tolerance, when even that asks for far more patches than a wrap may
+/// have ([`thinned`]).
+pub struct Thinned {
+    pub positions: Vec<Vec3>,
+    pub triangles: Vec<[u32; 3]>,
+    /// About how many patches the tolerance asks for: what the layout would lay on this.
+    pub wanted: usize,
+}
+
+/// How many times the most patches a wrap may have ([`MOST_HELD`], or the settings' if more) a
+/// scan reduced within the tolerance must still ask for, for the wrap to be made of that
+/// reduction. The count is an estimate (collapses within the tolerance by their mean error, not
+/// held to it point by point: on a 4 m scan 1,420,000 patches where the held reduction said
+/// 1,090,000), so only a scan far over is taken this way; any other is wrapped as before.
+const THIN_OVER: usize = 4;
+
+/// Whether the tolerance is out of a wrap's reach on this scan, found before the wrap's own work:
+/// the scan reduced by edge collapses within the tolerance (quick: none is held against the scan
+/// point by point), when the patches that would take are over [`THIN_OVER`] times the most a wrap
+/// may have. Such a wrap is bounded by its patches, not its tolerance, and holds the scan tens or
+/// hundreds of times looser than asked: [`wrap_fitted`] reduces it from this, a few hundred
+/// thousand triangles, and not from the scan's millions, and fits its patches to the scan itself.
+/// On a 4 m scan of 8,000,000 triangles asking for 0.1 mm: 54 s for 97, 3.7 GB for 6.1, and 51 %
+/// of the scan within the tolerance for 42 % (99 % of it within 4.7 mm for 14.4 mm). `None`
+/// where the tolerance is within reach or nearly: that scan is wrapped as it always was.
+pub fn thinned(scan: &Scan, settings: &Settings) -> Option<Thinned> {
+    let tol = settings.tolerance;
+    if !(tol.is_finite() && tol > 0.0) || scan.triangle_count() == 0 {
+        return None;
+    }
+    let most = MOST_HELD.max(settings.max_patches);
+    // Under three patches a triangle, the scan itself cannot ask for that many.
+    if scan.triangle_count() < THIN_OVER * most / 3 {
+        return None;
+    }
+    let r = reduce::reduce(scan, reduce::Settings { target: 0, max_error: tol, keep_rim: true })?;
+    let wanted = patches_laid(&r.positions, &r.triangles);
+    (wanted > THIN_OVER * most).then_some(Thinned { positions: r.positions, triangles: r.triangles, wanted })
+}
+
+/// [`wrap`] with its coarse mesh reduced from `reduced`, a reduction of `scan` ([`thinned`], its
+/// small tunnels closed or not), and its patches fitted to and measured against `scan` itself.
+/// `wanted` is about how many patches the tolerance asks for ([`Thinned::wanted`]). `None` when
+/// the most patches did not bound the wrap after all: the scan is then wrapped by [`wrap`].
+pub fn wrap_fitted(reduced: &Scan, scan: &Scan, settings: &Settings, wanted: usize) -> Result<Option<Wrap>, WrapError> {
+    let w = wrap_on(reduced, scan, settings, wanted)?;
+    Ok(w.coarse.capped.then_some(w))
+}
+
+/// The wrap: its coarse mesh reduced from `scan`, its patches fitted to and measured against
+/// `fit` (the same scan, or the one `scan` was thinned from: then one round, as the most patches
+/// bound it, and at least `wanted` patches said to be asked for).
+fn wrap_on(scan: &Scan, fit: &Scan, settings: &Settings, wanted_at_least: usize) -> Result<Wrap, WrapError> {
+    let same = std::ptr::eq(scan.positions, fit.positions) && std::ptr::eq(scan.triangles, fit.triangles);
+    // A tolerance known to be out of reach: the holes are closed before anything is reduced.
+    if wanted_at_least > settings.max_patches.max(12)
+        && let Some((positions, triangles, closed)) = without_small_holes(scan, settings.max_patches.max(12))
+    {
+        return wrap_core(&Scan::new(&positions, &triangles), fit, settings, wanted_at_least, same, closed, false);
+    }
+    wrap_core(scan, fit, settings, wanted_at_least, same, 0, true)
+}
+
+/// `scan` with its holes no wider than a side of the triangles `cap` patches afford closed
+/// ([`even::close_small_holes`]; the side of equal-sided triangles covering the scan, two and a
+/// half patches each), and how many were; none when it has no such hole.
+///
+/// The reduction keeps every hole's rim, so a scan of many small holes cannot be reduced past
+/// them: the own scan's 1,219 took about 30,000 patches whatever was asked (asked 12,000 it laid
+/// 30,853; asked 30,000, by the unheld cut, 99 % of it lay within 51 mm). With the holes closed
+/// first the cap is kept and the triangles go to the surface: 26,402 patches held 70.5 % of it
+/// within 0.1 mm and 99 % within 2.14 mm, where 30,853 had held 57.6 % and 8.2 mm.
+fn without_small_holes(scan: &Scan, cap: usize) -> Option<(Vec<Vec3>, Vec<[u32; 3]>, usize)> {
+    let whole: f64 = (0..scan.triangles.len()).filter_map(|t| scan.corners(t)).map(|[a, b, c]| (b - a).cross(c - a).len() / 2.0).sum();
+    let triangles = (cap * 2 / 5).max(1);
+    let side = (whole / triangles as f64 * 4.0 / 3f64.sqrt()).sqrt();
+    if !(side > 0.0 && side.is_finite()) {
+        return None;
+    }
+    let (mut positions, mut kept) = (scan.positions.to_vec(), scan.triangles.to_vec());
+    let closed = crate::even::close_small_holes(&mut positions, &mut kept, side);
+    (closed > 0).then_some((positions, kept, closed))
+}
+
+/// [`wrap_on`] on the scan as it is to be reduced: `same` when it is the scan fitted to, `closed`
+/// the holes already closed in it, `may_close` whether they are still to be closed if the most
+/// patches bound it.
+fn wrap_core(
+    scan: &Scan,
+    fit: &Scan,
+    settings: &Settings,
+    wanted_at_least: usize,
+    same: bool,
+    closed: usize,
+    may_close: bool,
+) -> Result<Wrap, WrapError> {
     let tol = settings.tolerance;
     if !(tol.is_finite() && tol > 0.0) || !(settings.share > 0.0 && settings.share <= 1.0) {
         return Err(WrapError::Input("the tolerance must be above zero and the share in (0, 1]"));
@@ -2114,26 +2364,28 @@ pub fn wrap(scan: &Scan, settings: &Settings) -> Result<Wrap, WrapError> {
         return Err(WrapError::Input("the scan has no triangles"));
     }
     let tree = TriangleTree::of(scan.positions, scan.triangles);
-    let under = Under { scan, tree: TriangleTree::of(scan.positions, scan.triangles) };
+    let under = Under { scan: fit, tree: TriangleTree::of(fit.positions, fit.triangles) };
     let rep = welded(scan.positions);
     let rings = rings(scan, &rep);
+    // The points measured are the scan's own; the budgets are the reduced scan's.
+    let nf = fit.positions.len();
     let n = scan.positions.len();
-    let mut used = vec![false; n];
-    for t in scan.triangles {
+    let mut used = vec![false; nf];
+    for t in fit.triangles {
         for &v in t {
             if let Some(x) = used.get_mut(v as usize) {
                 *x = true;
             }
         }
     }
-    let used: Vec<usize> = (0..n).filter(|&v| used[v]).collect();
+    let used: Vec<usize> = (0..nf).filter(|&v| used[v]).collect();
     let sampled: Vec<usize> = evenly(used.len(), SAMPLES).into_iter().filter_map(|k| used.get(k).copied()).collect();
     // Each sampled point stands for a third of its triangles' area, so the share within is a
     // share of the surface (as a reader measures it), not of the points: a scan's points are
     // densest where it is detailed, and counting them hid misses on its broad faces.
-    let mut area = vec![0.0; n];
-    for t in scan.triangles {
-        let c = t.map(|v| scan.positions.get(v as usize).copied().unwrap_or(Vec3::ZERO));
+    let mut area = vec![0.0; nf];
+    for t in fit.triangles {
+        let c = t.map(|v| fit.positions.get(v as usize).copied().unwrap_or(Vec3::ZERO));
         let third = (c[1] - c[0]).cross(c[2] - c[0]).len() / 6.0;
         for &v in t {
             if let Some(a) = area.get_mut(v as usize) {
@@ -2155,59 +2407,105 @@ pub fn wrap(scan: &Scan, settings: &Settings) -> Result<Wrap, WrapError> {
         if r.triangles.is_empty() {
             return Err(WrapError::Reduce);
         }
-        // A capped mesh lies off the scan by the scaled budgets: its tidying is held to them too,
-        // or every repair of a sliver would look like leaving the scan and none would be made.
-        tidy(&mut r.positions, &mut r.triangles, &under, tol * scale.max(1.0), false);
-        // Slivers it could not mend within that (a needle whose collapse or a cap whose flip
-        // misses the scan by a little) are mended within three times it: they cover next to no
-        // area, and left in, the mesher splits their long sides without end.
-        tidy(&mut r.positions, &mut r.triangles, &under, POOR_SLACK * tol * scale.max(1.0), true);
-        // Last, every patch the layout will lay given fair corners, held to the scaled budgets.
-        // Its splits held to the most patches: none where the coarse mesh already lays as many.
-        let room = cap.saturating_sub(patches_laid(&r.positions, &r.triangles)) / 3;
-        let unfair = fair_corners(&mut r.positions, &mut r.triangles, &under, tol * scale.max(1.0), room);
-        // A side of more than two faces can't be sewn: that round is not kept (a later one, its
-        // budgets tighter, may keep the wall's sides apart).
-        if let Some(at) = overfull_side(&r.positions, &r.triangles) {
-            joined.get_or_insert(at);
-            if capped || round == ROUNDS {
-                break;
+        // The most patches bound it: its small holes are closed and it is reduced again, once.
+        if capped
+            && may_close
+            && let Some((positions, triangles, closed)) = without_small_holes(scan, cap)
+        {
+            return wrap_core(&Scan::new(&positions, &triangles), fit, settings, wanted_at_least.max(wanted), same, closed, false);
+        }
+        // The coarse mesh tidied, its patches laid and fitted: the patches, the scan's distances
+        // from them, and the triangles left unfair; or where a side has more than two faces.
+        let lay = |r: &mut reduce::Reduced| -> Result<(Vec<NurbsSurface>, Vec<f64>, Spread, usize), Vec3> {
+            // A capped mesh lies off the scan by the scaled budgets: its tidying is held to them too,
+            // or every repair of a sliver would look like leaving the scan and none would be made.
+            tidy(&mut r.positions, &mut r.triangles, &under, tol * scale.max(1.0), false);
+            // Slivers it could not mend within that (a needle whose collapse or a cap whose flip
+            // misses the scan by a little) are mended within three times it: they cover next to no
+            // area, and left in, the mesher splits their long sides without end.
+            tidy(&mut r.positions, &mut r.triangles, &under, POOR_SLACK * tol * scale.max(1.0), true);
+            // Every patch the layout will lay given fair corners, held to the scaled budgets.
+            // Its splits held to the most patches: none where the coarse mesh already lays as many.
+            let room = cap.saturating_sub(patches_laid(&r.positions, &r.triangles)) / 3;
+            let unfair = fair_corners(&mut r.positions, &mut r.triangles, &under, tol * scale.max(1.0), room);
+            // Last, the few triangles still degenerate, whatever holds their vertices.
+            crate::even::without_degenerate(&mut r.positions, &mut r.triangles, &|p| under.normal(p));
+            // A side of more than two faces can't be sewn.
+            if let Some(at) = overfull_side(&r.positions, &r.triangles) {
+                return Err(at);
             }
-            // Detail kept round it next round, as round a miss.
-            if let Some(t) = tree.nearest(at).and_then(|(_, t)| scan.triangles.get(t as usize)) {
-                for &v in t {
-                    tighten(v as usize, &rep, &rings, &mut budget, &mut mark, round);
+            let (quads, nets) = layout(&under, &r.positions, &r.triangles);
+            let mut faces = surfaces(&nets);
+            let mut d = distances(fit, &faces, &sampled);
+            let mut spread = self::spread(&d, &weight, tol);
+            // The whole network fitted at once, kept where it lies nearer the scan and no patch folds.
+            if let Some(fitted) = refit(fit, &quads, &nets, &sampled, tol) {
+                let refaced = surfaces(&fitted);
+                let d2 = distances(fit, &refaced, &sampled);
+                let spread2 = self::spread(&d2, &weight, tol);
+                if spread2.within > spread.within || (spread2.within == spread.within && spread2.p99 < spread.p99) {
+                    (faces, d, spread) = (refaced, d2, spread2);
                 }
             }
-            continue;
+            Ok((faces, d, spread, unfair))
+        };
+        // A capped mesh still mostly slivers is laid made even as well, and that kept if it holds
+        // more of the scan: even triangles lay better patches, but a reduction by error has its
+        // triangles where the error is, and holds more wherever it is sound.
+        let mut made_even = r.clone();
+        let also = if capped { evened(&mut made_even, &under) } else { None };
+        let mut holes_closed = closed;
+        let mut laid = lay(&mut r);
+        if let Some(more) = also
+            && let Ok(even) = lay(&mut made_even)
+            && laid.as_ref().map_or(true, |own| even.2.within > own.2.within)
+        {
+            (r, laid, holes_closed) = (made_even, Ok(even), closed + more);
         }
-        let (quads, nets) = layout(&under, &r.positions, &r.triangles);
-        let mut faces = surfaces(&nets);
-        let mut d = distances(scan, &faces, &sampled);
-        let mut spread = spread(&d, &weight, tol);
-        // The whole network fitted at once, kept where it lies nearer the scan and no patch folds.
-        if let Some(fitted) = refit(scan, &quads, &nets, &sampled, tol) {
-            let refaced = surfaces(&fitted);
-            let d2 = distances(scan, &refaced, &sampled);
-            let spread2 = self::spread(&d2, &weight, tol);
-            if spread2.within > spread.within || (spread2.within == spread.within && spread2.p99 < spread.p99) {
-                (faces, d, spread) = (refaced, d2, spread2);
+        // A round with a side of more than two faces is not kept (a later one, its budgets
+        // tighter, may keep the wall's sides apart).
+        let (faces, d, spread, unfair) = match laid {
+            Ok(laid) => laid,
+            Err(at) => {
+                joined.get_or_insert(at);
+                if capped || round == ROUNDS {
+                    break;
+                }
+                // Detail kept round it next round, as round a miss.
+                if let Some(t) = tree.nearest(at).and_then(|(_, t)| scan.triangles.get(t as usize)) {
+                    for &v in t {
+                        tighten(v as usize, &rep, &rings, &mut budget, &mut mark, round);
+                    }
+                }
+                continue;
             }
-        }
+        };
         let mut order: Vec<usize> = (0..d.len()).collect();
         order.sort_by(|&x, &y| d[y].total_cmp(&d[x]));
         let worst: Vec<(Vec3, f64)> =
-            order.into_iter().take(WORST).filter_map(|k| sampled.get(k).and_then(|&v| scan.positions.get(v)).map(|&p| (p, d[k]))).collect();
+            order.into_iter().take(WORST).filter_map(|k| sampled.get(k).and_then(|&v| fit.positions.get(v)).map(|&p| (p, d[k]))).collect();
         let met = spread.within >= settings.share && spread.max <= 3.0 * tol;
         let better = best.as_ref().is_none_or(|b| spread.within > b.scan_to_patches.within);
-        let coarse = Coarse { positions: r.positions, triangles: r.triangles, rounds: round, met, capped, wanted, unfair, reductions };
+        let coarse = Coarse {
+            positions: r.positions,
+            triangles: r.triangles,
+            rounds: round,
+            met,
+            capped,
+            wanted: wanted.max(wanted_at_least),
+            unfair,
+            reductions,
+            holes_closed,
+        };
         if better {
             best = Some(Wrap { faces, coarse, scan_to_patches: spread, worst });
         } else if let Some(b) = best.as_mut() {
             b.coarse.rounds = round;
             b.coarse.reductions = reductions;
         }
-        if met || capped || round == ROUNDS {
+        // A wrap of a thinned scan is one round: the budgets tightened below are the scan's own
+        // points', which a thinned scan's are not.
+        if met || capped || round == ROUNDS || !same {
             break;
         }
         // Keep detail round every scan point the patches miss.
@@ -2679,6 +2977,26 @@ mod tests {
             *q = *q * (1.0 + 0.015 * (19.0 * th).sin() * (38.0 * ph).sin());
         }
         (p, t)
+    }
+
+    /// A tolerance far out of a wrap's reach is found before the wrap's own work, by the scan
+    /// reduced within it: a ball of 125,000 triangles with 0.3 mm bumps asked for a ten thousandth
+    /// of a millimetre keeps nearly every triangle (three patches each, over four times the most
+    /// a wrap may have), and is given thinned, with the patches that asks for; asked for a
+    /// twentieth of a millimetre, or as a scan too small to ask for that many, it is not.
+    #[test]
+    fn a_tolerance_far_out_of_reach_is_found_by_thinning_the_scan() {
+        let (p, t) = bumpy_ball(250);
+        let scan = Scan::new(&p, &t);
+        let far = thinned(&scan, &Settings { tolerance: 1e-4, ..Settings::default() }).expect("out of reach");
+        assert!(far.wanted > THIN_OVER * MOST_HELD, "{} patches", far.wanted);
+        assert!(far.triangles.len() <= t.len() && !far.triangles.is_empty());
+        assert!(thinned(&scan, &Settings { tolerance: 0.05, ..Settings::default() }).is_none(), "within reach");
+        let (p, t) = bumpy_ball(60);
+        assert!(
+            thinned(&Scan::new(&p, &t), &Settings { tolerance: 1e-4, ..Settings::default() }).is_none(),
+            "too few triangles to ask for that many"
+        );
     }
 
     /// The triangles of a binary STL file, each with its own three points.
