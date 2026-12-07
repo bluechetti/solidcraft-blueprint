@@ -76,7 +76,10 @@ source-confirmed inference in that case; otherwise it preserves the final shape
 and reference sketches instead of rebuilding extra regions. A later fillet may
 therefore be reported behind the earlier unresolved profile.
 
-A trimmed profile region, including a revolve's, is selected by a point inside its boundary. When a
+A trimmed profile region, including a revolve's, is selected by a point inside its boundary. A
+region whose boundary is pinched where a hole touches it from inside, such as a circle tangent to a
+side of the square it lies in, is selected the same way when the target is SolidCraft 0.54 or
+newer; older targets pick the hole too, so they keep the refusal. When a
 native profile selection can't be resolved, Dutchman tries the selected curves and then the whole
 sketch, and keeps the feature only when SolidCraft's body check confirms it; the loss
 `history/profile-region-inferred` says so. Otherwise the feature stays blocked with its reason.
@@ -583,6 +586,8 @@ index and kind. Tiny numeric drift is corrected.
 SolidWorks `.sldasm` uses the same `project` and `search` arguments as Inventor assemblies.
 External parts and sub-assemblies resolve recursively; unreadable occurrences and unavailable
 referenced configurations appear in the shared conversion report.
+If no referenced part can be read, the stop message names up to three distinct part files
+to find, with `...` when there are more.
 
 FreeCAD external Body and Part links are resolved beside the assembly first, then through
 `project` and `search`. A missing linked `.FCStd` file is left out and named in losses and
@@ -648,7 +653,7 @@ the helix with `needs SolidCraft 0.25 patch 1 or newer` and the target version, 
 original geometry. The CLI equivalent is `--solidcraft-version x.y.z` on `convert`,
 `convert-all`, and `watch` (default: found CLI version, even with `--no-verify`, else
 the default, currently 0.52 because 0.53's evaluation is slow). The rolling 14-day window
-is currently 0.43–0.54; older targets down to 0.18.2 get simplified features.
+is currently 0.43–0.57; older targets down to 0.18.2 get simplified features.
 Pitch/height/turn laws, handedness, axis, reversed travel, and Boolean operation carry across. Feature parameter
 bindings are retained when available, otherwise dimensions use resolved values. Conical
 and spiral sweeps report the missing SolidCraft cone-angle/radial-growth option.
@@ -683,8 +688,8 @@ SolidCraft 0.50 and newer; earlier targets report it. See
 
 Separate modeled Thread features keep their helical shape in the imported final geometry
 and stop editable history. When reached in the timeline, a Degraded `history/modeled-thread-retained` loss
-preserves the designation when available and explains that CADIR does not resolve hand, tolerance class or the exact
-groove profile. SolidCraft 0.45's modeled option does not recover those missing facts.
+preserves the designation when available and explains that an exact groove profile with tolerance allowances cannot be reproduced by
+the target modeled thread. Resolved hand, class and diameters alone do not establish an exact mapping.
 The designation remains in the report; no cosmetic face selection is guessed on the
 threaded final body. See [thread history](history.md).
 
@@ -1068,7 +1073,7 @@ fields require no network check. See [JSON reports](json.md).
 SolidCraft version presentation uses minors: `solidcraft.target` and
 `solidcraft.known_newest` now contain `x.y` strings (for example, `"0.50"`), changing their
 previous `x.y.z` representation. `solidcraft.found` keeps the full CLI release (for example,
-`"0.44.0"`). Status comparisons use minors, so all 0.54 patches are current; 0.55 is newer
+`"0.44.0"`). Status comparisons use minors, so all 0.57 patches are current; 0.58 is newer
 and 0.17 is too old. Patch-sensitive writer gates and the internal 0.18.2 verification
 floor remain unchanged. Explicit `solidcraft_version` inputs still accept `x.y.z` for
 precise gate control.
@@ -1379,6 +1384,13 @@ usual refusal. The Degraded loss `history/body-fallback-imported` explains the
 absent input. Recover the original external design to recover the editable recipe.
 Cuts and joins cannot use this fallback.
 
+A new-body extrude that ends on a curved face Dutchman cannot rebuild for the target (a
+surface kind other than a cylinder, cone, sphere or torus, a target older than SolidCraft
+0.52, or a face it cannot pin down) is also written as its stored result: the source's
+history body for that feature, or its final body when no later feature changes it. The
+Degraded loss `history/curved-end-imported` keeps the refusal reason, and later features
+continue. Joins, cuts and extrudes with no stored result still stop there.
+
 A sketch whose plane or 3D curves the source does not state (a Fusion sketch on a non-planar
 face can read this way) is left out with the Degraded loss `history/sketch-unresolved` instead
 of stopping the history. Later features that name the sketch's curves directly still map with
@@ -1450,6 +1462,12 @@ evaluator error or nonzero exit without named failed features means verification
 unavailable: the design is still written, marked unverified, with the reason. Verification
 turned off remains unchecked.
 
+The final opening check also reports SolidCraft warnings that say an imported solid was
+not imported, had faces left out, or was imported as surfaces, even when every timeline
+feature reports success. These geometry losses name the import feature and preserve
+SolidCraft's warning. Compare the result with a matching STEP export before using it.
+Ordinary healing notices and open-sheet warnings alone do not establish geometry loss.
+
 The SolidCraft plugin checks estimated memory and time before native decoding. When it
 says the design is too large to open inside SolidCraft, use the
 [Dutchman desktop app](https://github.com/dutchman-cad/dutchman/releases/latest) to save a
@@ -1515,3 +1533,26 @@ For project-local models, place a `3dmodels` folder beside the `.kicad_pcb`, con
 links this also captures a placed assembly STEP, costing 2 to 22 more API calls including
 polls. `assembly_step_note` in the fetch report explains an optional export/save failure;
 the bundle still converts. The STEP is an attachment, not a conversion input.
+
+On SolidCraft 0.52 and newer, a through-all cut can also follow a single earlier
+new-body extrude without a decoded body name, provided only sketches intervene.
+Multiple unnamed producers, intervening body operations, and stored result bodies
+that do not resolve to one body retain the named
+`history/through-all-body-unresolved` loss. A face-profile extrude starting from
+the same historical input face with zero offset uses its proven profile plane;
+the existing boundary and outward-normal replay checks still apply. Other
+face-profile object starts and ends retain `history/face-extrude-object`. Older
+targets retain both previous refusals and the original geometry.
+
+Alibre `.AD_PRT` and `.AD_SMP` conversion keeps embedded STEP geometry and
+reports `alibre/history.not-supported` for feature history, sketches and parameters.
+If no usable geometry can be read, export STEP from Alibre Design and convert that
+file instead. See [Alibre Design](alibre.md).
+
+For circuit boards, we accept `board_bodies: "none"` to place parts without 3D bodies or missing-model notes. We send it only when the installed module advertises that value in `info --json`; older modules keep their behavior and the report explains the unsupported selection.
+
+Board conversion accepts `layers`, an array of objects with `source` and `role`
+strings, for example
+`[{"source":"purpose:CourtyardTop","role":"silkscreen-top"}]`.
+The roles and precedence match the CLI's repeatable `--layer SOURCE=ROLE`.
+An electronics module that does not advertise layer mapping returns an error.

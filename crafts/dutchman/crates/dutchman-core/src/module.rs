@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -181,6 +181,7 @@ fn ask_info(program: &Path, limits: &Limits) -> Result<Info, String> {
         program,
         &["info".as_ref(), "--json".as_ref()],
         limits.query_timeout,
+        "ask the electronics module what it reads",
     )
     .map_err(|err| cannot_start(program, &err))?;
     if run.timed_out || !run.status.is_some_and(|status| status.success()) {
@@ -374,12 +375,16 @@ fn detection(program: &Path, input: &Path, limits: &Limits) -> Option<Detection>
         program,
         &["detect".as_ref(), input.as_os_str(), "--json".as_ref()],
         limits.query_timeout,
+        "check whether the electronics module reads the design",
     )
     .ok()?;
     if run.timed_out || !run.status.is_some_and(|status| status.success()) {
         return None;
     }
     let value: Value = serde_json::from_slice(&run.stdout).ok()?;
+    if value.get("ok").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
     match value.get("detection").and_then(Value::as_str)? {
         "yes" => Some(Detection::Yes),
         "maybe_by_name" => Some(Detection::MaybeByName),
@@ -429,11 +434,34 @@ fn json_is_board_name(path: &Path, info: &Info) -> bool {
         && info.extensions.iter().any(|e| e.ends_with(".json"))
 }
 
+/// Whether a ZIP is a board according to the installed electronics module. Only a
+/// positive content detection claims it; missing, older or failing modules leave it
+/// available to the project archive reader.
+pub fn zip_is_board(path: &Path) -> bool {
+    if !is_zip_name(path) {
+        return false;
+    }
+    find().is_some_and(|program| zip_is_board_with(&program, path, &Limits::default()))
+}
+
+fn is_zip_name(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+}
+
+/// Asks a specific module whether a ZIP is a board, bounded by the query limits.
+pub fn zip_is_board_with(program: &Path, path: &Path, limits: &Limits) -> bool {
+    is_zip_name(path) && detection(program, path, limits) == Some(Detection::Yes)
+}
+
 /// Whether the electronics module reads this file: its name ends with an extension the module
 /// advertises (compound ones such as `circuit.json` included), or it is a plain `.json` file the
-/// module's `detect` says is a board. Without the module, only a tscircuit export is recognised
-/// by name, so it gets the "install the module" message.
+/// module's `detect` says is a board. ZIPs require positive detection too. Without the module,
+/// only a tscircuit export is recognized by name, so it gets the "install the module" message.
 pub fn reads_file(path: &Path) -> bool {
+    if is_zip_name(path) {
+        return zip_is_board(path);
+    }
     let Some(program) = find() else {
         return name_suffix(path, FALLBACK_COMPOUND_SUFFIXES.iter().copied()).is_some();
     };
@@ -454,7 +482,7 @@ pub fn reads_file(path: &Path) -> bool {
 }
 
 /// Read a known option's advertised values; older modules accept the original options.
-fn read_option_accepts(options: Option<&Value>, name: &str, value: &str) -> bool {
+pub fn read_option_accepts(options: Option<&Value>, name: &str, value: &str) -> bool {
     match options {
         None => matches!(
             (name, value),
@@ -468,6 +496,96 @@ fn read_option_accepts(options: Option<&Value>, name: &str, value: &str) -> bool
             .and_then(Value::as_array)
             .is_some_and(|values| values.iter().any(|v| v.as_str() == Some(value))),
     }
+}
+
+/// One source layer and its requested drawing role.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LayerMapping {
+    pub source: String,
+    pub role: String,
+}
+impl std::str::FromStr for LayerMapping {
+    type Err = String;
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (source, role) = text
+            .split_once('=')
+            .ok_or("Use SOURCE=ROLE for a layer mapping")?;
+        let source = source.trim();
+        let role = role.trim();
+        if source.is_empty() || !layer_role_supported(role) {
+            return Err("Choose a source and a supported layer drawing role".to_owned());
+        }
+        Ok(Self {
+            source: source.to_owned(),
+            role: role.to_owned(),
+        })
+    }
+}
+/// Roles accepted by the electronics module, including named copper layers.
+pub fn layer_role_supported(role: &str) -> bool {
+    matches!(
+        role,
+        "silkscreen-top"
+            | "silkscreen-bottom"
+            | "mask-top"
+            | "mask-bottom"
+            | "paste-top"
+            | "paste-bottom"
+            | "mechanical"
+            | "none"
+    ) || role.strip_prefix("copper-").is_some_and(|s| !s.is_empty())
+}
+/// Whether this module advertises layer mappings.
+pub fn layers_supported(info: &Info) -> bool {
+    info.read_options
+        .as_ref()
+        .is_some_and(|v| v.get("layer").is_some())
+}
+/// List board layers using the module's bounded query runner.
+pub fn layers(
+    program: &Path,
+    input: &Path,
+    board: Option<&str>,
+    limits: &Limits,
+) -> Result<Value, Error> {
+    if !layers_supported(&info(program, limits)?) {
+        return Err(Error::Module("Layer mapping is not supported yet by this electronics module; update it to choose layers".to_owned()));
+    }
+    let mut args = vec![
+        OsStr::new("layers"),
+        input.as_os_str(),
+        OsStr::new("--json"),
+    ];
+    if let Some(board) = board {
+        args.extend([OsStr::new("--board"), OsStr::new(board)]);
+    }
+    let output = run(program, &args, limits.query_timeout, "list board layers")
+        .map_err(|err| Error::Module(err.to_string()))?;
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|err| Error::Module(format!("Could not read the layer list: {err}")))?;
+    if !output.status.is_some_and(|s| s.success())
+        || value.get("ok").and_then(Value::as_bool) == Some(false)
+        || value.get("schema").and_then(Value::as_str) != Some("dutchman.module-layers/1")
+        || !value.get("layers").is_some_and(Value::is_array)
+    {
+        return Err(Error::Module(
+            value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Layer listing is not supported yet for this board")
+                .to_owned(),
+        ));
+    }
+    if value
+        .get("layers")
+        .and_then(Value::as_array)
+        .is_some_and(|layers| layers.len() > 4096)
+    {
+        return Err(Error::Module(
+            "The board has more layers than we can list yet (4096).".to_owned(),
+        ));
+    }
+    Ok(value)
 }
 
 /// Solder mask shape requested from the electronics module.
@@ -511,12 +629,15 @@ pub enum BoardBodies {
     /// Keep the board models and fill only missing models with stand-ins.
     #[default]
     File,
+    /// Place components without 3D bodies. Requires an advertised module option.
+    None,
 }
 impl BoardBodies {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Standard => "standard",
             Self::File => "file",
+            Self::None => "none",
         }
     }
 }
@@ -531,7 +652,8 @@ impl std::str::FromStr for BoardBodies {
         match value {
             "standard" => Ok(Self::Standard),
             "file" => Ok(Self::File),
-            _ => Err("board bodies must be standard or file".to_owned()),
+            "none" => Ok(Self::None),
+            _ => Err("board bodies must be standard, file or none".to_owned()),
         }
     }
 }
@@ -640,6 +762,34 @@ pub fn read_board_models_with(
     limits: &Limits,
     report: &mut Report,
 ) -> Result<Model, Error> {
+    read_board_layers_with(
+        program,
+        input,
+        copper,
+        bodies,
+        mask,
+        variant,
+        models_dir,
+        &[],
+        limits,
+        report,
+    )
+}
+
+/// Read a board with explicit layer mappings.
+#[allow(clippy::too_many_arguments)]
+pub fn read_board_layers_with(
+    program: &Path,
+    input: &Path,
+    copper: CopperLayers,
+    bodies: BoardBodies,
+    mask: BoardMask,
+    variant: Option<&str>,
+    models_dir: Option<&Path>,
+    layers: &[LayerMapping],
+    limits: &Limits,
+    report: &mut Report,
+) -> Result<Model, Error> {
     let env_models = std::env::var_os("DUTCHMAN_MODELS_DIR").map(std::path::PathBuf::from);
     let models_dir = models_dir.or(env_models.as_deref());
     let info = info(program, limits).map_err(|err| match err {
@@ -655,12 +805,34 @@ pub fn read_board_models_with(
             info.version, info.interface
         )));
     }
+    if layers.len() > 4096
+        || layers
+            .iter()
+            .any(|m| m.source.len() > 4096 || m.role.len() > 4096)
+    {
+        return Err(Error::Module(
+            "The layer mapping exceeds the supported size; use fewer or shorter entries".to_owned(),
+        ));
+    }
+    if !layers.is_empty() && !layers_supported(&info) {
+        return Err(Error::Module("Layer mapping is not supported yet by this electronics module; update it to choose layers".to_owned()));
+    }
+    let layer_args = layers
+        .iter()
+        .map(|entry| {
+            format!("{}={}", entry.source, entry.role)
+                .parse::<LayerMapping>()
+                .map(|_| format!("{}={}", entry.source, entry.role))
+                .map_err(Error::Module)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let by_name = name_suffix(input, info.extensions.iter().map(String::as_str)).is_some();
     let detected = detection(program, input, limits);
     // A plain `.json` is read only when the module itself says it is a board.
     let plain_json =
         !by_name && detected == Some(Detection::Yes) && json_is_board_name(input, &info);
-    if !by_name && !plain_json {
+    let detected_zip = is_zip_name(input) && detected == Some(Detection::Yes);
+    if !by_name && !plain_json && !detected_zip {
         let extension = input
             .extension()
             .and_then(OsStr::to_str)
@@ -738,6 +910,9 @@ pub fn read_board_models_with(
             out.as_os_str(),
             "--json".as_ref(),
         ];
+        for layer in &layer_args {
+            args.extend([OsStr::new("--layer"), OsStr::new(layer)]);
+        }
         if let Some(folder) = models_dir {
             args.extend([OsStr::new("--models"), folder.as_os_str()]);
         }
@@ -755,6 +930,11 @@ pub fn read_board_models_with(
         if copper_all {
             args.push(OsStr::new("--copper"));
             args.push(OsStr::new("all"));
+        }
+        for format in crate::package::ACCEPTED_MODEL_FORMATS {
+            if supports("accept_model", format) {
+                args.extend([OsStr::new("--accept-model"), OsStr::new(format)]);
+            }
         }
         if accept {
             for kind in crate::package::ACCEPTED_OVERLAY_KINDS {
@@ -775,6 +955,7 @@ pub fn read_board_models_with(
             true,
         ),
         read_timeout,
+        "read the design with the electronics module",
     )
     .map_err(|err| Error::Module(cannot_start(program, &err)))?;
     // Which options an older module turned down: the one extra read leaves out only those.
@@ -825,6 +1006,7 @@ pub fn read_board_models_with(
                     variant_used,
                 ),
                 read_timeout,
+                "read the design again with the electronics module",
             )
             .map_err(|err| Error::Module(cannot_start(program, &err)))?;
         }
@@ -1009,14 +1191,16 @@ fn drain(mut pipe: impl Read + Send + 'static, keep: u64) -> std::thread::JoinHa
     })
 }
 
-/// Runs `program`, keeping a bounded part of its output, and stops it at `timeout`.
-fn run(program: &Path, args: &[&OsStr], timeout: Duration) -> std::io::Result<Run> {
-    let mut child = Command::new(program)
+/// Runs `program` to do `purpose`, keeping a bounded part of its output, and stops it at
+/// `timeout`.
+fn run(program: &Path, args: &[&OsStr], timeout: Duration, purpose: &str) -> std::io::Result<Run> {
+    let mut command = crate::background_command(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut child = crate::activity::spawn(&mut command, purpose)?;
     let stdout = child.stdout.take().map(|p| drain(p, MAX_STDOUT_BYTES));
     let stderr = child.stderr.take().map(|p| drain(p, MAX_STDERR_BYTES));
     let deadline = Instant::now() + timeout;
@@ -1239,6 +1423,79 @@ esac
         path
     }
 
+    #[test]
+    fn module_layer_mappings_require_support_and_preserve_arguments() {
+        let _lock = scripts();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("mapped");
+        let program = fake(dir.path(), 1, &ok_read());
+        let input = board(dir.path());
+        let mappings = vec![
+            "Mechanical 10=silkscreen-top"
+                .parse::<LayerMapping>()
+                .unwrap(),
+            "purpose:CourtyardTop=none".parse().unwrap(),
+        ];
+        let read = || {
+            read_board_layers_with(
+                &program,
+                &input,
+                CopperLayers::Outer,
+                BoardBodies::File,
+                BoardMask::default(),
+                None,
+                None,
+                &mappings,
+                &Limits::default(),
+                &mut Report::default(),
+            )
+        };
+        assert!(read()
+            .unwrap_err()
+            .to_string()
+            .contains("not supported yet"));
+        let script = std::fs::read_to_string(&program)
+            .unwrap()
+            .replace(
+                "\"extensions\":[",
+                "\"read_options\":{\"layer\":{}},\"extensions\":[",
+            )
+            .replace(
+                "in=\"$2\"; out=\"$4\"",
+                r#"in="$2"; out="$4"
+found=0
+for arg in "$@"; do
+  case "$arg" in
+    'Mechanical 10=silkscreen-top'|'purpose:CourtyardTop=none') found=$((found+1));;
+  esac
+done
+[ "$found" = 2 ] || exit 1"#,
+            );
+        let script = script.replace(
+            "[ \"$found\" = 2 ] || exit 1",
+            &format!("[ \"$found\" = 2 ] || exit 1\ntouch '{}'", marker.display()),
+        );
+        std::fs::write(&program, script).unwrap();
+        // Package geometry is deliberately minimal; reaching its reader proves argument delivery.
+        let _ = read();
+        assert!(marker.is_file());
+        assert!("x=made-up".parse::<LayerMapping>().is_err());
+    }
+
+    #[test]
+    fn module_layers_query_parses_stack_order() {
+        let _lock = scripts();
+        let dir = tempfile::tempdir().unwrap();
+        let program = fake(dir.path(), 1, "exit 1");
+        let script = std::fs::read_to_string(&program).unwrap()
+            .replace("\"interface\":1", "\"read_options\":{\"layer\":{}},\"interface\":1")
+            .replace("detect) ", "layers) echo '{\"schema\":\"dutchman.module-layers/1\",\"format\":\"altium_pcbdoc\",\"layers\":[{\"name\":\"Top Layer\",\"drawn_as\":\"copper-1\"},{\"name\":\"Mechanical 10\",\"drawn_as\":\"left-out\"}]}' ;;\ndetect) ");
+        std::fs::write(&program, script).unwrap();
+        let value = layers(&program, &board(dir.path()), None, &Limits::default()).unwrap();
+        assert_eq!(value["layers"][0]["name"], "Top Layer");
+        assert_eq!(value["layers"][1]["drawn_as"], "left-out");
+    }
+
     fn ok_read() -> String {
         r#"echo step > "$out/b.step"
 printf '%s' '{"schema":"dutchman.parts/1","name":"Tiny","models":[{"id":"m","file":"b.step"}],"parts":[{"name":"Board","model":"m"}]}' > "$out/manifest.json"
@@ -1263,6 +1520,79 @@ cat "$out/manifest.json""#
             limits,
             &mut Report::default(),
         )
+    }
+
+    #[test]
+    fn zip_detection_requires_a_positive_bounded_reply() {
+        let _scripts = scripts();
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("fab.ZIP");
+        let limits = Limits::default();
+        assert!(!zip_is_board_with(
+            &dir.path().join("missing"),
+            &input,
+            &limits
+        ));
+        for (reply, expected) in [
+            (
+                r#"echo '{"detection":"yes","format":"gerber_x2","ok":true}'"#,
+                true,
+            ),
+            (r#"echo '{"detection":"no"}'"#, false),
+            (r#"echo '{"detection":"maybe_by_name"}'"#, false),
+            (r#"echo '{"detection":"yes","ok":false}'"#, false),
+            ("echo old-module", false),
+            ("exit 1", false),
+        ] {
+            let program = fake(dir.path(), 1, "");
+            std::fs::write(&program, format!("#!/bin/sh\n{reply}\n")).unwrap();
+            assert_eq!(
+                zip_is_board_with(&program, &input, &limits),
+                expected,
+                "{reply}"
+            );
+            assert!(!zip_is_board_with(
+                &program,
+                &input.with_extension("f3d"),
+                &limits
+            ));
+        }
+        let program = fake(dir.path(), 1, "");
+        std::fs::write(&program, "#!/bin/sh\nsleep 1\n").unwrap();
+        let short = Limits {
+            query_timeout: Duration::from_millis(50),
+            ..Limits::default()
+        };
+        assert!(!zip_is_board_with(&program, &input, &short));
+    }
+
+    #[test]
+    fn a_detected_zip_can_be_read_without_an_advertised_zip_extension() {
+        let _scripts = scripts();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("read-called");
+        let program = fake(
+            dir.path(),
+            1,
+            &format!("touch '{}'\nexit 1", marker.display()),
+        );
+        let input = dir.path().join("fab.zip");
+        std::fs::write(
+            &input,
+            b"synthetic input; fake module does not inspect bytes",
+        )
+        .unwrap();
+        // The fake advertises board extensions only. Reaching read proves a detected ZIP
+        // passes the module's input checks without an advertised ZIP extension.
+        let _ = read_with(
+            &program,
+            &input,
+            CopperLayers::Outer,
+            BoardBodies::Standard,
+            &Limits::default(),
+            &mut Report::default(),
+        );
+        assert!(marker.is_file());
     }
 
     #[test]
@@ -1459,6 +1789,99 @@ cat "$out/manifest.json""#
         assert!(read_option_accepts(Some(&options), "bodies", "file"));
         assert!(!read_option_accepts(Some(&options), "bodies", "standard"));
         assert!(!read_option_accepts(Some(&options), "copper", "all"));
+    }
+
+    #[test]
+    fn no_bodies_requires_advertisement() {
+        let _scripts = scripts();
+        assert!(!read_option_accepts(None, "bodies", "none"));
+        for values in [
+            None,
+            Some(r#"["standard","file"]"#),
+            Some(r#"["standard","file","none"]"#),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("args");
+            let body = format!("echo \"$*\" >> '{}'\n{}", log.display(), ok_read());
+            let program = fake(dir.path(), 1, &body);
+            if let Some(values) = values {
+                let script = std::fs::read_to_string(&program).unwrap().replace(
+                    "\"interface\":1",
+                    &format!(
+                        "\"read_options\":{{\"bodies\":{{\"values\":{values}}}}},\"interface\":1"
+                    ),
+                );
+                std::fs::write(&program, script).unwrap();
+            }
+            let advertised = values.is_some_and(|v| v.contains("none"));
+            let info = info(&program, &Limits::default()).unwrap();
+            assert_eq!(
+                read_option_accepts(info.read_options.as_ref(), "bodies", "none"),
+                advertised
+            );
+            let mut report = Report::default();
+            // The dummy STEP is intentionally unreadable; these assertions cover the runner.
+            let _ = read_with(
+                &program,
+                &board(dir.path()),
+                CopperLayers::Outer,
+                BoardBodies::None,
+                &Limits::default(),
+                &mut report,
+            );
+            let args = std::fs::read_to_string(log).unwrap();
+            assert_eq!(args.contains("--bodies none"), advertised);
+            assert_eq!(report.board_bodies.as_deref(), advertised.then_some("none"));
+        }
+        assert_eq!("none".parse::<BoardBodies>().unwrap().name(), "none");
+        assert_eq!(BoardBodies::default(), BoardBodies::File);
+    }
+
+    #[test]
+    fn advertised_models_are_forwarded_to_module() {
+        let _scripts = scripts();
+        for advertise in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("args");
+            let body = format!("echo \"$*\" >> '{}'\n{}", log.display(), ok_read());
+            let program = fake(dir.path(), 1, &body);
+            if advertise {
+                let script = std::fs::read_to_string(&program).unwrap().replace(
+                    "\"interface\":1",
+                    "\"read_options\":{\"accept_model\":{\"values\":[\"sldprt\",\"iges\",\"parasolid_text\"]}},\"interface\":1");
+                std::fs::write(&program, script).unwrap();
+            }
+            let _ = read_with(
+                &program,
+                &board(dir.path()),
+                CopperLayers::Outer,
+                BoardBodies::Standard,
+                &Limits::default(),
+                &mut Report::default(),
+            );
+            let args = std::fs::read_to_string(log).unwrap();
+            assert!(!args.contains("--accept-model sat"));
+            assert_eq!(args.contains("--accept-model sldprt"), advertise);
+            assert!(!args.contains("--accept-model iges"));
+            assert!(!args.contains("--accept-model parasolid_text"));
+        }
+    }
+
+    #[test]
+    fn embedded_model_options_require_advertisement() {
+        assert!(!read_option_accepts(None, "accept_model", "sat"));
+        let options =
+            serde_json::json!({"accept_model":{"values":["sldprt","iges","parasolid_text"]}});
+        let accepted: Vec<_> = crate::package::ACCEPTED_MODEL_FORMATS
+            .iter()
+            .filter(|format| read_option_accepts(Some(&options), "accept_model", format))
+            .copied()
+            .collect();
+        assert_eq!(accepted, ["sldprt"]);
+        assert!(!accepted.contains(&"parasolid_text"));
+        assert!(!accepted.contains(&"iges"));
+        assert!(!accepted.contains(&"sat"));
+        assert!(!read_option_accepts(None, "accept_model", "sldprt"));
     }
 
     #[test]
@@ -1972,7 +2395,7 @@ mod selection_tests {
                 |_| format!("println!(\"{{}}\", {json:?});"),
             );
             std::fs::write(&source, format!("fn main() {{ {body} }}")).unwrap();
-            assert!(Command::new("rustc")
+            assert!(crate::background_command("rustc")
                 .arg(&source)
                 .arg("-o")
                 .arg(&path)

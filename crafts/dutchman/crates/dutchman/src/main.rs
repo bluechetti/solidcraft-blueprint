@@ -340,6 +340,12 @@ enum Command {
         #[arg(long, conflicts_with = "json")]
         markdown: bool,
     },
+    /// List board source layers and their default drawing roles as JSON.
+    Layers {
+        file: PathBuf,
+        #[arg(long)]
+        board: Option<String>,
+    },
     /// List a native CAD file's bodies, features and parameters, and what Dutchman can map of
     /// each feature, without converting or writing anything.
     Contents {
@@ -423,6 +429,7 @@ fn quiet_when_stdout_closes() {
         if is_closed_stdout(message) {
             share_scratch::exit(READER_CLOSED);
         }
+        eprintln!("{}", dutchman::identity::header(&serde_json::Value::Null));
         report(info);
     }));
 }
@@ -520,6 +527,29 @@ fn run_cli() -> ExitCode {
         return contents_command(&cli.command, quiet, verbose);
     }
     match cli.command {
+        Command::Layers { file, board } => {
+            let result = dutchman_core::module::find()
+                .ok_or_else(dutchman_core::module::missing_message)
+                .and_then(|program| {
+                    dutchman_core::module::layers(
+                        &program,
+                        &file,
+                        board.as_deref(),
+                        &Default::default(),
+                    )
+                    .map_err(|e| e.to_string())
+                });
+            match result {
+                Ok(value) => {
+                    println!("{value}");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Command::FromSolidcraft { file } => {
             let program = dutchman_launcher::find_tool("gui").or_else(|| {
                 let executable = std::env::current_exe().ok()?;
@@ -533,7 +563,8 @@ fn run_cli() -> ExitCode {
                 eprintln!("Install the Dutchman desktop app, then try again.");
                 return ExitCode::FAILURE;
             };
-            match std::process::Command::new(program)
+            // visible: Open the app, file, folder or installer requested by the user.
+            match dutchman_launcher::visible_command(program)
                 .arg("from-solidcraft")
                 .arg(file)
                 .spawn()
@@ -1028,7 +1059,10 @@ fn run_cli() -> ExitCode {
                 Ok(anon) => anon,
                 Err(code) => return code,
             };
-            if input.is_dir() || batch::extension_of(&input) == "zip" {
+            if input.is_dir()
+                || (batch::extension_of(&input) == "zip"
+                    && !dutchman_core::module::zip_is_board(&input))
+            {
                 let out_dir = explicit.unwrap_or_else(|| batch::default_output(&default_input));
                 let settings = match batch::Settings::isolated() {
                     Ok(settings) => settings,
@@ -1043,6 +1077,7 @@ fn run_cli() -> ExitCode {
                         batch::plan(std::slice::from_ref(&input), &out_dir).description
                     );
                 }
+                activity_next_to(log.as_deref(), &out_dir);
                 let report = match batch::convert_all(
                     std::slice::from_ref(&input),
                     &out_dir,
@@ -1242,6 +1277,7 @@ fn run_cli() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            activity_next_to(log.as_deref(), &out_dir);
             let progress = dutchman::progress::StderrProgress::new(quiet, json, verbose);
             let report = match batch::convert_all_with_progress(
                 &inputs,
@@ -1324,6 +1360,7 @@ fn run_cli() -> ExitCode {
                 also: search,
                 copper: Default::default(),
                 board_bodies: Default::default(),
+                layers: Default::default(),
                 board_mask: Default::default(),
                 board_variant: None,
                 models_dir: None,
@@ -1942,6 +1979,7 @@ fn contents_command(command: &Command, quiet: bool, verbose: bool) -> ExitCode {
         also: search.clone(),
         copper: Default::default(),
         board_bodies: Default::default(),
+        layers: Default::default(),
         board_mask: Default::default(),
         board_variant: None,
         models_dir: None,
@@ -2004,6 +2042,14 @@ fn memory_refusal(report: &Value) -> bool {
         .pointer("/error/message")
         .and_then(Value::as_str)
         .is_some_and(|message| message.starts_with("this conversion needs about "))
+}
+
+/// Puts a folder run's activity log, when it is recorded, next to its `dutchman.log`.
+fn activity_next_to(log: Option<&std::path::Path>, out_dir: &std::path::Path) {
+    let folder = log.map_or(out_dir, |log| {
+        log.parent().unwrap_or(std::path::Path::new(""))
+    });
+    dutchman_core::activity::set_default(folder.join(dutchman_core::activity::FILE_NAME));
 }
 
 fn print_json(value: &Value) {
@@ -2270,7 +2316,9 @@ mod output_tests {
             if command != "convert" {
                 args.extend(["--out-dir", "out"]);
             }
-            for version in ["0.18.2", "0.25.1", "0.50.0", "0.53.2", "0.54.1"] {
+            for version in [
+                "0.18.2", "0.25.1", "0.50.0", "0.53.2", "0.54.1", "0.55.0", "0.56.0", "0.57.0",
+            ] {
                 let mut valid = args.clone();
                 valid.extend(["--solidcraft-version", version, "--no-verify"]);
                 let cli = Cli::try_parse_from(valid).unwrap();
@@ -2446,3 +2494,26 @@ mod output_tests {
 #[cfg(test)]
 #[path = "../tests/support/net.rs"]
 mod test_support;
+
+#[cfg(test)]
+mod layer_parsing_tests {
+    use super::*;
+    #[test]
+    fn repeated_board_layers() {
+        let cli = Cli::try_parse_from([
+            "dutchman",
+            "convert",
+            "board.PcbDoc",
+            "out.sc",
+            "--layer",
+            "Mechanical 10=silkscreen-top",
+            "--layer",
+            "purpose:CourtyardTop=none",
+        ])
+        .unwrap();
+        let Command::Convert { options, .. } = cli.command else {
+            panic!("convert expected")
+        };
+        assert_eq!(options.layers.len(), 2);
+    }
+}

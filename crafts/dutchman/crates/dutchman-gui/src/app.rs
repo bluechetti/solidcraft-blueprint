@@ -61,7 +61,8 @@ fn launch_sync() -> Result<(), String> {
         &app,
         std::env::var_os("PATH").as_deref(),
         |program, args| {
-            std::process::Command::new(program)
+            let mut command = dutchman_core::background_command(program);
+            command
                 .args(args)
                 .spawn()
                 .map(|_| ())
@@ -205,6 +206,13 @@ pub struct App {
     onshape_locale: crate::i18n::Locale,
     onshape_note: Option<String>,
     board_mask_capability: Option<bool>,
+    layer_dialog: bool,
+    /// Where the Layers… button was drawn, to open the table beside the form.
+    layer_button: Option<egui::Rect>,
+    layer_list: Option<Result<serde_json::Value, String>>,
+    layer_file: Option<PathBuf>,
+    layer_query: Option<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>>,
+
     consent: crate::report_consent::Consent,
     /// The row whose file the DM step sends privately, and the saved bundle to send instead of
     /// the original, once "Send the whole file privately" was chosen in the review.
@@ -286,9 +294,11 @@ pub struct App {
     written: std::collections::BTreeMap<PathBuf, (u64, std::time::SystemTime)>,
     /// The files already in the output folder that Dutchman did not make from the files being
     /// converted, while the window asks whether to replace them.
-    replace_confirm: Option<Vec<String>>,
+    replace_confirm: Option<Vec<dutchman::batch::Collision>>,
     /// The answer to that question for the run about to start.
-    replace_choice: Option<bool>,
+    replace_choice: Option<Vec<dutchman::batch::Collision>>,
+    /// The language of that window's own text; each file's reason stays English for now.
+    replace_locale: crate::i18n::Locale,
     /// Keep an explicit UI preview independent of the installed CLI.
     solidcraft_preview: bool,
     /// Where the search for `solidcraft-cli` looked, when it found none.
@@ -474,7 +484,7 @@ fn restore_choices(options: &mut ConvertOptions, settings: &Value) -> bool {
     options.board_bodies_explicit = settings
         .get("board_bodies")
         .and_then(Value::as_str)
-        .is_some_and(|s| matches!(s, "file" | "standard"));
+        .is_some_and(|s| matches!(s, "file" | "standard" | "none"));
     options.board_bodies = settings
         .get("board_bodies")
         .and_then(|v| v.as_str())
@@ -682,6 +692,12 @@ impl App {
             onshape_locale: crate::i18n::Locale::default(),
             onshape_note: None,
             board_mask_capability: None,
+            layer_dialog: false,
+            layer_button: None,
+            layer_list: None,
+            layer_file: None,
+            layer_query: None,
+
             inputs: Vec::new(),
             share_link: String::new(),
             pending_links: Vec::new(),
@@ -736,6 +752,7 @@ impl App {
             written: std::collections::BTreeMap::new(),
             replace_confirm: None,
             replace_choice: None,
+            replace_locale: crate::i18n::Locale::default(),
             solidcraft_preview: false,
             search_note,
             header_bottom: 72.0,
@@ -1052,7 +1069,17 @@ impl App {
 
     fn queue_link(&mut self, source: crate::paste::Source, ctx: &egui::Context) {
         if let crate::paste::Source::Onshape(link) = &source {
+            // The panel shows why the link can't be used, under its link field.
+            if dutchman::onshape::DocumentUrl::parse(link, None).is_err() {
+                self.onshape.link = link.clone();
+                self.onshape.open = true;
+                return;
+            }
             if !self.onshape.connected() {
+                self.notice = Some(
+                    crate::i18n::text(self.onshape_locale, crate::i18n::Text::OnshapeLinkKeys)
+                        .into(),
+                );
                 self.onshape.keep_link(link.clone(), ctx);
                 return;
             }
@@ -1181,6 +1208,14 @@ impl App {
                 }
                 Message::Note(note) => {
                     self.onshape_note = Some(note);
+                }
+                Message::Estimated(calls) => {
+                    let calls = dutchman::onshape::calls_text(calls);
+                    self.set_transfer_caption(crate::i18n::format(
+                        self.onshape_locale,
+                        crate::i18n::Text::OnshapeApiEstimate,
+                        &[("calls", &calls)],
+                    ));
                 }
                 Message::Calls(sent, needed) => {
                     self.set_transfer_caption(match needed {
@@ -1351,6 +1386,30 @@ impl App {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.starts_with('#'))
         {
+            if crate::onshape::looks_like_link(link) {
+                self.onshape.link = link.to_owned();
+                self.onshape.open = true;
+                match dutchman::onshape::DocumentUrl::parse(link, None) {
+                    // The panel shows why, under its link field.
+                    Err(_) => {}
+                    Ok(_) if !self.onshape.connected() => {
+                        self.notice = Some(
+                            crate::i18n::text(
+                                self.onshape_locale,
+                                crate::i18n::Text::OnshapeLinkKeys,
+                            )
+                            .into(),
+                        );
+                    }
+                    Ok(_) => {
+                        let source = crate::paste::Source::Onshape(link.to_owned());
+                        if !self.intake.queue.contains(&source) {
+                            self.intake.queue.push_back(source);
+                        }
+                    }
+                }
+                continue;
+            }
             if self.pending_links.len() >= 16 {
                 self.notice = Some("Add at most 16 share links at a time.".into());
                 break;
@@ -1422,7 +1481,15 @@ impl App {
         };
     }
 
-    /// Supplies the module mask capability for synthetic UI review.
+    /// Supplies a synthetic layer list for UI review.
+    #[doc(hidden)]
+    pub fn offer_layers_for_test(&mut self, value: serde_json::Value) {
+        self.layer_dialog = true;
+        self.layer_query = None;
+        self.layer_file = self.inputs.first().cloned();
+        self.layer_list = Some(Ok(value));
+    }
+
     #[cfg(feature = "test-support")]
     pub fn offer_board_mask_for_test(&mut self, supported: bool) {
         self.board_mask_capability = Some(supported);
@@ -1823,20 +1890,14 @@ impl App {
         let Some(out_dir) = self.out_dir.clone() else {
             return;
         };
-        let mut options = self.options.clone();
-        if options.replace && self.replace_choice.is_none() {
-            // Replacing is the user's explicit choice, but a file they made themselves is only
-            // replaced after one question that names it.
-            let files = dutchman::batch::unmade_outputs(&self.inputs, &out_dir, &options);
+        let options = self.options.clone();
+        if self.replace_choice.is_none() {
+            let files = dutchman::batch::collisions(&self.inputs, &out_dir, &options);
             if !files.is_empty() {
                 self.replace_confirm = Some(files);
                 return;
             }
         }
-        if self.replace_choice == Some(false) {
-            options.replace = false;
-        }
-        self.replace_choice = None;
         self.batch_report_key = None;
         self.batch_report_finished = false;
         self.batch_report_saved = None;
@@ -1910,12 +1971,13 @@ impl App {
                 self.consent.card = None;
                 self.rows.clear();
                 self.offset = 0;
-                Run::start(
+                Run::start_choices(
                     inputs,
                     out_dir,
                     &pending.options,
                     self.sender.clone(),
                     ctx.clone(),
+                    self.replace_choice.take().unwrap_or_default(),
                 )
             }
             RunKind::Retry { job, index } => {
@@ -2284,6 +2346,9 @@ impl App {
                     }
                 }
                 Message::Progress(Event::Finished(index, report)) => {
+                    if let Some(notice) = dutchman::json::solidcraft_notice(&report) {
+                        self.notice = Some(notice);
+                    }
                     self.ai_prompts.remove(&(self.offset + index));
                     // A file ended by Stop did not fail: it was not finished.
                     let stopped = self.diagnostic_stopped
@@ -3097,43 +3162,108 @@ impl App {
 
     /// The one question before replacing: which of the files already there Dutchman did not make
     /// from the files being converted. Cancelling keeps them and saves under numbered names.
+    fn move_result(&mut self, index: usize, target: PathBuf, replace: bool) -> Result<(), String> {
+        let row = self
+            .rows
+            .get_mut(index)
+            .ok_or("The result is no longer available.")?;
+        let source = row.output.as_ref().ok_or("The result has no saved file.")?;
+        move_result_file(source, &target, replace)?;
+        row.output = Some(target.clone());
+        if let Some(job) = row.job.as_mut() {
+            job.output = target;
+            job.requested = None;
+        }
+        Ok(())
+    }
+
     fn replace_window(&mut self, ctx: &egui::Context) {
-        let Some(files) = self.replace_confirm.clone() else {
+        let Some(files) = self.replace_confirm.as_mut() else {
             return;
         };
+        let locale = self.replace_locale;
+        let t = |text| crate::i18n::text(locale, text);
         let mut answer = None;
-        egui::Window::new("Replace files you made yourself")
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
-            .show(ctx, |ui| {
-                let many = files.len() != 1;
-                ui.label(format!(
-                    "Replace {} {} you made yourself?",
-                    files.len(),
-                    if many { "files" } else { "file" }
-                ));
-                for name in files.iter().take(5) {
-                    ui.label(name);
-                }
-                if files.len() > 5 {
-                    ui.label(format!("and {} more", files.len() - 5));
-                }
-                ui.label("Dutchman did not make these from the files being converted. A replaced file goes to the trash.");
-                ui.horizontal(|ui| {
-                    if ui.button("Replace").clicked() {
-                        answer = Some(true);
+        egui::Modal::new(egui::Id::new("existing-outputs")).show(ctx, |ui| {
+            ui.set_width(560.0_f32.min(ctx.content_rect().width() - 48.0));
+            ui.heading(t(crate::i18n::Text::ReplaceWindowHeading));
+            ui.label(t(crate::i18n::Text::ReplaceWindowExplain));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(t(crate::i18n::Text::ReplaceWindowReplaceAll))
+                    .clicked()
+                {
+                    for file in files.iter_mut() {
+                        file.replace = true;
                     }
-                    if ui.button("Cancel").clicked() {
-                        answer = Some(false);
+                }
+                if ui
+                    .button(t(crate::i18n::Text::ReplaceWindowKeepAll))
+                    .clicked()
+                {
+                    for file in files.iter_mut() {
+                        file.replace = false;
+                    }
+                }
+            });
+            egui::ScrollArea::vertical()
+                .max_height(256.0)
+                .show(ui, |ui| {
+                    for file in files.iter_mut() {
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [125.0, 24.0],
+                                egui::Label::new(
+                                    file.output.file_name().map_or_else(String::new, |name| {
+                                        name.to_string_lossy().into_owned()
+                                    }),
+                                )
+                                .truncate(),
+                            );
+                            ui.add_sized(
+                                [240.0, 24.0],
+                                egui::Label::new(egui::RichText::new(file.reason).weak())
+                                    .truncate(),
+                            );
+                            ui.radio_value(
+                                &mut file.replace,
+                                true,
+                                t(crate::i18n::Text::ReplaceWindowReplace),
+                            );
+                            ui.radio_value(
+                                &mut file.replace,
+                                false,
+                                t(crate::i18n::Text::ReplaceWindowKeepBoth),
+                            );
+                        });
                     }
                 });
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(t(crate::i18n::Text::ReplaceWindowStart))
+                            .fill(ui.visuals().selection.bg_fill),
+                    )
+                    .clicked()
+                {
+                    answer = Some(true);
+                }
+                if ui
+                    .button(t(crate::i18n::Text::ReplaceWindowCancel))
+                    .clicked()
+                {
+                    answer = Some(false);
+                }
             });
-        if let Some(replace) = answer {
-            self.replace_confirm = None;
-            self.replace_choice = Some(replace);
-            self.start(ctx);
+        });
+        if let Some(start) = answer {
+            let choices = self.replace_confirm.take();
+            if start {
+                self.replace_choice = choices;
+                self.start(ctx);
+            }
         }
     }
 
@@ -3250,11 +3380,14 @@ impl App {
             if self.inputs.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(theme::SPACE_4);
-                    ui.label(RichText::new("Drop design files, folders, ZIPs or link shortcuts here").heading());
                     ui.label(
-                        RichText::new("Fusion, Inventor, SolidWorks, FreeCAD, CATIA, Creo, NX, Creo View, Alibre Design, Rhino, ACIS, STEP and IGES")
-                        .small()
-                        .color(p.tide),
+                        RichText::new("Drop design files, folders, ZIPs or link shortcuts here")
+                            .heading(),
+                    );
+                    ui.label(
+                        RichText::new(crate::file_filters::drop_zone_formats())
+                            .small()
+                            .color(p.tide),
                     );
                     ui.add_space(theme::SPACE_4);
                 });
@@ -3407,20 +3540,22 @@ impl App {
                     self.doctor = Some(crate::doctor::Page::new(None));
                 }
             });
-            group_row(ui, &p, "From a link", |ui| {
+            group_row_labelled(ui, &p, "From a link", |ui, label_id| {
                 let enabled = !self.running();
                 let height = theme::control_height(ui);
                 // The field takes what the button leaves, so field and button share one row.
                 let button_room = 80.0;
-                let field = ui.add_enabled(
-                    enabled,
-                    egui::TextEdit::singleline(&mut self.share_link)
-                        .hint_text("Public Fusion or Google Drive file link")
-                        .char_limit(8192)
-                        .desired_width((ui.available_width() - button_room).clamp(120.0, 360.0))
-                        .min_size(egui::vec2(0.0, height))
-                        .vertical_align(Align::Center),
-                );
+                let field = ui
+                    .add_enabled(
+                        enabled,
+                        egui::TextEdit::singleline(&mut self.share_link)
+                            .hint_text("Onshape, public Fusion or Google Drive file link")
+                            .char_limit(8192)
+                            .desired_width((ui.available_width() - button_room).clamp(120.0, 360.0))
+                            .min_size(egui::vec2(0.0, height))
+                            .vertical_align(Align::Center),
+                    )
+                    .labelled_by(label_id);
                 if ui
                     .add_enabled(enabled, egui::Button::new("Add link"))
                     .clicked()
@@ -3497,6 +3632,38 @@ impl App {
             .labelled_by(name.id);
         preset_help(&response, preset_description(self.options.preset));
         ui.end_row();
+    }
+
+    /// Query board layers without blocking the window.
+    fn request_layer_list(&mut self, ctx: &egui::Context) {
+        self.layer_list = None;
+        self.layer_query = None;
+        let Some(path) = self.layer_file.clone() else {
+            return;
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.layer_query = Some(receiver);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = dutchman_core::module::find()
+                .ok_or_else(dutchman_core::module::missing_message)
+                .and_then(|program| {
+                    dutchman_core::module::layers(&program, &path, None, &Default::default())
+                        .map_err(|e| e.to_string())
+                });
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    /// The per-file layer choices, for UI review.
+    #[doc(hidden)]
+    pub fn layer_choices_for_test(&self, path: &Path) -> &[dutchman_core::module::LayerMapping] {
+        self.options
+            .file_layers
+            .get(path)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     /// The options everything is converted with: Preset, then Advanced, then the output format,
@@ -3671,6 +3838,208 @@ impl App {
             });
             ui.end_row();
         }
+        ui.label("Artwork layers");
+        let layers_button = ui.add_enabled(board, egui::Button::new("Layers…"));
+        self.layer_button = Some(layers_button.rect);
+        if layers_button.clicked() {
+            self.layer_dialog = true;
+            self.layer_file = self.inputs.first().cloned();
+            self.request_layer_list(ui.ctx());
+        }
+        ui.end_row();
+        if let Some(result) = self
+            .layer_query
+            .as_ref()
+            .and_then(|query| query.try_recv().ok())
+        {
+            self.layer_list = Some(result);
+            self.layer_query = None;
+        }
+        let mut query_requested = false;
+        if self.layer_dialog {
+            // Beside the form, level with its button: the left edge just right of the
+            // window's middle, where the results column is, so the form stays visible.
+            let screen = ui.ctx().content_rect();
+            let level = self
+                .layer_button
+                .map_or(screen.center().y, |b| b.center().y);
+            egui::Window::new("Layers")
+                .pivot(egui::Align2::LEFT_CENTER)
+                .default_pos(egui::pos2(screen.center().x + 24.0, level))
+                // A board can have dozens of layers: the table scrolls inside a window that
+                // stays below the header and above the Convert bar.
+                .max_height((screen.height() - 280.0).max(200.0))
+                .vscroll(true)
+                .constrain(true)
+                .open(&mut self.layer_dialog)
+                .show(ui.ctx(), |ui| {
+                    if self.inputs.len() > 1 {
+                        let before = self.layer_file.clone();
+                        egui::ComboBox::from_id_salt("layer_file")
+                            .selected_text(
+                                self.layer_file
+                                    .as_ref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default(),
+                            )
+                            .show_ui(ui, |ui| {
+                                for path in &self.inputs {
+                                    ui.selectable_value(
+                                        &mut self.layer_file,
+                                        Some(path.clone()),
+                                        path.display().to_string(),
+                                    );
+                                }
+                            });
+                        if before != self.layer_file {
+                            query_requested = true;
+                        }
+                    }
+                    match &self.layer_list {
+                        Some(Ok(value)) => {
+                            if let Some(rows) =
+                                value.get("layers").and_then(serde_json::Value::as_array)
+                            {
+                                egui::Grid::new("layer_table").striped(true).show(ui, |ui| {
+                                    for header in ["Layer", "Default drawing", "Draw as"] {
+                                        ui.label(header);
+                                    }
+                                    ui.end_row();
+                                    for row in rows {
+                                        let name = row
+                                            .get("name")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or("");
+                                        // The layer's type, when it has one, sits under its name
+                                        // in small text, which keeps the table beside the form.
+                                        let name_label = ui
+                                            .vertical(|ui| {
+                                                let label = ui.add(egui::Label::new(name).extend());
+                                                if let Some(kind) = row
+                                                    .get("kind")
+                                                    .and_then(serde_json::Value::as_str)
+                                                    .filter(|k| !k.is_empty())
+                                                {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(layer_kind_label(
+                                                                Some(kind),
+                                                            ))
+                                                            .small()
+                                                            .weak(),
+                                                        )
+                                                        .extend(),
+                                                    );
+                                                }
+                                                label
+                                            })
+                                            .inner;
+                                        ui.label(layer_role_label(
+                                            row.get("drawn_as")
+                                                .and_then(serde_json::Value::as_str)
+                                                .unwrap_or(""),
+                                        ));
+                                        let mut role = self
+                                            .layer_file
+                                            .as_ref()
+                                            .and_then(|path| self.options.file_layers.get(path))
+                                            .into_iter()
+                                            .flatten()
+                                            .find(|m| m.source == name)
+                                            .map(|m| m.role.clone())
+                                            .unwrap_or_default();
+                                        let before = role.clone();
+                                        egui::ComboBox::from_id_salt(("layer_role", name))
+                                            // One width for every choice, so the table does not
+                                            // grow when a longer one is picked.
+                                            .width(160.0)
+                                            .selected_text(if role.is_empty() {
+                                                "Default".to_owned()
+                                            } else {
+                                                layer_role_label(&role)
+                                            })
+                                            .show_ui(ui, |ui| {
+                                                for choice in [
+                                                    "",
+                                                    "silkscreen-top",
+                                                    "silkscreen-bottom",
+                                                    "mask-top",
+                                                    "mask-bottom",
+                                                    "paste-top",
+                                                    "paste-bottom",
+                                                    "mechanical",
+                                                    "none",
+                                                ] {
+                                                    ui.selectable_value(
+                                                        &mut role,
+                                                        choice.to_owned(),
+                                                        if choice.is_empty() {
+                                                            "Default".to_owned()
+                                                        } else {
+                                                            layer_role_label(choice)
+                                                        },
+                                                    );
+                                                }
+                                                for copper in rows
+                                                    .iter()
+                                                    .filter(|r| {
+                                                        r.get("drawn_as")
+                                                            .and_then(serde_json::Value::as_str)
+                                                            .is_some_and(|s| {
+                                                                s.starts_with("copper")
+                                                            })
+                                                    })
+                                                    .filter_map(|r| {
+                                                        r.get("name")
+                                                            .and_then(serde_json::Value::as_str)
+                                                    })
+                                                {
+                                                    let choice = format!("copper-{copper}");
+                                                    let text = layer_role_label(&choice);
+                                                    ui.selectable_value(&mut role, choice, text);
+                                                }
+                                            })
+                                            .response
+                                            .labelled_by(name_label.id);
+                                        if before != role {
+                                            if let Some(path) = &self.layer_file {
+                                                let mappings = self
+                                                    .options
+                                                    .file_layers
+                                                    .entry(path.clone())
+                                                    .or_default();
+                                                mappings.retain(|m| m.source != name);
+                                                if !role.is_empty() {
+                                                    mappings.push(
+                                                        dutchman_core::module::LayerMapping {
+                                                            source: name.to_owned(),
+                                                            role,
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                            }
+                        }
+                        Some(Err(message)) => {
+                            ui.label(message);
+                        }
+                        None => {
+                            ui.label(if self.layer_query.is_some() {
+                                "Reading board layers…"
+                            } else {
+                                "Choose a board file to list its layers."
+                            });
+                        }
+                    }
+                });
+        }
+        if query_requested {
+            self.request_layer_list(ui.ctx());
+        }
         let bodies_text = ui.fonts_mut(|fonts| {
             fonts.layout(
                 "Part bodies".to_owned(),
@@ -3688,8 +4057,20 @@ impl App {
                             "Standard (realistic part bodies)".to_owned()
                         }
                         dutchman_core::BoardBodies::File => crate::i18n::board_text("From file"),
+                        dutchman_core::BoardBodies::None => "None (placed parts only)".to_owned(),
                     })
                     .show_ui(ui, |ui| {
+                        if board_no_bodies_supported()
+                            && ui
+                                .selectable_value(
+                                    &mut self.options.board_bodies,
+                                    dutchman_core::BoardBodies::None,
+                                    "None (placed parts only)",
+                                )
+                                .changed()
+                        {
+                            self.options.board_bodies_explicit = true;
+                        }
                         if ui
                             .selectable_value(
                                 &mut self.options.board_bodies,
@@ -3713,9 +4094,17 @@ impl App {
                     })
                     .response
                     .labelled_by(bodies_label.id);
-                ui.small(crate::i18n::board_text(
-                    "From file keeps the board’s models; only missing models get stand-in bodies.",
-                ));
+                ui.small(match self.options.board_bodies {
+                    dutchman_core::BoardBodies::File => crate::i18n::board_text(
+                        "From file keeps the board’s models; only missing models get stand-in bodies.",
+                    ),
+                    dutchman_core::BoardBodies::Standard => {
+                        "Standard gives every part a realistic package body.".to_owned()
+                    }
+                    dutchman_core::BoardBodies::None => {
+                        "Placed parts only; no part bodies are added.".to_owned()
+                    }
+                });
             });
         });
         ui.end_row();
@@ -3806,7 +4195,8 @@ impl App {
             .labelled_by(name.id);
         ui.end_row();
         ui.label("Existing files");
-        ui.checkbox(&mut self.options.replace, "Replace existing files");
+        ui.checkbox(&mut self.options.replace, "Replace existing files")
+            .on_hover_text("You choose per file before it starts");
         ui.end_row();
         ui.label("Checks");
         {
@@ -4553,6 +4943,38 @@ impl App {
                 }
                 Ok(())
             }
+            Action::ReplaceResult(index, original) => {
+                if self.running() {
+                    return Ok(());
+                }
+                let confirmed = rfd::MessageDialog::new()
+                    .set_title("Replace the original")
+                    .set_description(format!("Replace {}?", display(&original)))
+                    .set_buttons(rfd::MessageButtons::OkCancel)
+                    .show();
+                if confirmed == rfd::MessageDialogResult::Ok {
+                    self.move_result(index, original, true)?;
+                }
+                Ok(())
+            }
+            Action::RenameResult(index) => {
+                if self.running() {
+                    return Ok(());
+                }
+                if let Some(path) = self.rows.get(index).and_then(|r| r.output.as_ref()) {
+                    let mut dialog = rfd::FileDialog::new().set_title("Rename converted file");
+                    if let Some(parent) = path.parent() {
+                        dialog = dialog.set_directory(parent);
+                    }
+                    if let Some(name) = path.file_name() {
+                        dialog = dialog.set_file_name(name.to_string_lossy());
+                    }
+                    if let Some(target) = dialog.save_file() {
+                        self.move_result(index, target, false)?;
+                    }
+                }
+                Ok(())
+            }
             Action::Reveal(path) => platform::reveal(&path),
             Action::SaveStep(path) => {
                 let bytes = crate::onshape::step_bytes(&path)?.ok_or_else(|| {
@@ -5062,6 +5484,8 @@ enum Action {
     Check(usize),
     Open(PathBuf),
     Reveal(PathBuf),
+    ReplaceResult(usize, PathBuf),
+    RenameResult(usize),
     Pick(Pick),
     Consent(usize),
     /// Send the row's file privately on Discord, or the saved bundle given.
@@ -5208,6 +5632,16 @@ fn row_ui(
                     }
                     if ui.button("Show in folder").clicked() {
                         action = Some(Action::Reveal(output.clone()));
+                    }
+                }
+            }
+            if !running {
+                if let Some(original) = row.job.as_ref().and_then(|job| job.requested.as_ref()) {
+                    if ui.button("Replace the original").clicked() {
+                        action = Some(Action::ReplaceResult(index, original.clone()));
+                    }
+                    if ui.button("Rename…").clicked() {
+                        action = Some(Action::RenameResult(index));
                     }
                 }
             }
@@ -5930,22 +6364,29 @@ fn middle_ellipsis(ui: &egui::Ui, text: &str, max_width: f32) -> String {
 /// One group of controls inside a panel, under a small heading. Where the window is wide the
 /// heading stands in the label column, left of its controls, to save a line.
 fn group_row(ui: &mut egui::Ui, p: &Palette, heading: &str, body: impl FnOnce(&mut egui::Ui)) {
+    group_row_labelled(ui, p, heading, |ui, _| body(ui));
+}
+
+fn group_row_labelled(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    heading: &str,
+    body: impl FnOnce(&mut egui::Ui, egui::Id),
+) {
     let text = RichText::new(heading).small().strong().color(p.tide);
     if is_wide(ui) {
         theme::control_row(ui, |ui| {
             let height = theme::control_height(ui);
-            ui.allocate_ui_with_layout(
+            let label = ui.allocate_ui_with_layout(
                 egui::vec2(LABEL_COLUMN, height),
                 Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.label(text);
-                },
+                |ui| ui.label(text).id,
             );
-            body(ui);
+            body(ui, label.inner);
         });
     } else {
-        ui.label(text);
-        theme::control_row(ui, body);
+        let label = ui.label(text);
+        theme::control_row(ui, |ui| body(ui, label.id));
     }
 }
 
@@ -6064,6 +6505,55 @@ fn preset_help(response: &egui::Response, description: &str) {
     });
 }
 
+/// A drawing role in plain words: `silkscreen-top` is "Silkscreen top", a copper role names
+/// its layer, and anything else is shown as the module wrote it.
+/// A layer's type in plain words: `courtyard` is "Courtyard", `3D body` stays "3D body".
+fn layer_kind_label(kind: Option<&str>) -> String {
+    let Some(kind) = kind.filter(|k| !k.is_empty()) else {
+        return "—".to_owned();
+    };
+    let mut chars = kind.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+fn layer_role_label(role: &str) -> String {
+    match role {
+        "" => "—".to_owned(),
+        "left-out" | "none" => "Left out".to_owned(),
+        "silkscreen-top" => "Silkscreen top".to_owned(),
+        "silkscreen-bottom" => "Silkscreen bottom".to_owned(),
+        "mask-top" => "Solder mask top".to_owned(),
+        "mask-bottom" => "Solder mask bottom".to_owned(),
+        "paste-top" => "Paste top".to_owned(),
+        "paste-bottom" => "Paste bottom".to_owned(),
+        "mechanical" => "Mechanical".to_owned(),
+        "outline" => "Board outline".to_owned(),
+        "copper-all" => "Copper, every layer".to_owned(),
+        other => match other.strip_prefix("copper-") {
+            Some(layer) => format!("Copper ({layer})"),
+            None => other.to_owned(),
+        },
+    }
+}
+
+fn board_no_bodies_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        dutchman_core::module::find()
+            .and_then(|p| dutchman_core::module::info(&p, &Default::default()).ok())
+            .is_some_and(|info| {
+                dutchman_core::module::read_option_accepts(
+                    info.read_options.as_ref(),
+                    "bodies",
+                    "none",
+                )
+            })
+    })
+}
+
 fn board_mask_supported() -> bool {
     static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SUPPORTED.get_or_init(|| {
@@ -6080,6 +6570,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn no_bodies_choice_survives_saved_settings() {
+        let mut restored = ConvertOptions::default();
+        restore_choices(&mut restored, &serde_json::json!({"board_bodies":"none"}));
+        assert_eq!(restored.board_bodies, dutchman_core::BoardBodies::None);
+        assert!(restored.board_bodies_explicit);
+        assert_eq!(saved_choices(&restored, false)["board_bodies"], "none");
+    }
 
     #[test]
     fn ai_buttons_keep_their_targets_when_labels_expire() {
@@ -6506,6 +7005,26 @@ mod tests {
             drop(harness);
             assert!(!scratch.exists());
         }
+    }
+
+    #[test]
+    fn onshape_root_in_share_field_explains_the_browser_address() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_eframe(|cc| App::new(cc));
+        h.run_steps(4);
+        h.get_by_label("From a link").click();
+        h.get_by_label("From a link")
+            .type_text("https://cad.onshape.com/documents/aaaaaaaaaaaaaaaaaaaaaaaa");
+        h.run_steps(2);
+        h.get_by_label("Add link").click();
+        h.run_steps(4);
+        assert!(h.state().pending_links.is_empty());
+        assert!(h.state().onshape.open);
+        // Shown once, in the panel under its link field; no footer notice repeats it.
+        assert_eq!(h.state().notice, None);
+        h.get_by_label(dutchman::onshape::LINK_HELP);
     }
 
     #[test]
@@ -8143,6 +8662,62 @@ mod tests {
                 .unwrap();
         }
     }
+
+    /// Each string of the "These files already exist" window with the English it had before it
+    /// moved to the catalogs.
+    const REPLACE_WINDOW_PLAIN: &[(crate::i18n::Text, &str)] = &[
+        (crate::i18n::Text::ReplaceWindowHeading, "These files already exist"),
+        (
+            crate::i18n::Text::ReplaceWindowExplain,
+            "Choose what happens to each before the conversion starts. Nothing will be asked while it runs.",
+        ),
+        (crate::i18n::Text::ReplaceWindowReplaceAll, "Replace all"),
+        (crate::i18n::Text::ReplaceWindowKeepAll, "Keep all"),
+        (crate::i18n::Text::ReplaceWindowReplace, "Replace"),
+        (crate::i18n::Text::ReplaceWindowKeepBoth, "Keep both"),
+        (crate::i18n::Text::ReplaceWindowStart, "Start"),
+        (crate::i18n::Text::ReplaceWindowCancel, "Cancel"),
+    ];
+
+    #[test]
+    fn the_replace_window_reads_as_before_in_a_language_with_every_string_pending() {
+        for locale in [crate::i18n::Locale::En, crate::i18n::Locale::De] {
+            for (text, english) in REPLACE_WINDOW_PLAIN {
+                assert_eq!(crate::i18n::text(locale, *text), *english, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_replace_window_draws_its_text_from_the_catalog() {
+        use egui_kittest::kittest::Queryable;
+        for locale in [crate::i18n::Locale::En, crate::i18n::Locale::De] {
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1280.0, 800.0))
+                .build_eframe(move |cc| {
+                    let mut app = App::new(cc);
+                    app.sync_state_path = None;
+                    app.replace_locale = locale;
+                    app.replace_confirm = Some(vec![dutchman::batch::Collision {
+                        output: PathBuf::from("/tmp/demo/Converted/bracket.sc"),
+                        reason: "not made by Dutchman",
+                        replace: false,
+                    }]);
+                    app
+                });
+            h.run_steps(4);
+            for (text, _) in REPLACE_WINDOW_PLAIN {
+                assert!(
+                    h.query_all_by_label(crate::i18n::text(locale, *text))
+                        .next()
+                        .is_some(),
+                    "{text:?}"
+                );
+            }
+            // The reason comes from the core crate and stays English.
+            h.get_by_label("not made by Dutchman");
+        }
+    }
 }
 
 #[cfg(all(test, feature = "test-support"))]
@@ -8188,5 +8763,113 @@ mod sync_refresh_tests {
         state.add_folder("/demo/Converted".into(), None);
         list.observe_shared(state);
         assert!(list.wanted);
+    }
+}
+
+/// Move a completed design. Rename refuses an occupied destination.
+fn move_result_file(source: &Path, target: &Path, replace: bool) -> Result<(), String> {
+    if source == target {
+        return Ok(());
+    }
+    if !replace && target.exists() {
+        return Err("That name already exists. Choose another name.".into());
+    }
+    std::fs::rename(source, target)
+        .map_err(|e| format!("Could not move the converted file: {e}. Choose another location."))
+}
+
+#[cfg(test)]
+mod result_file_tests {
+    use super::*;
+    #[test]
+    fn rename_keeps_existing_and_replace_moves_design() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("bracket.sc");
+        let new = dir.path().join("bracket (2).sc");
+        std::fs::write(&original, b"original").unwrap();
+        std::fs::write(&new, b"converted").unwrap();
+        assert!(move_result_file(&new, &original, false).is_err());
+        assert_eq!(std::fs::read(&original).unwrap(), b"original");
+        move_result_file(&new, &original, true).unwrap();
+        assert_eq!(std::fs::read(&original).unwrap(), b"converted");
+        let renamed = dir.path().join("renamed.sc");
+        move_result_file(&original, &renamed, false).unwrap();
+        assert!(!original.exists());
+        assert!(renamed.exists());
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod replace_screenshots {
+    use super::*;
+
+    #[test]
+    #[ignore = "renders GPU screenshots; set DUTCHMAN_GUI_SCREENSHOTS"]
+    fn replace_upfront_screenshots() {
+        let directory = PathBuf::from(std::env::var_os("DUTCHMAN_GUI_SCREENSHOTS").unwrap());
+        let directory = if directory.is_absolute() {
+            directory
+        } else {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(directory)
+        };
+        std::fs::create_dir_all(&directory).unwrap();
+        for case in 0..3 {
+            let finished = case == 1;
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1280.0, 800.0))
+                .build_eframe(move |cc| {
+                    crate::worker::convert_in_process_for_tests();
+                    crate::set_diagnostics_folder(PathBuf::from("/tmp/demo/diagnostics"));
+                    let mut app = App::new(cc);
+                    app.sync_state_path = None;
+                    app.preview_solidcraft(Some("0.52.0"));
+                    app.checker = Ok(PathBuf::from("/tmp/demo/solidcraft-cli"));
+                    app.inputs = ["bracket", "plate", "pin"].map(|name| PathBuf::from(format!("/tmp/demo/{name}.step"))).to_vec();
+                    app.size_inputs = Some(app.inputs.clone());
+                    app.out_dir = Some(PathBuf::from("/tmp/demo/Converted"));
+                    app.estimate_key = Some(app.current_estimate_key());
+                    if finished {
+                        let input = PathBuf::from("/tmp/demo/bracket.step");
+                        let output = PathBuf::from("/tmp/demo/Converted/bracket (2).sc");
+                        app.rows = vec![Row {
+                            input: input.clone(), output: Some(output.clone()), status: Status::Converted,
+                            progress: None, size: Some(4096),
+                            report: Some(serde_json::json!({"ok":true,"mode":"import","losses":[],"input":{"path":"/tmp/demo/bracket.step","format":"step"}})),
+                            job: Some(Job { project_files: None, fallback: None, input, output, replace: false,
+                                requested: Some(PathBuf::from("/tmp/demo/Converted/bracket.sc")), search: Default::default() }),
+                        }];
+                    } else {
+                        app.replace_confirm = Some([
+                            ("bracket", "not made by Dutchman", false),
+                            ("plate", "made by Dutchman from this file", true),
+                            ("pin", "edited since Dutchman made it", false),
+                        ].map(|(name, reason, replace)| dutchman::batch::Collision {
+                            output: PathBuf::from(format!("/tmp/demo/Converted/{name}.sc")), reason, replace,
+                        }).to_vec());
+                    }
+                    if case == 2 {
+                        app.replace_confirm = Some((1..=12).map(|n| dutchman::batch::Collision {
+                            output: PathBuf::from(format!("/tmp/demo/Converted/part-{n:02}.sc")),
+                            reason: "not made by Dutchman", replace: false,
+                        }).collect());
+                    }
+                    app
+                });
+            harness.ctx.set_theme(egui::Theme::Light);
+            harness.run_steps(16);
+            let image = harness.render().unwrap();
+            assert_eq!(image.dimensions(), (1280, 800));
+            image
+                .save(directory.join(if finished {
+                    "result.png"
+                } else if case == 2 {
+                    "many.png"
+                } else {
+                    "upfront.png"
+                }))
+                .unwrap();
+        }
     }
 }

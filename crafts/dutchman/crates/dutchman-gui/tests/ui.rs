@@ -10,9 +10,12 @@
 //! and eleven walkthrough frames in the sibling `walkthrough` directory. The ignored
 //! `consent_e2e::consent_e2e_live` test requires `DUTCHMAN_E2E_ENDPOINT` and sends only a
 //! synthetic fixture summary, marked with signature `e2e-test-desktop-consent-summary`.
-
+// Tests run their programs directly.
+#![allow(clippy::disallowed_methods)]
 // Test helpers outside `#[test]` functions are not covered by clippy.toml's test allowances.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+mod screenshot_state;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -64,8 +67,18 @@ fn harness() -> Harness<'static, App> {
 fn convert(harness: &mut Harness<'static, App>) {
     harness.run_steps(8);
     harness.get_by_label("Convert").click_accesskit();
-    harness.step();
+    harness.run_steps(8);
+    if harness
+        .query_by_label("These files already exist")
+        .is_some()
+    {
+        harness.get_by_label("Start").click_accesskit();
+        harness.step();
+    }
     wait_for_conversion(harness);
+    assert!(harness
+        .query_by_label("These files already exist")
+        .is_none());
 }
 
 #[test]
@@ -229,20 +242,14 @@ fn header_checkbox_clicks_survive_module_controls_changing() {
 #[test]
 #[ignore = "renders GPU screenshots; set DUTCHMAN_GUI_SCREENSHOTS"]
 fn app_layout_screenshots() {
-    let demo = PathBuf::from("/tmp/demo");
+    let demo = screenshot_state::demo();
     if std::env::var_os("DUTCHMAN_LAYOUT_SHOTS_CHILD").is_none() {
         std::fs::create_dir_all(&demo).unwrap();
+        let screenshot_state = screenshot_state::State::new();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "app_layout_screenshots"])
             .env("DUTCHMAN_LAYOUT_SHOTS_CHILD", "1")
-            .env_remove("DUTCHMAN_USER_DIR")
-            .env("HOME", &demo)
-            .env_remove("DUTCHMAN_USER_DIR")
-            .env("LOCALAPPDATA", &demo)
-            .env("XDG_CONFIG_HOME", demo.join("config"))
-            .env("XDG_CACHE_HOME", demo.join("cache"))
-            .env("XDG_DATA_HOME", demo.join("data"))
-            .env("XDG_STATE_HOME", demo.join("state"))
+            .envs(screenshot_state.env())
             .status()
             .unwrap();
         assert!(status.success());
@@ -328,6 +335,76 @@ fn app_layout_screenshots() {
         }
     }
     std::fs::write(dir.join("layout.md"), index).unwrap();
+}
+
+/// The circuit board Part bodies list open, day and night, with an electronics module on PATH
+/// that advertises `none`:
+/// `DUTCHMAN_GUI_SCREENSHOTS=<dir> PATH=<module dir>:$PATH cargo test -p dutchman-gui
+/// --features test-support --test ui -- --ignored --exact board_bodies_screenshots`.
+#[cfg(feature = "test-support")]
+#[test]
+#[ignore = "renders GPU screenshots; set DUTCHMAN_GUI_SCREENSHOTS and put a module on PATH"]
+fn board_bodies_screenshots() {
+    let dir = PathBuf::from(std::env::var_os("DUTCHMAN_GUI_SCREENSHOTS").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut index = String::new();
+    for (theme, name) in [
+        (ThemePreference::Light, "day"),
+        (ThemePreference::Dark, "night"),
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        let input = work.path().join("controller-board.PcbDoc");
+        std::fs::copy(fixture("synthetic_cube.ipt"), &input).unwrap();
+        let out = work.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_eframe(|cc| test_app(cc));
+        harness.ctx.set_theme(theme);
+        harness.state_mut().add_inputs([input]);
+        harness.state_mut().set_out_dir(out);
+        harness.state_mut().set_verify(false);
+        harness.state_mut().set_checker_for_test(true);
+        harness.state_mut().preview_solidcraft(Some("0.50.0"));
+        harness.run_steps(8);
+        harness.get_by_label("Advanced").click_accesskit();
+        harness.run_steps(8);
+        let combo = harness
+            .query_all_by_label("Part bodies")
+            .find(|node| node.accesskit_node().role() == egui::accesskit::Role::ComboBox)
+            .unwrap();
+        combo.scroll_to_me();
+        harness.run_steps(8);
+        harness
+            .query_all_by_label("Part bodies")
+            .find(|node| node.accesskit_node().role() == egui::accesskit::Role::ComboBox)
+            .unwrap()
+            .click();
+        harness.run_steps(8);
+        assert!(harness.query_by_label("None (placed parts only)").is_some());
+        shot(
+            &mut harness,
+            &dir,
+            &mut index,
+            "board-bodies-open",
+            name,
+            "Circuit board Part bodies list open, with None (placed parts only).",
+        );
+        harness.get_by_label("None (placed parts only)").click();
+        harness.run_steps(8);
+        assert!(harness
+            .query_by_label("Placed parts only; no part bodies are added.")
+            .is_some());
+        shot(
+            &mut harness,
+            &dir,
+            &mut index,
+            "board-bodies-none",
+            name,
+            "None picked: the hint says what it does.",
+        );
+    }
+    std::fs::write(dir.join("board-bodies.md"), index).unwrap();
 }
 
 #[test]
@@ -627,18 +704,14 @@ fn fusion_install_screenshots() {
     let Some(language) = std::env::var_os("DUTCHMAN_FUSION_SHOT_LANGUAGE") else {
         std::fs::create_dir_all("/tmp/demo").unwrap();
         for language in ["en", "de"] {
+            let screenshot_state = screenshot_state::State::new();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "fusion_install_screenshots"])
                 .env("DUTCHMAN_FUSION_SHOT_LANGUAGE", language)
                 .env("DUTCHMAN_LANGUAGE", language)
                 .env("DUTCHMAN_GUI_SCREENSHOTS", &dir)
-                .env_remove("DUTCHMAN_USER_DIR")
-                .env("HOME", "/tmp/demo")
-                .env_remove("DUTCHMAN_USER_DIR")
-                .env("XDG_CONFIG_HOME", "/tmp/demo/config")
-                .env("XDG_CACHE_HOME", "/tmp/demo/cache")
-                .env("XDG_STATE_HOME", "/tmp/demo/state")
                 .current_dir("/tmp/demo")
+                .envs(screenshot_state.env())
                 .status()
                 .unwrap();
             assert!(status.success());
@@ -730,7 +803,22 @@ fn an_existing_file_in_the_output_folder_is_kept_and_the_new_design_is_numbered(
         .add_inputs([fixture("synthetic_cube.ipt")]);
     harness.state_mut().set_out_dir(out.path().to_path_buf());
     harness.state_mut().set_verify(false);
-    convert(&mut harness);
+    harness.run_steps(8);
+    harness.get_by_label("Convert").click_accesskit();
+    harness.run_steps(8);
+    assert!(harness
+        .query_by_label("These files already exist")
+        .is_some());
+    assert!(harness.query_by_label("synthetic_cube.sc").is_some());
+    assert!(!out.path().join("synthetic_cube (2).sc").exists());
+    harness.get_by_label("Keep all").click_accesskit();
+    harness.run_steps(8);
+    harness.get_by_label("Start").click_accesskit();
+    harness.step();
+    wait_for_conversion(&mut harness);
+    assert!(harness
+        .query_by_label("These files already exist")
+        .is_none());
     assert_eq!(harness.state().rows()[0].status, Status::Converted);
     assert_eq!(
         std::fs::read(out.path().join("synthetic_cube.sc")).unwrap(),
@@ -742,12 +830,13 @@ fn an_existing_file_in_the_output_folder_is_kept_and_the_new_design_is_numbered(
     );
     assert!(out.path().join("synthetic_cube (2).sc").is_file());
     assert!(out.path().join("synthetic_cube (2).report.json").is_file());
+    assert!(harness.query_by_label("Replace the original").is_some());
+    assert!(harness.query_by_label("Rename…").is_some());
 }
 
-/// Replacing is asked once, and the question names only the files Dutchman did not make from
-/// the files being converted. "Replace" replaces them; "Cancel" keeps them and numbers.
+/// All collisions are listed up front; per-file choices are applied without questions during the run.
 #[test]
-fn replacing_asks_once_and_lists_only_files_dutchman_did_not_make() {
+fn replacing_asks_once_and_lists_all_existing_outputs_before_start() {
     std::env::set_var("DUTCHMAN_NO_TRASH", "1");
     for replace in [true, false] {
         let out = tempfile::tempdir().unwrap();
@@ -775,17 +864,24 @@ fn replacing_asks_once_and_lists_only_files_dutchman_did_not_make() {
         harness.get_by_label("Convert").click_accesskit();
         harness.run_steps(8);
         assert!(harness
-            .query_by_label("Replace 1 file you made yourself?")
+            .query_by_label("These files already exist")
             .is_some());
         assert!(harness.query_by_label("synthetic_cube.sc").is_some());
-        assert!(harness.query_by_label("generated_unit_cube.sc").is_none());
-        harness
-            .get_by_label(if replace { "Replace" } else { "Cancel" })
-            .click_accesskit();
+        assert!(harness.query_by_label("generated_unit_cube.sc").is_some());
+        if !replace {
+            // Preserve the same-source default while keeping the edited design.
+            harness
+                .query_all_by_label("Keep both")
+                .nth(1)
+                .unwrap()
+                .click_accesskit();
+            harness.run_steps(8);
+        }
+        harness.get_by_label("Start").click_accesskit();
         harness.step();
         wait_for_conversion(&mut harness);
         assert!(harness
-            .query_by_label("Replace 1 file you made yourself?")
+            .query_by_label("These files already exist")
             .is_none());
         let mine = std::fs::read(out.path().join("synthetic_cube.sc")).unwrap();
         if replace {
@@ -1063,20 +1159,14 @@ fn converting_again_never_overwrites_a_file_changed_since_it_was_written() {
 #[ignore = "renders GPU screenshots; set DUTCHMAN_GUI_SCREENSHOTS"]
 fn replace_existing_files_screenshots() {
     // Settings and paths are neutral, so the images show nothing of this machine.
-    let demo = PathBuf::from("/tmp/demo");
+    let demo = screenshot_state::demo();
     if std::env::var_os("DUTCHMAN_REPLACE_SHOTS_CHILD").is_none() {
         std::fs::create_dir_all(&demo).unwrap();
+        let screenshot_state = screenshot_state::State::new();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "replace_existing_files_screenshots"])
             .env("DUTCHMAN_REPLACE_SHOTS_CHILD", "1")
-            .env_remove("DUTCHMAN_USER_DIR")
-            .env("HOME", &demo)
-            .env_remove("DUTCHMAN_USER_DIR")
-            .env("LOCALAPPDATA", &demo)
-            .env("XDG_CONFIG_HOME", demo.join("config"))
-            .env("XDG_CACHE_HOME", demo.join("cache"))
-            .env("XDG_DATA_HOME", demo.join("data"))
-            .env("XDG_STATE_HOME", demo.join("state"))
+            .envs(screenshot_state.env())
             .status()
             .unwrap();
         assert!(status.success());
@@ -1151,19 +1241,15 @@ fn replace_existing_files_screenshots() {
 #[ignore = "renders GPU screenshots; set DUTCHMAN_GUI_SCREENSHOTS"]
 fn openscad_screenshots() {
     // Settings and paths are neutral, so the image shows nothing of this machine.
-    let demo = PathBuf::from("/tmp/demo");
+    let demo = screenshot_state::demo();
     if std::env::var_os("DUTCHMAN_OPENSCAD_SHOTS_CHILD").is_none() {
         std::fs::create_dir_all(demo.join("tmp")).unwrap();
+        let screenshot_state = screenshot_state::State::new();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "openscad_screenshots"])
             .env("DUTCHMAN_OPENSCAD_SHOTS_CHILD", "1")
-            .env("HOME", &demo)
-            .env("LOCALAPPDATA", &demo)
-            .env("XDG_CONFIG_HOME", demo.join("config"))
-            .env("XDG_CACHE_HOME", demo.join("cache"))
-            .env("XDG_DATA_HOME", demo.join("data"))
-            .env("XDG_STATE_HOME", demo.join("state"))
             .env("TMPDIR", demo.join("tmp"))
+            .envs(screenshot_state.env())
             .status()
             .unwrap();
         assert!(status.success());
@@ -1347,12 +1433,12 @@ fn screenshots() {
         );
         for (found, case, update, width) in [
             (Some("0.50.9"), "current", false, 1120.0),
-            (Some("0.55.0"), "newer", false, 1120.0),
-            (Some("0.55.0"), "newer-update", true, 1120.0),
+            (Some("0.58.0"), "newer", false, 1120.0),
+            (Some("0.58.0"), "newer-update", true, 1120.0),
             (Some("0.17.9"), "too-old", false, 1120.0),
             (Some("0.24.0"), "older-history", false, 1120.0),
             (None, "none-found", false, 1120.0),
-            (Some("0.55.0"), "narrow", true, 760.0),
+            (Some("0.58.0"), "narrow", true, 760.0),
         ] {
             let mut preview = Harness::builder()
                 .with_size(egui::vec2(width, 680.0))
@@ -1806,13 +1892,14 @@ fn solidcraft_status_panel_waits_for_a_click_and_shares_version_notices() {
         return;
     }
     for (found, expected) in [
-        (Some("0.55.0"), "is newer than this Dutchman knows"),
+        (Some("0.58.0"), "is newer than this Dutchman knows"),
         (Some("0.17.9"), "is too old to open Dutchman's designs"),
         (
             Some("0.24.0"),
             "A newer SolidCraft keeps more of their history.",
         ),
-        (Some("0.50.0"), "SolidCraft 0.50 is installed."),
+        // 0.50 now loses split-face history (the 0.24 row covers that notice); 0.53 is current.
+        (Some("0.53.0"), "SolidCraft 0.53 is installed."),
         (None, "SolidCraft not found. Install SolidCraft"),
     ] {
         let mut harness = Harness::builder()
@@ -3251,9 +3338,7 @@ fn ask_ai_copies_every_time_and_after_a_new_conversion() {
     assert_eq!(copied_texts(&harness), std::slice::from_ref(&first));
     harness.run_steps(8);
     // Converting again replaces the card: no stale prompt or Copied, and the button works.
-    harness.get_by_label("Convert").click_accesskit();
-    harness.step();
-    wait_for_conversion(&mut harness);
+    convert(&mut harness);
     harness.run_steps(8);
     assert!(harness.query_by_label(COPIED).is_none());
     assert!(harness
@@ -6016,6 +6101,71 @@ mod paste_inputs {
         assert_eq!(h.state().rows()[0].status, Status::Converted);
     }
 
+    fn slow_fetch(
+        link: String,
+        folder: &Path,
+        progress: &mut dyn dutchman::onshape::FetchProgress,
+    ) -> Result<PathBuf, String> {
+        std::thread::sleep(Duration::from_millis(1500));
+        fetch(link, folder, progress)
+    }
+
+    #[test]
+    fn a_fetch_of_fifty_calls_or_fewer_says_how_many_calls_it_uses_before_it_starts() {
+        let (mut h, _output) = estimating_window(small_estimate, slow_fetch);
+        let started = Instant::now();
+        while h
+            .query_by_label("This download uses about 50 of your Onshape API calls.")
+            .is_none()
+        {
+            assert!(started.elapsed() < Duration::from_secs(20), "no estimate");
+            std::thread::sleep(Duration::from_millis(20));
+            h.step();
+        }
+        // It is only said, not asked: no question and no Continue button.
+        assert!(h.query_by_label("Continue").is_none());
+        wait_for_conversion(&mut h);
+        assert_eq!(h.state().rows()[0].status, Status::Converted);
+    }
+
+    #[test]
+    fn the_onshape_panel_offers_the_no_key_route_first_and_says_why() {
+        for connected in [false, true] {
+            let mut h = window(connected);
+            if connected {
+                h.get_by_label("Onshape connected ✓").click_accesskit();
+            } else {
+                h.get_by_label("Connect Onshape").click_accesskit();
+            }
+            h.run_steps(6);
+            let top = |h: &Harness<'_, App>, label: &str| h.get_by_label(label).rect().top();
+            let first = top(&h, "Export without an API key (recommended)");
+            let why = top(
+                &h,
+                "CAD Lifeboat exports the design from Onshape for you, so no Onshape API calls are used.",
+            );
+            let button = top(&h, "Open with CAD Lifeboat (no API key)");
+            let keys = top(&h, "Or use your own API keys");
+            assert!(first < why && why < button && button < keys, "{connected}");
+        }
+    }
+
+    #[test]
+    fn the_cad_lifeboat_button_enables_once_a_link_is_pasted() {
+        let mut h = window(true);
+        h.get_by_label("Onshape connected ✓").click_accesskit();
+        h.run_steps(4);
+        let field = h.get_by_label("Paste your Onshape document link (Part Studio or assembly)");
+        field.focus();
+        h.step();
+        h.input_mut().events.push(egui::Event::Paste(LINK.into()));
+        h.run_steps(3);
+        assert!(!h
+            .get_by_label("Open with CAD Lifeboat (no API key)")
+            .accesskit_node()
+            .is_disabled());
+    }
+
     #[test]
     fn a_panicking_onshape_fetch_still_ends_the_job() {
         assert!(fetch_error_message(panicking_fetch).contains("stopped unexpectedly"));
@@ -7923,16 +8073,13 @@ fn failed_card_for_drawing(name: &str) -> (Harness<'static, App>, tempfile::Temp
 fn drawing_screenshots() {
     if std::env::var_os("DUTCHMAN_DRAWING_SCREENSHOT_CHILD").is_none() {
         // Neutral paths, so no screenshot shows the machine that rendered it.
-        let state = PathBuf::from("/tmp/demo");
+        let state = screenshot_state::demo();
         std::fs::create_dir_all(&state).unwrap();
+        let screenshot_state = screenshot_state::State::new();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "drawing_screenshots"])
             .env("DUTCHMAN_DRAWING_SCREENSHOT_CHILD", "1")
-            .env_remove("DUTCHMAN_USER_DIR")
-            .env("HOME", &state)
-            .env_remove("DUTCHMAN_USER_DIR")
-            .env("LOCALAPPDATA", &state)
-            .env("XDG_STATE_HOME", &state)
+            .envs(screenshot_state.env())
             .status()
             .unwrap();
         assert!(status.success());
@@ -7940,7 +8087,7 @@ fn drawing_screenshots() {
     }
     let dir = PathBuf::from(std::env::var_os("DUTCHMAN_GUI_SCREENSHOTS").unwrap());
     std::fs::create_dir_all(&dir).unwrap();
-    let work = PathBuf::from("/tmp/demo/in");
+    let work = screenshot_state::demo().join("in");
     std::fs::create_dir_all(&work).unwrap();
     let mut index = String::new();
     // The app has no German text yet: the German set shows a long German file name.
@@ -7969,15 +8116,18 @@ fn drawing_screenshots() {
             harness.state_mut().add_inputs([input.clone()]);
             harness
                 .state_mut()
-                .set_out_dir(PathBuf::from("/tmp/demo/out"));
+                .set_out_dir(screenshot_state::demo().join("out"));
             harness
                 .state_mut()
-                .set_diagnostic_log(PathBuf::from("/tmp/demo/log.jsonl"));
+                .set_diagnostic_log(screenshot_state::demo().join("log.jsonl"));
             harness.state_mut().preview_solidcraft(Some("0.50.0"));
             harness.state_mut().set_verify(false);
             convert(&mut harness);
             assert_eq!(harness.state().rows()[0].status, Status::Failed);
             harness.run_steps(8);
+            assert!(harness
+                .query_by_label("Changed since last convert")
+                .is_none());
             shot(
                 &mut harness,
                 &dir,
@@ -8074,9 +8224,20 @@ fn up_axis_screenshots() {
 #[test]
 #[ignore = "renders GPU screenshots; set DUTCHMAN_GUI_SCREENSHOTS"]
 fn inner_copper_screenshots() {
+    if std::env::var_os("DUTCHMAN_COPPER_SHOTS_CHILD").is_none() {
+        let screenshot_state = screenshot_state::State::new();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "inner_copper_screenshots"])
+            .env("DUTCHMAN_COPPER_SHOTS_CHILD", "1")
+            .envs(screenshot_state.env())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let dir = PathBuf::from(std::env::var_os("DUTCHMAN_GUI_SCREENSHOTS").unwrap());
     std::fs::create_dir_all(&dir).unwrap();
-    let demo = PathBuf::from("/tmp/demo");
+    let demo = screenshot_state::demo();
     let designs = demo.join("Designs");
     std::fs::create_dir_all(&designs).unwrap();
     let mut index = String::new();
@@ -8136,13 +8297,25 @@ fn settings_names_the_electronics_module() {
 #[ignore = "renders GPU screenshots; set DUTCHMAN_GUI_SCREENSHOTS"]
 fn electronics_settings_screenshots() {
     if std::env::var_os("DUTCHMAN_MODULE_SHOTS_CHILD").is_none() {
-        let demo = PathBuf::from("/tmp/demo");
+        let screenshot_state = screenshot_state::State::new();
+        let demo = screenshot_state
+            .env()
+            .into_iter()
+            .find(|(key, _)| *key == "DUTCHMAN_SCREENSHOT_DEMO")
+            .unwrap()
+            .1;
         let app = demo.join("app");
         std::fs::create_dir_all(&app).unwrap();
         let child = app.join("settings-ui");
         std::fs::copy(std::env::current_exe().unwrap(), &child).unwrap();
         for state in ["missing", "bundled", "user-newer"] {
-            let modules = demo.join("data/dutchman/modules");
+            let modules = screenshot_state
+                .env()
+                .into_iter()
+                .find(|(key, _)| *key == "DUTCHMAN_USER_DIR")
+                .unwrap()
+                .1
+                .join("modules");
             std::fs::create_dir_all(&modules).unwrap();
             let module = modules.join("dutchman-electronics");
             let bundled = app.join("dutchman-electronics");
@@ -8177,13 +8350,8 @@ fn electronics_settings_screenshots() {
             let status = std::process::Command::new(&child)
                 .args(["--ignored", "--exact", "electronics_settings_screenshots"])
                 .env("DUTCHMAN_MODULE_SHOTS_CHILD", state)
-                .env_remove("DUTCHMAN_USER_DIR")
-                .env("HOME", &demo)
-                .env_remove("DUTCHMAN_USER_DIR")
-                .env("XDG_DATA_HOME", demo.join("data"))
-                .env("XDG_CONFIG_HOME", demo.join("config"))
-                .env("XDG_STATE_HOME", demo.join("state"))
-                .env("PATH", "/tmp/demo/bin")
+                .env("PATH", demo.join("bin"))
+                .envs(screenshot_state.env())
                 .status()
                 .unwrap();
             assert!(status.success());
@@ -8193,10 +8361,12 @@ fn electronics_settings_screenshots() {
     }
     let state = std::env::var("DUTCHMAN_MODULE_SHOTS_CHILD").unwrap();
     let expected = match state.as_str() {
-        "bundled" => Some(PathBuf::from("/tmp/demo/app/dutchman-electronics")),
-        "user-newer" => Some(PathBuf::from(
-            "/tmp/demo/data/dutchman/modules/dutchman-electronics",
-        )),
+        "bundled" => Some(screenshot_state::demo().join("app/dutchman-electronics")),
+        "user-newer" => Some(
+            PathBuf::from(std::env::var_os("DUTCHMAN_USER_DIR").unwrap())
+                .join("modules/dutchman-electronics"),
+        ),
+
         "missing" => None,
         _ => panic!("unknown screenshot state"),
     };
@@ -8346,21 +8516,17 @@ fn settings_panel_height_is_the_same_before_and_after_a_module_check() {
 #[test]
 #[ignore = "renders settings update screenshots"]
 fn settings_updates_screenshots() {
-    let demo = PathBuf::from("/tmp/demo");
+    let demo = screenshot_state::demo();
     if std::env::var_os("DUTCHMAN_SETTINGS_SHOTS_CHILD").is_none() {
         std::fs::create_dir_all(&demo).unwrap();
         for locale in ["en-US", "de-DE"] {
+            let screenshot_state = screenshot_state::State::new();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "settings_updates_screenshots"])
                 .env("DUTCHMAN_SETTINGS_SHOTS_CHILD", locale)
                 .env("LANG", format!("{locale}.UTF-8"))
                 .env("LC_ALL", format!("{locale}.UTF-8"))
-                .env_remove("DUTCHMAN_USER_DIR")
-                .env("HOME", &demo)
-                .env_remove("DUTCHMAN_USER_DIR")
-                .env("XDG_CONFIG_HOME", demo.join(locale).join("config"))
-                .env("XDG_DATA_HOME", demo.join(locale).join("data"))
-                .env("XDG_STATE_HOME", demo.join(locale).join("state"))
+                .envs(screenshot_state.env())
                 .status()
                 .unwrap();
             assert!(status.success());
@@ -8434,17 +8600,14 @@ fn settings_updates_screenshots() {
 #[test]
 #[ignore = "renders module update screenshots"]
 fn module_update_screenshots() {
-    let demo = PathBuf::from("/tmp/demo");
+    let demo = screenshot_state::demo();
     if std::env::var_os("DUTCHMAN_MODULE_SHOTS_CHILD").is_none() {
         std::fs::create_dir_all(&demo).unwrap();
+        let screenshot_state = screenshot_state::State::new();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "module_update_screenshots"])
             .env("DUTCHMAN_MODULE_SHOTS_CHILD", "1")
-            .env_remove("DUTCHMAN_USER_DIR")
-            .env("HOME", &demo)
-            .env_remove("DUTCHMAN_USER_DIR")
-            .env("XDG_DATA_HOME", demo.join("data"))
-            .env("XDG_STATE_HOME", demo.join("state"))
+            .envs(screenshot_state.env())
             .status()
             .unwrap();
         assert!(status.success());
@@ -8558,6 +8721,49 @@ fn installed_sync_switch_screenshot() {
     );
 }
 
+/// The Onshape panel at 1280x800, English, day: without keys and with saved keys, each with a
+/// document link pasted. Run it with `DUTCHMAN_GUI_SCREENSHOTS=<folder>`.
+#[cfg(feature = "test-support")]
+#[test]
+#[ignore = "renders GPU screenshots; set DUTCHMAN_GUI_SCREENSHOTS"]
+fn onshape_panel_screenshots() {
+    let dir = PathBuf::from(std::env::var_os("DUTCHMAN_GUI_SCREENSHOTS").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let link = "https://acme.onshape.com/documents/aaaaaaaaaaaaaaaaaaaaaaaa/w/bbbbbbbbbbbbbbbbbbbbbbbb/e/cccccccccccccccccccccccc";
+    let cad = tempfile::tempdir().unwrap();
+    let mut index = String::new();
+    for connected in [false, true] {
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_eframe(|cc| test_app(cc));
+        h.ctx.set_theme(ThemePreference::Light);
+        if connected {
+            h.state_mut().preview_onshape_enterprise(Some(link), "");
+        } else {
+            h.state_mut()
+                .preview_onshape_lifeboat(link, cad.path().to_path_buf());
+        }
+        h.run_steps(8);
+        shot(
+            &mut h,
+            &dir,
+            &mut index,
+            if connected {
+                "onshape-panel-keys"
+            } else {
+                "onshape-panel-no-keys"
+            },
+            "day",
+            if connected {
+                "Onshape panel with saved API keys and a link pasted."
+            } else {
+                "Onshape panel with no API keys and a link pasted."
+            },
+        );
+    }
+    std::fs::write(dir.join("index-onshape-panel.md"), index).unwrap();
+}
+
 /// A file dropped on the window while a conversion runs joins the list and says so; it is
 /// never silently ignored.
 #[cfg(feature = "test-support")]
@@ -8618,5 +8824,102 @@ fn a_file_dropped_during_a_conversion_joins_the_list() {
                 .save(dir.join(format!("drop-while-converting-{name}.png")))
                 .unwrap();
         }
+    }
+}
+
+/// The Layers table of a real board: our CC0 Altium `mech-layer-kinds.PcbDoc`, whose layer list
+/// (`tests/fixtures/mech-layer-kinds.layers.json`) is electronics module 0.2.0's `layers --json`.
+/// Set `DUTCHMAN_GUI_SCREENSHOTS=<dir>` to save it, day and night, before and after a choice.
+#[test]
+fn board_layers_dialog_picks_role() {
+    let layers: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/mech-layer-kinds.layers.json")).unwrap();
+    let screenshots = std::env::var_os("DUTCHMAN_GUI_SCREENSHOTS").map(PathBuf::from);
+    let mut index = String::new();
+    for (theme, name) in [
+        (ThemePreference::Light, "day"),
+        (ThemePreference::Dark, "night"),
+    ] {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_eframe(|cc| test_app(cc));
+        harness.ctx.set_theme(theme);
+        harness
+            .state_mut()
+            .add_inputs([PathBuf::from("mech-layer-kinds.PcbDoc")]);
+        harness.run_steps(8);
+        harness.get_by_label("Advanced").click_accesskit();
+        harness.run_steps(8);
+        harness.get_by_label("Layers…").scroll_to_me();
+        harness.run_steps(8);
+        harness.get_by_label("Layers…").click_accesskit();
+        // The click starts a real layer query; the board's list replaces it once it has run.
+        harness.run_steps(8);
+        harness.state_mut().offer_layers_for_test(layers.clone());
+        harness.run_steps(8);
+        if let Some(dir) = &screenshots {
+            std::fs::create_dir_all(dir).unwrap();
+            shot(
+                &mut harness,
+                dir,
+                &mut index,
+                "board-layers-open",
+                name,
+                "The Layers table of a board with typed mechanical layers, beside the form.",
+            );
+        }
+        for label in ["Top Courtyard", "Courtyard", "Component outline"] {
+            assert!(
+                harness.query_all_by_label(label).next().is_some(),
+                "{label}"
+            );
+        }
+        let combo = |node: &egui_kittest::Node<'_>| {
+            node.accesskit_node().role() == egui::accesskit::Role::ComboBox
+        };
+        harness
+            .query_all_by_label("Top Courtyard")
+            .find(combo)
+            .unwrap()
+            .scroll_to_me();
+        harness.run_steps(8);
+        harness
+            .query_all_by_label("Top Courtyard")
+            .find(combo)
+            .unwrap()
+            .click();
+        harness.run_steps(8);
+        // "Silkscreen top" is also Top Overlay's default drawing; click the list's choice.
+        harness
+            .query_all_by_label("Silkscreen top")
+            .find(|node| node.accesskit_node().role() != egui::accesskit::Role::Label)
+            .unwrap()
+            .click();
+        harness.run_steps(8);
+        assert_eq!(
+            harness
+                .state()
+                .layer_choices_for_test(Path::new("mech-layer-kinds.PcbDoc")),
+            &["Top Courtyard=silkscreen-top"
+                .parse::<dutchman_core::module::LayerMapping>()
+                .unwrap()]
+        );
+        assert!(harness
+            .state()
+            .layer_choices_for_test(Path::new("another.PcbDoc"))
+            .is_empty());
+        if let Some(dir) = &screenshots {
+            shot(
+                &mut harness,
+                dir,
+                &mut index,
+                "board-layers-role",
+                name,
+                "Top Courtyard drawn as top silkscreen.",
+            );
+        }
+    }
+    if let Some(dir) = &screenshots {
+        std::fs::write(dir.join("board-layers.md"), index).unwrap();
     }
 }

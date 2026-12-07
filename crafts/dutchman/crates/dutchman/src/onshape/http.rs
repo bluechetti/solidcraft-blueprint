@@ -71,6 +71,7 @@ impl NetworkClient {
             format!("?{}", request.query)
         };
         let url = format!("{origin}{}{}", request.path, query);
+        dutchman_core::activity::request(origin, purpose(&request.path));
         let mut call = self.agent.request(&request.method, &url);
         for (key, value) in &request.headers {
             call = call.set(key, value);
@@ -111,6 +112,16 @@ impl NetworkClient {
             headers,
             body,
         })
+    }
+}
+
+/// Why the activity log says a request went to Onshape: checking the account's connection,
+/// or fetching a design.
+fn purpose(path: &str) -> &'static str {
+    if path.ends_with("/users/sessioninfo") {
+        "check the Onshape connection"
+    } else {
+        "fetch an Onshape design"
     }
 }
 
@@ -425,6 +436,40 @@ mod bearer_tests {
     }
 
     #[test]
+    fn an_onshape_request_is_in_the_activity_log_by_host_only() {
+        use dutchman_core::activity;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join(activity::FILE_NAME);
+        let (mut client, server) = server(vec![(401, json!({"error": "denied"}).to_string())]);
+        let result = activity::with_log(Some(log.clone()), || {
+            fetch_authenticated(
+                &mut client,
+                &auth(),
+                &source(),
+                &dir.path().join("output.onshape-bundle"),
+                &dir.path().join("cache"),
+                5,
+            )
+        });
+        server.join().unwrap();
+        assert_eq!(result.err().unwrap().kind, ErrorKind::Auth);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(
+            text.ends_with(" network request: 127.0.0.1 to fetch an Onshape design\n"),
+            "{text}"
+        );
+        let details = text.split_once(' ').unwrap().1;
+        for private in [TOKEN, DID, VID, EID, "/api", "http"] {
+            assert!(!details.contains(private), "{private} in {text}");
+        }
+        assert_eq!(
+            purpose("/api/v10/users/sessioninfo"),
+            "check the Onshape connection"
+        );
+    }
+
+    #[test]
     fn echoed_bearer_is_refused_before_writing_cache_or_bundle() {
         // Include an escaped JSON spelling, which must be caught after JSON decoding too.
         for body in [
@@ -497,23 +542,32 @@ mod bearer_tests {
     fn bearer_fetch_success_and_cache_never_store_token() {
         let dir = tempfile::tempdir().unwrap();
         let replies = [
-            json!({"microversion": MID}),
-            json!({"name": "Synthetic assembly"}),
-            json!([{"id": EID, "elementType": "ASSEMBLY", "name": "Synthetic tab"}]),
-            json!({"rootAssembly": {"instances": [], "occurrences": []}}),
-            json!({"features": []}),
+            // Assembly tabs do not have Part Studio features. The initial probe
+            // must fall back to resolving the microversion and listing tabs.
+            (404, json!({})),
+            (200, json!({"microversion": MID})),
+            (200, json!({"name": "Synthetic assembly"})),
+            (
+                200,
+                json!([{"id": EID, "elementType": "ASSEMBLY", "name": "Synthetic tab"}]),
+            ),
+            (
+                200,
+                json!({"rootAssembly": {"instances": [], "occurrences": []}}),
+            ),
+            (200, json!({"features": []})),
         ];
         let (mut client, server) = server(
             replies
                 .into_iter()
-                .map(|body| (200, body.to_string()))
+                .map(|(status, body)| (status, body.to_string()))
                 .collect(),
         );
         let output = dir.path().join("output.onshape-bundle");
         let cache = dir.path().join("cache");
-        let result = fetch_authenticated(&mut client, &auth(), &source(), &output, &cache, 5);
+        let result = fetch_authenticated(&mut client, &auth(), &source(), &output, &cache, 6);
         server.join().unwrap();
-        assert_eq!(result.as_ref().unwrap().calls, 5);
+        assert_eq!(result.as_ref().unwrap().calls, 6);
         assert!(!crate::json::onshape_fetch(&result)
             .to_string()
             .contains(TOKEN));
