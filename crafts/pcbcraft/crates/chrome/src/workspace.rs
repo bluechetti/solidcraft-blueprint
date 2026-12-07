@@ -1143,6 +1143,8 @@ pub fn ribbon_group_with_popups(
     let row = shared::Row {
         groups: vec![group],
         labels: true,
+        // BluePrint port (SolidCraft v0.57): the core's ribbon rows can show galleries of small icons.
+        small_icons: false,
         accent: solidcraft_theme::TabAccent::current(ui.ctx()),
         exit: false,
         reveal: None,
