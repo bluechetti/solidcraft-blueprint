@@ -2206,7 +2206,7 @@ dependencies = [
 
 [[package]]
 name = "craft-agents"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "log",
  "nix 0.31.3",
@@ -2216,7 +2216,7 @@ dependencies = [
 
 [[package]]
 name = "craft-control"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "serde_json",
@@ -6589,7 +6589,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pcbcraft-app"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "craft-agents",
@@ -6609,8 +6609,10 @@ dependencies = [
  "rfd 0.17.2",
  "rustix 1.1.6",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "solidcore-record",
  "solidcraft-geom",
  "solidcraft-gpu",
@@ -6628,7 +6630,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-board-solid"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "pcbcraft-engine",
  "pcbcraft-geometry",
@@ -6636,7 +6638,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-chrome"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "egui",
  "egui_extras",
@@ -6652,7 +6654,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-engine"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "geo-index",
@@ -6670,7 +6672,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-geometry"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cavalier_contours",
  "log",
@@ -6688,11 +6690,11 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-kicad"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "pcbcraft-mcp"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "craft-control",
  "pcbcraft-engine",
@@ -6702,7 +6704,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-storage"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dunce",
  "pcbcraft-engine",
@@ -6716,7 +6718,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-units"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
