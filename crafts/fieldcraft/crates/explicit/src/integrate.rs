@@ -58,9 +58,10 @@ const SAME_TIME: f64 = 1e-12; // unit-factors: relative to the time compared wit
 /// Hourglass energy below this fraction of the run's largest energy is round-off.
 const HOURGLASS_ROUND_OFF: f64 = 1e-9; // unit-factors: relative to the largest energy
 
-/// The step named `name`, or the model's only explicit dynamic step.
+/// The step named `name`, or the model's only explicit dynamic step (an implicit dynamic step
+/// beside it is not a candidate: [`Procedure::is_dynamic`] covers both).
 fn select_step<'m>(model: &'m Model, name: Option<&str>) -> Result<(&'m Step, &'m ExplicitDynamic)> {
-    let step = model.select_step(name, Procedure::is_dynamic, "explicit dynamic")?;
+    let step = model.select_step(name, |p| matches!(p, Procedure::ExplicitDynamic(_)), "explicit dynamic")?;
     match &step.procedure {
         Procedure::ExplicitDynamic(e) => Ok((step, e)),
         _ => Err(Error::Internal("an explicit dynamic step".into())),
@@ -227,13 +228,21 @@ pub fn solve_explicit(model: &Model, step: Option<&str>, limits: &Limits) -> Res
     let mut critical: Vec<ControllingElement> = sys
         .hexes
         .iter()
-        .map(|h| (h.label, h.length, h.material, h.mass_factor))
-        .chain(sys.tets.iter().map(|t| (t.label, t.length, t.material, t.mass_factor)))
-        .chain(sys.rods.iter().map(|r| (r.label, r.length, r.material, 1.0)))
-        .map(|(label, length, m, f)| ControllingElement {
-            label,
-            // Mass scaling slows the element's waves by √f.
-            increment: length * f.sqrt() / sys.materials.get(m).map_or(f64::INFINITY, |m| m.wave_speed),
+        .map(|h| (h.label, h.length, h.material, h.mass_factor, None))
+        .chain(sys.tets.iter().map(|t| (t.label, t.length, t.material, t.mass_factor, None)))
+        .chain(sys.quads.iter().map(|q| (q.label, q.length, q.material, q.mass_factor, Some(q.theory))))
+        .chain(sys.tris.iter().map(|t| (t.label, t.length, t.material, t.mass_factor, Some(t.theory))))
+        .chain(sys.rods.iter().map(|r| (r.label, r.length, r.material, 1.0, None)))
+        .map(|(label, length, m, f, theory)| {
+            let c = sys.materials.get(m).map_or(f64::INFINITY, |mat| match theory {
+                Some(t) => mat.plane_wave_speed(t),
+                None => mat.wave_speed,
+            });
+            ControllingElement {
+                label,
+                // Mass scaling slows the element's waves by √f.
+                increment: length * f.sqrt() / c,
+            }
         })
         .collect();
     critical.sort_by(|a, b| a.increment.total_cmp(&b.increment).then(a.label.cmp(&b.label)));
@@ -541,4 +550,31 @@ pub fn solve_explicit(model: &Model, step: Option<&str>, limits: &Limits) -> Res
         mass_scaling: sys.mass_scaling.clone(),
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use fieldcraft_model::steps::ImplicitDynamic;
+
+    use super::*;
+
+    /// With no step named, the model's only explicit dynamic step is taken, though an implicit
+    /// dynamic step (also dynamic) sits beside it in either order; naming the implicit one is
+    /// refused as a step of the wrong kind.
+    #[test]
+    fn an_implicit_dynamic_step_beside_is_not_selected() {
+        for implicit_first in [false, true] {
+            let mut model = Model::default();
+            let explicit = Step::new("Impact", Procedure::ExplicitDynamic(ExplicitDynamic::new(1e-3)));
+            let implicit = Step::new("Shake", Procedure::ImplicitDynamic(ImplicitDynamic::new(1.0, 0.01)));
+            let (first, second) = if implicit_first { (implicit, explicit) } else { (explicit, implicit) };
+            model.add_step(first, None).unwrap();
+            model.add_step(second, None).unwrap();
+            let (step, settings) = select_step(&model, None).unwrap();
+            assert_eq!(step.name, "Impact");
+            assert_eq!(settings.end_time, 1e-3);
+            let e = select_step(&model, Some("Shake")).unwrap_err().to_string();
+            assert!(e.contains("step `Shake` is a implicit_dynamic step"), "{e}");
+        }
+    }
 }

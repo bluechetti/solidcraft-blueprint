@@ -12,7 +12,8 @@ use fieldcraft_explicit::{ExplicitResult, Frame};
 use fieldcraft_model::Model;
 use fieldcraft_model::units::DisplaySystem;
 pub use fieldcraft_model::units::Quantity;
-use fieldcraft_solver::{BucklingResult, CavityResult, FrequencyResult, HeatResult, Mode, StaticResult};
+use fieldcraft_render::DisplayMesh;
+use fieldcraft_solver::{BucklingResult, CavityResult, FrequencyResult, HarmonicResult, HeatResult, MagnetostaticResult, Mode, StaticResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -26,7 +27,13 @@ pub use fieldcraft_solver::system::BALANCE_TOLERANCE;
 pub const MAX_DEFORMATION_SCALE: f64 = 1e12; // unit-factors: a cap on a scale factor
 
 pub mod electromagnetic;
-pub use electromagnetic::ElectricField;
+pub use electromagnetic::{ElectricField, MagneticField};
+
+pub mod harmonic;
+pub use harmonic::HarmonicField;
+
+#[cfg(test)]
+mod grid_tests;
 
 impl From<Field> for &'static str {
     fn from(f: Field) -> &'static str {
@@ -53,6 +60,11 @@ pub enum Kind<'a> {
     Heat(&'a HeatResult),
     /// An electromagnetic cavity's modes: their electric fields at the nodes.
     Cavity(&'a CavityResult),
+    /// A harmonic step's response, a frame per frequency: the displacement fields are its real
+    /// part, [`HarmonicField`] its amplitude, phase and imaginary part.
+    Harmonic(&'a HarmonicResult),
+    /// Linear 2D magnetostatics: nodal \(A_z\) and \(\mathbf{B}\).
+    Magnetostatic(&'a MagnetostaticResult),
 }
 
 /// What a frequency result and a buckling result share: the modes' shapes at the nodes.
@@ -72,7 +84,7 @@ impl<'a> Kind<'a> {
             Kind::Frequency(f) => Some(f.modes.len()),
             Kind::Buckling(b) => Some(b.modes.len()),
             Kind::Cavity(c) => Some(c.modes.len()),
-            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) => None,
+            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Harmonic(_) | Kind::Magnetostatic(_) => None,
         }
     }
 
@@ -81,7 +93,9 @@ impl<'a> Kind<'a> {
         match *self {
             Kind::Frequency(f) => Some(Modal { nodes: &f.nodes, modes: &f.modes, buckling: false }),
             Kind::Buckling(b) => Some(Modal { nodes: &b.nodes, modes: &b.modes, buckling: true }),
-            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => None,
+            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) | Kind::Harmonic(_) | Kind::Magnetostatic(_) => {
+                None
+            }
         }
     }
 }
@@ -94,14 +108,163 @@ impl StepResult {
             StepResult::Implicit(fieldcraft_solver::StepResult::Buckling(r)) => Kind::Buckling(r),
             StepResult::Implicit(fieldcraft_solver::StepResult::Heat(r)) => Kind::Heat(r),
             StepResult::Implicit(fieldcraft_solver::StepResult::Cavity(r)) => Kind::Cavity(r),
+            StepResult::Implicit(fieldcraft_solver::StepResult::Harmonic(r)) => Kind::Harmonic(r),
+            StepResult::Implicit(fieldcraft_solver::StepResult::Magnetostatic(r)) => Kind::Magnetostatic(r),
             StepResult::Explicit(r) => Kind::Explicit(r),
             StepResult::Fluid(r) => Kind::Fluid(r),
+            // A static result like any other to the display: its nodes are points of a surface.
+            StepResult::Grid(r) => Kind::Static(&r.result),
+        }
+    }
+
+    /// The result of a grid solve (`solve.static.grid`), kept on the body's surface.
+    pub fn grid(&self) -> Option<&GridResult> {
+        match self {
+            StepResult::Grid(r) => Some(r),
+            StepResult::Implicit(_) | StepResult::Explicit(_) | StepResult::Fluid(_) => None,
+        }
+    }
+
+    /// Whether `s` shows what the result is drawn on. A grid solve's result is drawn on its
+    /// body, so it has nothing to draw while that body is hidden; the model is drawn instead.
+    pub fn drawn_in(&self, s: &Session) -> bool {
+        self.grid().is_none_or(|g| s.shows(fieldcraft_io::ItemKind::Body, &g.body))
+    }
+
+    /// What the result is drawn on when that is not the model's mesh: the surface a grid
+    /// solve's result is sampled on, in place of its body. `base` is the session's display and
+    /// `bodies` names its first surfaces in order (the design's bodies; imported surfaces may
+    /// follow, named or not). Every other surface of `base` stays beside the result as its
+    /// geometry, as bodies without elements stay beside a mesh. The model's mesh is not drawn
+    /// with this result, so a body with elements is drawn as its geometry too.
+    pub fn own_display(&self, base: &DisplayMesh, bodies: &[&str]) -> Option<DisplayMesh> {
+        let g = self.grid()?;
+        let own = bodies.iter().position(|b| *b == g.body);
+        let mut d = g.display.clone();
+        (d.bodies, d.colors) = (base.bodies, base.colors.clone());
+        d.meshed = (0..base.bodies as usize).map(|k| Some(k) == own).collect();
+        d.surface_tris = base.surface_tris.iter().filter(|t| d.is_context(t.body)).copied().collect();
+        let edges = base.surface_edges.iter().zip(&base.surface_edge_bodies).filter(|(_, b)| d.is_context(**b));
+        (d.surface_edges, d.surface_edge_bodies) = edges.map(|(e, b)| (*e, *b)).unzip();
+        for p in d.surface_tris.iter().flat_map(|t| t.p) {
+            d.bounds.add(p);
+        }
+        Some(d)
+    }
+
+    /// Refuse a result that is not on the model's mesh, for `what`: a command that reads values
+    /// at the mesh's nodes and elements.
+    pub fn on_mesh(&self, what: &str) -> Result<()> {
+        match self.grid() {
+            Some(g) => Err(EngineError::Params(format!(
+                "step `{}` was solved on a grid (solve.static.grid): its result is kept on the surface of body `{}`, with no mesh, and {what} reads a result on a mesh (solve.static)",
+                short(self.step()),
+                short(&g.body)
+            ))),
+            None => Ok(()),
         }
     }
 }
 
+/// A name from the model, cut for a message.
+pub(crate) fn short(name: &str) -> String {
+    name.chars().take(100).collect()
+}
+
+/// The first label of the points a grid result is sampled at: above every label a mesh can
+/// have ([`fieldcraft_model::MAX_LABEL`]), so a value kept on a body's surface is never read
+/// as a mesh node's.
+pub const GRID_LABELS: u32 = fieldcraft_model::MAX_LABEL + 1;
+
+/// The reaction of one supported face of a grid solve.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FaceReaction {
+    /// The face's name in the body.
+    pub face: String,
+    /// The force the support exerts on the body.
+    pub force: [f64; 3],
+}
+
+/// The design a result was solved on, by identity. The design is shared, so the session's is
+/// the same one until a command replaces it: a defeature, a partition, a face merge or split,
+/// another design opened, or an edit replayed from the start, which builds it again; undo
+/// brings the one before back. Mesh results do not need it, since they are solved on the mesh,
+/// which those edits leave as it is. The pointer is weak, which keeps the design's address from
+/// being reused while it is held.
+#[derive(Clone, Debug, Default)]
+pub struct DesignStamp(Option<std::sync::Weak<fieldcraft_geometry::Design>>);
+
+impl DesignStamp {
+    pub fn of(design: Option<&std::sync::Arc<fieldcraft_geometry::Design>>) -> DesignStamp {
+        DesignStamp(design.map(std::sync::Arc::downgrade))
+    }
+
+    /// Whether `design` is the one stamped (no design is no design).
+    pub fn is(&self, design: Option<&std::sync::Arc<fieldcraft_geometry::Design>>) -> bool {
+        match (&self.0, design) {
+            (Some(weak), Some(design)) => std::ptr::eq(weak.as_ptr(), std::sync::Arc::as_ptr(design)),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq for DesignStamp {
+    fn eq(&self, other: &DesignStamp) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => a.ptr_eq(b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+/// A static step solved on a grid for one body (`solve.static.grid`): the displacement and
+/// the stress read from the cells' polynomials at points of the body's triangulated surface.
+///
+/// [`Self::result`] is a [`StaticResult`] whose nodes are those points, labelled
+/// [`GRID_LABELS`], [`GRID_LABELS`] + 1, … in order as the nodes of [`Self::display`] are
+/// ([`Self::index`]), so the results display reads it as
+/// it reads a mesh solve's and draws it on [`Self::display`] in place of the model's mesh. A
+/// point in no cell that holds material has no value (NaN). Its reactions are per supported
+/// face, not per point. What reads a result through the mesh's elements refuses it
+/// ([`StepResult::on_mesh`]), and files do not keep it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GridResult {
+    /// The design it was solved on: the result is current only while the session's is that one.
+    pub design: DesignStamp,
+    /// The body solved.
+    pub body: String,
+    /// The values at the sampled points.
+    pub result: StaticResult,
+    /// The sampled surface as drawn: its triangles with their points' labels, the points as
+    /// nodes, and the sides where two faces of the body meet as feature lines.
+    pub display: DisplayMesh,
+    /// The face (its index in [`Self::faces`]) of every point, in the order of the points: that
+    /// of the first triangle that has it (a point on an edge between faces lies on several).
+    pub point_face: Vec<Option<u32>>,
+    /// The names of the body's faces.
+    pub faces: Vec<String>,
+    /// The reaction of every supported face.
+    pub reactions: Vec<FaceReaction>,
+}
+
+impl GridResult {
+    /// Where the values of point `label` are in [`Self::result`]'s lists.
+    pub fn index(&self, label: u32) -> Option<usize> {
+        let i = usize::try_from(label.checked_sub(GRID_LABELS)?).ok()?;
+        (i < self.result.nodes.len()).then_some(i)
+    }
+
+    /// The name of the face point `label` lies on.
+    pub fn face_of(&self, label: u32) -> Option<&str> {
+        let face = (*self.point_face.get(self.index(label)?)?)?;
+        self.faces.get(face as usize).map(String::as_str)
+    }
+}
+
 /// Which part of a result is shown: the mode (from 1, frequency steps) and the field frame
-/// (explicit steps; `None` is the last).
+/// (explicit steps, or a harmonic step's frequency; `None` is the last).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pick {
     pub mode: usize,
@@ -166,12 +329,16 @@ pub enum Field {
     ContactShear,
     /// A cavity mode's electric field ([`electromagnetic`]).
     Electric(ElectricField),
+    /// A harmonic step's amplitude, phase or imaginary displacement ([`harmonic`]).
+    Harmonic(HarmonicField),
+    /// A magnetostatic \(A_z\) or \(\mathbf{B}\) ([`electromagnetic::MagneticField`]).
+    Magnetic(MagneticField),
     /// The magnitude of the frictional slip over the last increment (secondary surfaces' nodes).
     ContactSlip,
 }
 
 impl Field {
-    pub const ALL: [Field; 28] = [
+    pub const ALL: [Field; 43] = [
         Field::Displacement,
         Field::DisplacementX,
         Field::DisplacementY,
@@ -200,6 +367,21 @@ impl Field {
         Field::Electric(ElectricField::X),
         Field::Electric(ElectricField::Y),
         Field::Electric(ElectricField::Z),
+        Field::Harmonic(HarmonicField::Amplitude),
+        Field::Harmonic(HarmonicField::AmplitudeX),
+        Field::Harmonic(HarmonicField::AmplitudeY),
+        Field::Harmonic(HarmonicField::AmplitudeZ),
+        Field::Harmonic(HarmonicField::PhaseX),
+        Field::Harmonic(HarmonicField::PhaseY),
+        Field::Harmonic(HarmonicField::PhaseZ),
+        Field::Harmonic(HarmonicField::ImaginaryX),
+        Field::Harmonic(HarmonicField::ImaginaryY),
+        Field::Harmonic(HarmonicField::ImaginaryZ),
+        Field::Magnetic(MagneticField::Potential),
+        Field::Magnetic(MagneticField::Magnitude),
+        Field::Magnetic(MagneticField::X),
+        Field::Magnetic(MagneticField::Y),
+        Field::Magnetic(MagneticField::Z),
     ];
 
     /// The id commands take (`von_mises`…).
@@ -230,6 +412,8 @@ impl Field {
             Field::ContactShear => "contact_shear",
             Field::ContactSlip => "contact_slip",
             Field::Electric(e) => e.id(),
+            Field::Harmonic(h) => h.id(),
+            Field::Magnetic(m) => m.id(),
         }
     }
 
@@ -260,6 +444,8 @@ impl Field {
             Field::ContactShear => "Contact shear traction",
             Field::ContactSlip => "Contact slip",
             Field::Electric(e) => e.label(),
+            Field::Harmonic(h) => h.label(),
+            Field::Magnetic(m) => m.label(),
         }
     }
 
@@ -273,8 +459,10 @@ impl Field {
             Field::Pressure => Quantity::Pressure,
             Field::Temperature => Quantity::Temperature,
             Field::HeatFlux | Field::WallHeatFlux => Quantity::HeatFlux,
-            // A status code; a cavity mode's field, normalised.
-            Field::ContactStatus | Field::Electric(_) => return None,
+            // A status code; a cavity mode's field, normalised; magnetostatic A_z and B in SI
+            // (the units system has no current dimension).
+            Field::ContactStatus | Field::Electric(_) | Field::Magnetic(_) => return None,
+            Field::Harmonic(h) => h.quantity(),
             Field::ContactPressure
             | Field::ContactShear
             | Field::VonMises
@@ -308,7 +496,7 @@ impl Field {
             return format!("{label} (mode shape, normalised)");
         }
         // A cavity mode's field has no scale of its own: its largest |E| is 1.
-        if self.is_electromagnetic() {
+        if matches!(self, Field::Electric(_)) {
             return format!("{} (normalised)", self.label());
         }
         with_unit(self.label(), self.unit(r, display).as_deref())
@@ -358,11 +546,17 @@ impl Field {
                 | Field::WallHeatFlux
         ) && !self.is_contact()
             && !self.is_electromagnetic()
+            && !self.is_harmonic()
+    }
+
+    /// Whether it is a harmonic response quantity (amplitude, phase, imaginary part).
+    pub fn is_harmonic(self) -> bool {
+        matches!(self, Field::Harmonic(_))
     }
 
     /// Whether it is an electromagnetic quantity.
     pub fn is_electromagnetic(self) -> bool {
-        matches!(self, Field::Electric(_))
+        matches!(self, Field::Electric(_) | Field::Magnetic(_))
     }
 
     /// Whether it is a contact quantity.
@@ -397,7 +591,15 @@ impl Field {
                 return fields.into_iter();
             }
             Kind::Heat(_) => return Field::ALL.into_iter().filter(|f| f.is_thermal()).collect::<Vec<_>>().into_iter(),
-            Kind::Cavity(_) => return Field::ALL.into_iter().filter(|f| f.is_electromagnetic()).collect::<Vec<_>>().into_iter(),
+            Kind::Cavity(_) => return Field::ALL.into_iter().filter(|f| matches!(f, Field::Electric(_))).collect::<Vec<_>>().into_iter(),
+            // The real part as displacements, then the amplitude, phase and imaginary part.
+            Kind::Harmonic(_) => {
+                let real = [Field::Displacement, Field::DisplacementX, Field::DisplacementY, Field::DisplacementZ];
+                return real.into_iter().chain(Field::ALL.into_iter().filter(|f| f.is_harmonic())).collect::<Vec<_>>().into_iter();
+            }
+            Kind::Magnetostatic(_) => {
+                return Field::ALL.into_iter().filter(|f| matches!(f, Field::Magnetic(_))).collect::<Vec<_>>().into_iter();
+            }
         };
         Field::ALL
             .into_iter()
@@ -408,7 +610,7 @@ impl Field {
                 Field::Temperature => temperature,
                 Field::HeatFlux => flux,
                 f if f.is_contact() => contact,
-                f if f.is_electromagnetic() => false,
+                f if f.is_electromagnetic() || f.is_harmonic() => false,
                 f => stress || !f.is_stress(),
             })
             .collect::<Vec<_>>()
@@ -456,7 +658,7 @@ pub fn deformation_unit(r: &StepResult, display: &DisplaySystem) -> f64 {
     match r.kind() {
         Kind::Frequency(_) => mode_scale(r, display).1,
         Kind::Buckling(_) => display.unit_ref(Quantity::Length).factor(),
-        Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => 1.0,
+        Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) | Kind::Harmonic(_) | Kind::Magnetostatic(_) => 1.0,
     }
 }
 
@@ -527,6 +729,8 @@ impl ResultsView {
     pub fn for_result(r: &StepResult, model: &fieldcraft_model::Model) -> ResultsView {
         let heat = matches!(r.kind(), Kind::Heat(_));
         let cavity = matches!(r.kind(), Kind::Cavity(_));
+        let harmonic = matches!(r.kind(), Kind::Harmonic(_));
+        let magnetostatic = matches!(r.kind(), Kind::Magnetostatic(_));
         let flow = match r.kind() {
             Kind::Fluid(f) => Some(crate::flow::FlowView::for_result(f, crate::flow::symmetry_faces(model, f))),
             _ => None,
@@ -535,6 +739,10 @@ impl ResultsView {
             Field::Temperature
         } else if cavity {
             Field::Electric(ElectricField::Magnitude)
+        } else if harmonic {
+            Field::Harmonic(HarmonicField::Amplitude)
+        } else if magnetostatic {
+            Field::Magnetic(MagneticField::Magnitude)
         } else if flow.is_some() {
             Field::Velocity
         } else if Field::available(r).any(|f| f == Field::VonMises) {
@@ -545,7 +753,7 @@ impl ResultsView {
         let true_scale = true_scale(r);
         ResultsView {
             step: r.step().to_string(),
-            deformed: true_scale || r.kind().modal().is_some(),
+            deformed: true_scale || r.kind().modal().is_some() || harmonic,
             scale: true_scale.then_some(1.0),
             contour: Some(contour),
             bands: DEFAULT_BANDS,
@@ -580,7 +788,9 @@ pub fn true_scale(r: &StepResult) -> bool {
     match r.kind() {
         Kind::Explicit(_) => true,
         Kind::Static(s) => s.nonlinear.is_some(),
-        Kind::Frequency(_) | Kind::Buckling(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => false,
+        Kind::Frequency(_) | Kind::Buckling(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) | Kind::Harmonic(_) | Kind::Magnetostatic(_) => {
+            false
+        }
     }
 }
 
@@ -591,7 +801,12 @@ pub fn auto_scale(r: &StepResult, pick: Pick, size: f64) -> f64 {
     if true_scale(r) {
         return 1.0;
     }
-    let largest = displacements(r, pick).map_or(0.0, |u| u.iter().map(|v| magnitude(*v)).filter(|m| m.is_finite()).fold(0.0, f64::max));
+    let largest = match r.kind() {
+        Kind::Harmonic(h) => {
+            harmonic::HarmonicField::Amplitude.values(h, pick).map_or(0.0, |v| v.into_iter().filter(|m| m.is_finite()).fold(0.0, f64::max))
+        }
+        _ => displacements(r, pick).map_or(0.0, |u| u.iter().map(|v| magnitude(*v)).filter(|m| m.is_finite()).fold(0.0, f64::max)),
+    };
     if largest > 0.0 && size.is_finite() && size > 0.0 { AUTO_FRACTION * size / largest } else { 0.0 }
 }
 
@@ -623,6 +838,9 @@ pub fn displacements(r: &StepResult, pick: Pick) -> Result<&[[f64; 3]]> {
         Kind::Fluid(f) => Err(EngineError::Params(format!("step `{}` is a fluid step: its fields are per cell (solve.probe)", f.step))),
         Kind::Heat(h) => Err(EngineError::Params(format!("step `{}` is heat transfer and has no displacements", h.step))),
         Kind::Cavity(c) => Err(EngineError::Params(format!("step `{}` is a cavity and has no displacements", c.step))),
+        // The real part: the response at phase 0.
+        Kind::Harmonic(h) => Ok(&harmonic::frame(h, pick)?.displacement),
+        Kind::Magnetostatic(m) => Err(EngineError::Params(format!("step `{}` is magnetostatic and has no displacements", m.step))),
     }
 }
 
@@ -659,7 +877,13 @@ pub fn field_values(model: &Model, r: &StepResult, field: Field, pick: Pick) -> 
     let stresses = || -> Result<std::borrow::Cow<'_, [[f64; 6]]>> {
         match r.kind() {
             Kind::Static(s) => Ok(std::borrow::Cow::Borrowed(frame_fields.map_or(s.stress.as_slice(), |f| f.stress.as_slice()))),
-            Kind::Frequency(_) | Kind::Buckling(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => Err(unavailable()),
+            Kind::Frequency(_)
+            | Kind::Buckling(_)
+            | Kind::Fluid(_)
+            | Kind::Heat(_)
+            | Kind::Cavity(_)
+            | Kind::Harmonic(_)
+            | Kind::Magnetostatic(_) => Err(unavailable()),
             Kind::Explicit(e) => {
                 let f = frame(e, pick)?;
                 if f.stress.is_empty() {
@@ -681,7 +905,14 @@ pub fn field_values(model: &Model, r: &StepResult, field: Field, pick: Pick) -> 
                 let f = frame(e, pick)?;
                 if f.velocity.is_empty() { Err(unavailable()) } else { Ok(f.velocity.iter().map(|v| magnitude(*v)).collect()) }
             }
-            Kind::Static(_) | Kind::Frequency(_) | Kind::Buckling(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => Err(unavailable()),
+            Kind::Static(_)
+            | Kind::Frequency(_)
+            | Kind::Buckling(_)
+            | Kind::Fluid(_)
+            | Kind::Heat(_)
+            | Kind::Cavity(_)
+            | Kind::Harmonic(_)
+            | Kind::Magnetostatic(_) => Err(unavailable()),
         },
         // Per cell (crate::flow::cell_values), not per node.
         Field::Pressure | Field::WallHeatFlux => Err(unavailable()),
@@ -700,6 +931,14 @@ pub fn field_values(model: &Model, r: &StepResult, field: Field, pick: Pick) -> 
         },
         Field::Electric(e) => match r.kind() {
             Kind::Cavity(c) => e.values(c, pick),
+            _ => Err(unavailable()),
+        },
+        Field::Harmonic(h) => match r.kind() {
+            Kind::Harmonic(hr) => h.values(hr, pick),
+            _ => Err(unavailable()),
+        },
+        Field::Magnetic(m) => match r.kind() {
+            Kind::Magnetostatic(r) => Ok(m.values(r)),
             _ => Err(unavailable()),
         },
         Field::VonMises => each(&fieldcraft_fem::von_mises),
@@ -905,11 +1144,33 @@ impl Session {
                     out["time"] = json!(time(t));
                 }
             }
+            Kind::Magnetostatic(m) => {
+                out["bodies"] = serde_json::Value::Array(
+                    m.bodies
+                        .iter()
+                        .map(|b| {
+                            json!({
+                                "name": b.name,
+                                "force": shown_all(Quantity::ForcePerLength, b.force, display),
+                                "torque": shown(Quantity::Force, b.torque, display),
+                            })
+                        })
+                        .collect(),
+                );
+            }
             Kind::Static(s) => {
                 if let Some(h) = &s.nonlinear {
                     out["frames"] = json!(h.load_factors());
                     let shown = v.frame.and_then(|k| h.frames.get(k)).or(h.frames.last());
                     out["load_factor"] = json!(shown.map(|f| f.load_factor));
+                }
+            }
+            // A frame per frequency of the sweep.
+            Kind::Harmonic(h) => {
+                let hz = |f: f64| shown(Quantity::Frequency, f, display);
+                out["frames"] = h.frames.iter().map(|f| hz(f.frequency)).collect();
+                if let Ok(f) = harmonic::frame(h, v.pick()) {
+                    out["frequency"] = json!(hz(f.frequency));
                 }
             }
         }
@@ -1168,8 +1429,8 @@ mod tests {
         assert_eq!(Field::available(modes).count(), 4);
         assert_eq!(
             Field::available(bend).count(),
-            Field::ALL.len() - 14,
-            "all but velocity, pressure, the thermal, the contact and the electric fields"
+            Field::ALL.len() - 29,
+            "all but velocity, pressure, the thermal, the contact, the electromagnetic and the harmonic fields"
         );
         assert!(field_values(&s.model, modes, Field::VonMises, Pick { mode: 1, frame: None }).is_err());
         assert!(field_values(&s.model, modes, Field::Displacement, Pick { mode: 9, frame: None }).is_err());
@@ -1208,6 +1469,79 @@ mod tests {
         s.execute("model.step.edit", &json!({"name": "Modes", "procedure": {"type": "frequency", "modes": 3}, "boundary_conditions": ["clamp"]}))
             .unwrap();
         assert_eq!(s.result_steps().collect::<Vec<_>>(), vec![("Bend", true), ("Modes", false)]);
+    }
+
+    /// Changing an earlier step (or its load/BC) marks continued nonlinear static steps stale too;
+    /// undoing makes both current again, while editing the later step leaves the earlier one current.
+    #[test]
+    fn continued_step_propagates_staleness_from_predecessor() {
+        let mut s = Session::default();
+        cantilever(&mut s);
+        s.run_script(&json!([
+            {"command": "model.section.edit", "params": {"name": "bar", "set": "all", "material": "Mat", "kind": {"type": "solid"}, "formulation": {}}},
+            {"command": "model.load.create", "params": {"name": "pull2", "type": "force", "target": {"set": "tip"}, "vector": [0, 0, -2]}},
+            {"command": "model.step.create", "params": {"name": "Preload", "procedure": {"type": "nonlinear_static", "nonlinear_geometry": false}, "boundary_conditions": ["clamp"], "loads": ["push"]}},
+            {"command": "model.step.create", "params": {"name": "Service", "procedure": {"type": "nonlinear_static", "nonlinear_geometry": false, "continues_from": "Preload"}, "boundary_conditions": ["clamp"], "loads": ["push", "pull2"]}},
+        ])).unwrap();
+        s.execute("solve.nonlinear", &json!({"step": "Preload"})).unwrap();
+        s.execute("solve.nonlinear", &json!({"step": "Service"})).unwrap();
+        assert_eq!(
+            s.result_steps().filter(|(k, _)| *k == "Preload" || *k == "Service").collect::<Vec<_>>(),
+            vec![("Preload", true), ("Service", true)]
+        );
+
+        // Edit Preload's load: BOTH Preload and Service go stale.
+        s.execute("model.load.edit", &json!({"name": "push", "type": "force", "target": {"set": "tip"}, "vector": [0, 0, -3]})).unwrap();
+        assert_eq!(
+            s.result_steps().filter(|(k, _)| *k == "Preload" || *k == "Service").collect::<Vec<_>>(),
+            vec![("Preload", false), ("Service", false)]
+        );
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(
+            s.result_steps().filter(|(k, _)| *k == "Preload" || *k == "Service").collect::<Vec<_>>(),
+            vec![("Preload", true), ("Service", true)]
+        );
+
+        // Re-solve Preload after editing Preload's load leaves Service stale.
+        s.execute("model.load.edit", &json!({"name": "push", "type": "force", "target": {"set": "tip"}, "vector": [0, 0, -3]})).unwrap();
+        s.execute("solve.nonlinear", &json!({"step": "Preload"})).unwrap();
+        assert_eq!(
+            s.result_steps().filter(|(k, _)| *k == "Preload" || *k == "Service").collect::<Vec<_>>(),
+            vec![("Preload", true), ("Service", false)]
+        );
+
+        // Solve Service, then edit Service's own load `pull2`: only Service goes stale.
+        s.execute("solve.nonlinear", &json!({"step": "Service"})).unwrap();
+        s.execute("model.load.edit", &json!({"name": "pull2", "type": "force", "target": {"set": "tip"}, "vector": [0, 0, -4]})).unwrap();
+        assert_eq!(
+            s.result_steps().filter(|(k, _)| *k == "Preload" || *k == "Service").collect::<Vec<_>>(),
+            vec![("Preload", true), ("Service", false)]
+        );
+    }
+
+    /// A material edit makes a whole continued chain stale, and solving the later step then solves
+    /// the chain again from its start: a predecessor of other material properties never seeds it.
+    #[test]
+    fn a_material_edit_makes_a_continued_chain_stale_and_it_is_solved_afresh() {
+        let mut s = Session::default();
+        cantilever(&mut s);
+        s.run_script(&json!([
+            {"command": "model.section.edit", "params": {"name": "bar", "set": "all", "material": "Mat", "kind": {"type": "solid"}, "formulation": {}}},
+            {"command": "model.step.create", "params": {"name": "Preload", "procedure": {"type": "nonlinear_static", "nonlinear_geometry": false}, "boundary_conditions": ["clamp"], "loads": ["push"]}},
+            {"command": "model.step.create", "params": {"name": "Service", "procedure": {"type": "nonlinear_static", "nonlinear_geometry": false, "continues_from": "Preload"}, "boundary_conditions": ["clamp"], "loads": ["push"]}},
+        ])).unwrap();
+        fn chain(s: &Session) -> Vec<(&str, bool)> {
+            s.result_steps().filter(|(k, _)| *k == "Preload" || *k == "Service").collect()
+        }
+        let tip = |s: &mut Session| s.execute("solve.nonlinear", &json!({"step": "Service"})).unwrap()["max_displacement"]["value"].as_f64().unwrap();
+        let soft = tip(&mut s);
+        assert_eq!(chain(&s), vec![("Preload", true), ("Service", true)]);
+        s.execute("model.material.edit", &json!({"name": "Mat", "elastic": {"type": "isotropic", "young": 3000.0, "poisson": 0.0}, "density": 1}))
+            .unwrap();
+        assert_eq!(chain(&s), vec![("Preload", false), ("Service", false)]);
+        let stiff = tip(&mut s);
+        assert_eq!(chain(&s), vec![("Preload", true), ("Service", true)]);
+        assert!(stiff != soft, "the chain was solved again with the new material: {soft} {stiff}");
     }
 
     #[test]

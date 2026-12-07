@@ -62,6 +62,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("engine", Class::Layer(6)),
     ("gpu", Class::Layer(7)),
     ("lbm-gpu", Class::Layer(7)),
+    ("fv-gpu", Class::Layer(7)),
     ("mesh-gpu", Class::Layer(7)),
     // L7: the 3D mouse's HID device layer (native only; empty on wasm32). It reads devices with
     // SolidCraft's shared crate through the UI kit, which brings egui and wgpu, so it sits with
@@ -82,7 +83,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     // The finite cell solver assembles into the implicit solver's sparse matrices and factors
     // with its Cholesky.
     &["solver", "fcm"],
-    // The finite-volume flow solver factors its pressure equation with the same Cholesky.
+    // The finite-volume flow solver takes the Cholesky pivot tolerance from the solver crate.
     &["solver", "fv"],
     // The window draws through the GPU crate's pipelines.
     &["gpu", "ui-egui"],
@@ -90,6 +91,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["gpu", "mcp"],
     // The lattice Boltzmann GPU backend opens its device with the GPU crate's adapter policy.
     &["gpu", "lbm-gpu"],
+    // The finite-volume GPU zone opens its device with the GPU crate's adapter policy too.
+    &["gpu", "fv-gpu"],
     // So does the projection smoothing GPU device.
     &["gpu", "mesh-gpu"],
     // The window reads the 3D mouse through its device layer.

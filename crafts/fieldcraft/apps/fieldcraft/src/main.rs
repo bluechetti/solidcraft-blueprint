@@ -32,7 +32,10 @@ const MSAA: u16 = 4;
 /// `.desktop` entry (packaging/linux), and the macOS bundle id (packaging/macos/Info.plist.in).
 const APP_ID: &str = "io.github.tangencylabs.fieldcraft";
 
-/// The window and Dock icon: the 256 px export of the application icon (assets/app-icon).
+/// The window and Dock icon: borderless mark on Windows, 256 px macOS/Linux icon elsewhere (assets/app-icon).
+#[cfg(target_os = "windows")]
+const ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon/icon-windows.png");
+#[cfg(not(target_os = "windows"))]
 const ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon/icon.iconset/icon_128x128@2x.png");
 
 /// The application icon for the window; eframe's default icon if the PNG cannot be decoded.
@@ -441,8 +444,9 @@ fn creator(args: Args, crashed: Vec<crash::Summary>, samples: u16) -> eframe::Ap
         // Anonymous usage: asked once, recorded only when the user agreed (docs/privacy.md).
         let usage = match usage::host(args.control.is_some()) {
             Some(host) => {
+                let recorder = host.recorder.clone();
                 app = app.with_usage(host);
-                usage::start()
+                recorder.and_then(usage::start)
             }
             None => None,
         };
@@ -511,6 +515,14 @@ mod tests {
         let icon = super::app_icon();
         assert_eq!((icon.width, icon.height), (256, 256));
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        for (label, bytes) in [
+            ("icon-windows.png", include_bytes!("../../../assets/app-icon/icon-windows.png").as_slice()),
+            ("icon_128x128@2x.png", include_bytes!("../../../assets/app-icon/icon.iconset/icon_128x128@2x.png").as_slice()),
+        ] {
+            let decoded = eframe::icon_data::from_png_bytes(bytes).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!((decoded.width, decoded.height), (256, 256), "{label}");
+            assert_eq!(decoded.rgba.len(), 256 * 256 * 4, "{label}");
+        }
     }
 
     use super::*;

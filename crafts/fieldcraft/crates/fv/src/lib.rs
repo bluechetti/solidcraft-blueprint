@@ -7,12 +7,17 @@
 //!
 //! - [`mesh`]: the face list (owner, neighbour or boundary patch, area vector, centre), cell
 //!   volumes and centroids, periodic face pairs, and the per-face geometry the operators share.
+//! - [`geometry`]: the face geometry as flat arrays, computed once per mesh.
 //! - [`gradient`]: least-squares cell gradients, exact for linear fields.
+//! - [`lines`]: lines of cells from the walls, the line preconditioner's bound and the Chebyshev
+//!   iteration count of the pressure solve.
+//! - [`pressure`]: the pressure Helmholtz solve: line-preconditioned Chebyshev iteration, f64 and
+//!   parallel over fixed blocks of lines.
 //! - [`flux`]: the face operators: mass balance, kinetic-energy-conserving convection, viscous
 //!   stress, face pressures and the filtered pressure-difference flux.
 //! - [`boundary`]: walls, inflow, outflow and receiver ports, and the port's two cell layers.
 //! - [`step`]: the fractional-step solver: predictor, Helmholtz equation of the pressure
-//!   increment factored once, correction of cells and face fluxes.
+//!   increment by line-preconditioned Chebyshev iteration, correction of cells and face fluxes.
 //! - [`force`]: the force and moment of the fluid on wall patches, pressure and friction apart.
 //!
 //! # Determinism
@@ -27,8 +32,11 @@
 pub mod boundary;
 pub mod flux;
 pub mod force;
+pub mod geometry;
 pub mod gradient;
+pub mod lines;
 pub mod mesh;
+pub mod pressure;
 pub mod step;
 #[cfg(test)]
 mod testing;
@@ -43,8 +51,6 @@ pub enum Error {
     #[error("limit reached: {0}")]
     Limit(String),
     #[error(transparent)]
-    Solver(#[from] fieldcraft_solver::Error),
-    #[error(transparent)]
     Mesh(#[from] fieldcraft_mesh::Error),
     /// A broken internal invariant (a bug), reported instead of a panic.
     #[error("internal error: {0}")]
@@ -58,23 +64,41 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Limits {
     /// Cells of the mesh.
     pub max_cells: usize,
-    /// Entries of the pressure equation's Cholesky factor (8 bytes each).
-    pub max_factor_entries: usize,
     /// Time steps of one run.
     pub max_steps: usize,
+    /// Cells of one line: one device thread solves a line in sequence; a longer walk is split, which
+    /// costs only the coupling across the cut (the bound counts it).
+    pub max_line_cells: usize,
+    /// Chebyshev iterations of one pressure solve, fixed at set-up from the line bound.
+    pub max_solve_iterations: usize,
 }
 
 impl Limits {
-    /// One pressure unknown per cell: the implicit solver's cap on unknowns.
-    pub const MAX_CELLS: usize = fieldcraft_solver::Limits::MAX_DOFS;
-    pub const MAX_FACTOR_ENTRIES: usize = fieldcraft_solver::Limits::MAX_FACTOR_ENTRIES;
+    /// A memory cap on the CPU reference: it holds about 3 kB per hex cell (the face records and the flat
+    /// geometry, the gradient and fit inverses, the line solve and the step's buffers), so 6 M cells take about
+    /// 16 GB. A device backend caps its own zone from its buffer limit.
+    pub const MAX_CELLS: usize = 6_000_000;
     /// The lattice solver's cap on steps (`fieldcraft_lbm::Limits::MAX_STEPS`): the coupled zone runs
     /// in step with it.
     pub const MAX_STEPS: usize = 10_000_000;
+    /// A work cap on one line thread's sequential sweep, not an accuracy setting (a split line stays valid,
+    /// at the cost of its cut in ρ). A wall layer graded from aspect ratio 1000 to the lattice spacing has
+    /// ⌈ln 1000/ln r⌉ cells at growth r, then the zone's uniform cells (6 in the design): 38 + 6 = 44 at r = 1.2; 1024
+    /// keeps such a column whole down to growth 1.007 (991 + 6 cells), gentler than any layer mesher grows.
+    pub const MAX_LINE_CELLS: usize = 1024;
+    /// A work cap on one pressure solve; a mesh and time step needing more are refused at set-up. At full f64
+    /// precision (τ = 2⁻⁵³, ln(2/τ) ≈ 37.4) k ≈ 18.7√κ, so the cap admits κ up to about 2.9·10⁵: an
+    /// across-line acoustic CFL of about 380 (κ = 1 + 2σ²), past every step the zone takes (CFL ≤ 25).
+    pub const MAX_SOLVE_ITERATIONS: usize = 10_000;
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { max_cells: Limits::MAX_CELLS, max_factor_entries: Limits::MAX_FACTOR_ENTRIES, max_steps: Limits::MAX_STEPS }
+        Limits {
+            max_cells: Limits::MAX_CELLS,
+            max_steps: Limits::MAX_STEPS,
+            max_line_cells: Limits::MAX_LINE_CELLS,
+            max_solve_iterations: Limits::MAX_SOLVE_ITERATIONS,
+        }
     }
 }

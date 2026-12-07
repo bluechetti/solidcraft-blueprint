@@ -2913,7 +2913,7 @@ dependencies = [
 
 [[package]]
 name = "dutchman-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "cadmpeg-codec-f3d",
  "cadmpeg-core 0.6.12 (git+https://github.com/raykholo/cadmpeg?rev=8460f16016eca15e524fab9f6298dafe6d264fbb)",
@@ -2926,7 +2926,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcraft-scad",
- "sysinfo 0.37.2",
+ "sysinfo 0.38.4",
  "tempfile",
  "thiserror 2.0.21",
  "zip",
@@ -2934,7 +2934,7 @@ dependencies = [
 
 [[package]]
 name = "dutchman-launcher"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "semver",
  "serde_json",
@@ -2942,7 +2942,7 @@ dependencies = [
 
 [[package]]
 name = "dutchman-solidcraft"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "cadmpeg-ir 0.6.12 (git+https://github.com/raykholo/cadmpeg?rev=8460f16016eca15e524fab9f6298dafe6d264fbb)",
  "cadmpeg-registry 0.6.12 (git+https://github.com/raykholo/cadmpeg?rev=8460f16016eca15e524fab9f6298dafe6d264fbb)",
@@ -3502,6 +3502,7 @@ version = "0.9.1"
 dependencies = [
  "fieldcraft-decks",
  "fieldcraft-explicit",
+ "fieldcraft-fcm",
  "fieldcraft-fem",
  "fieldcraft-geometry",
  "fieldcraft-io",
@@ -3528,7 +3529,21 @@ dependencies = [
  "fieldcraft-fem",
  "fieldcraft-model",
  "fieldcraft-parallel",
+ "libm",
  "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fieldcraft-fcm"
+version = "0.9.1"
+dependencies = [
+ "fieldcraft-fem",
+ "fieldcraft-mesh",
+ "fieldcraft-model",
+ "fieldcraft-parallel",
+ "fieldcraft-solver",
+ "libm",
  "thiserror 2.0.21",
 ]
 
@@ -3538,6 +3553,7 @@ version = "0.9.1"
 dependencies = [
  "fieldcraft-model",
  "libm",
+ "num-complex",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -3588,6 +3604,7 @@ dependencies = [
  "log",
  "quick-xml 0.42.0",
  "roxmltree 0.21.1",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -3648,6 +3665,7 @@ name = "fieldcraft-solver"
 version = "0.9.1"
 dependencies = [
  "fieldcraft-fem",
+ "fieldcraft-mesh",
  "fieldcraft-model",
  "fieldcraft-parallel",
  "libm",
@@ -10220,16 +10238,16 @@ dependencies = [
 
 [[package]]
 name = "sysinfo"
-version = "0.37.2"
+version = "0.38.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16607d5caffd1c07ce073528f9ed972d88db15dd44023fa57142963be3feb11f"
+checksum = "92ab6a2f8bfe508deb3c6406578252e491d299cbbf3bc0529ecc3313aee4a52f"
 dependencies = [
  "libc",
  "memchr",
  "ntapi",
  "objc2-core-foundation",
  "objc2-io-kit",
- "windows 0.61.3",
+ "windows 0.62.2",
 ]
 
 [[package]]

@@ -112,7 +112,8 @@ pub fn with_steps(model: &Model, names: &[String]) -> Result<Model> {
     }
     let mut out = model.clone();
     let dropped: Vec<String> = model.steps().iter().map(|s| s.name.clone()).filter(|s| !names.contains(s)).collect();
-    for name in dropped {
+    // Last first: a step that continues from another goes before its predecessor.
+    for name in dropped.into_iter().rev() {
         out.remove_step(&name)?;
     }
     Ok(out)
@@ -177,6 +178,12 @@ pub(crate) fn thermal_items(model: &Model) -> BTreeSet<String> {
         let kind = if matches!(bc, BoundaryCondition::Frictionless { .. }) { "frictionless" } else { "cylindrical" };
         out.insert(format!("boundary condition `{name}`: {kind} supports (not written to decks yet; FieldCraft's own solvers take them)"));
     }
+    for name in model.boundary_conditions().iter().filter(|(_, b)| b.is_magnetostatic()).map(|(n, _)| n) {
+        out.insert(format!("boundary condition `{name}`: prescribed magnetic potentials (no deck format describes them)"));
+    }
+    for (name, load) in model.loads().iter().filter(|(_, l)| l.is_magnetostatic()) {
+        out.insert(format!("load `{name}`: {} loads (no deck format describes them)", load.kind()));
+    }
     // A material's permittivity and permeability too: left out, a deck would drop them unsaid.
     for name in model.materials().iter().filter(|(_, m)| m.electromagnetic.is_some()).map(|(n, _)| n) {
         out.insert(format!("material `{name}`: electromagnetic properties (no deck format describes them)"));
@@ -209,14 +216,18 @@ pub(crate) fn amplitude_items(model: &Model) -> BTreeSet<String> {
 }
 
 /// The concentrated loads of a set of active loads: the resolved nodal values of every force,
-/// traction (degrees of freedom 1–3) and moment (4–6), summed per node and degree of freedom so
+/// traction, hydrostatic pressure, bearing load and remote load (degrees of freedom 1–3) and
+/// moment (4–6), summed per node and degree of freedom so
 /// loads sharing a node add up; zero sums are left out.
 pub fn concentrated_loads<'a>(model: &Model, r: &Resolved, active: impl IntoIterator<Item = &'a String>) -> BTreeMap<(u32, u8), f64> {
     let mut out: BTreeMap<(u32, u8), f64> = BTreeMap::new();
     for name in active {
         let first_dof = match model.load(name) {
             Some(Load::Moment { .. }) => 4,
-            Some(Load::Force { .. } | Load::Traction { .. }) => 1,
+            // Hydrostatic, bearing and remote loads resolve to nodal forces, as tractions do.
+            Some(
+                Load::Force { .. } | Load::Traction { .. } | Load::HydrostaticPressure { .. } | Load::BearingLoad { .. } | Load::RemoteLoad { .. },
+            ) => 1,
             _ => continue,
         };
         for (node, v) in r.nodal_loads.get(name).map(Vec::as_slice).unwrap_or_default() {

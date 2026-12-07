@@ -4,8 +4,10 @@ Constraints relate degrees of freedom to each other: couplings tie a reference p
 nodes, ties bond non-matching meshes by dual mortar conditions, and symmetry conditions hold the
 motion normal to a plane of any orientation. The implicit solvers eliminate every linear
 constraint by transformation, so the reduced matrix stays symmetric positive definite with no
-penalty numbers and no Lagrange multipliers. Connectors add discrete stiffness, damping and mass:
-springs, dashpots and point masses with rotary inertia. Frictionless and cylindrical supports and
+penalty numbers and no Lagrange multipliers. Discrete elements add stiffness, damping and mass:
+springs, dashpots and point masses with rotary inertia. Mechanical connectors (rigid links,
+hinges, sliders, cylindrical, spherical and planar joints, and 6-DOF bushings) lock or spring the
+relative motion of two points, or of a point and the ground, in a local frame. Frictionless and cylindrical supports and
 remote displacements, built on the same constraints, have [a page of their own](supports.md).
 
 | | |
@@ -105,7 +107,7 @@ numbered after the mesh's translational degrees of freedom. Each coupling become
 constraint rows Σ cⱼ uⱼ = 0.
 
 **Kinematic** (a rigid link): every node s of the set follows the point r rigidly in the coupled
-translations,
+translations. In linear steps (`nonlinear_geometry: false`),
 
 ```text
 u_s = u_r + θ_r × (x_s − x_r)
@@ -114,6 +116,31 @@ u_s = u_r + θ_r × (x_s − x_r)
 (small rotations; Cook et al. 2002, §9.2). The point's rotations take part through the lever
 arms, so a moment on it reaches the face as a couple even when only translations are coupled.
 Coupled rotations tie the rotations of shell and beam nodes, θ_s = θ_r; solid nodes have none.
+
+In geometrically nonlinear steps (`nonlinear_geometry: true`), kinematic couplings enforce the
+finite-rotation rigid link on SO(3) (Simo & Vu-Quoc 1986; Crisfield 1997, ch. 16; Belytschko et al.
+2014, §6):
+
+```text
+x_s = X_r + u_r + Q_r (X_s − X_r),   Q_r ∈ SO(3),   r_s = Q_r (X_s − X_r)
+δu_s = δu_r + δθ_r × r_s,          Q_r ← exp([δθ_r]×) Q_r
+```
+
+where `R_s = X_s − X_r` is the reference lever arm, `r_s` is the spatial lever arm in the current
+configuration, and rotational updates compose multiplicatively in `SO(3)` using the Rodrigues
+exponential map (`exp([δθ_r]×)`) with spatial spin `δθ_r` in the global frame. By virtual work,
+forces and moments at the reference point balance the nodal resultants `Σ g_s` and `Σ r_s × g_s`
+in the deformed spatial configuration, and the consistent tangent adds both the symmetric
+geometric stiffness `Σ [r_s ⊗ g_s − (g_s · r_s) I]^sym` and its rank-3 skew part
+`−½ [Σ r_s × g_s]×` (via Sherman–Morrison–Woodbury). A three-component prescribed rotation
+`[φ_x, φ_y, φ_z]` drives the point as `Q_r(λ) = exp([λ φ]×)` about the axis `φ / ‖φ‖`,
+recovering `u_s = u_r + (λ φ) × R_s` in the small-rotation limit; free rotations compose
+multiplicatively across increments within a step, committed rotations `Q_r^(n)` are restored
+on cutbacks, and free three-component rotations are reported as their principal rotation vector
+(`‖θ‖ ≤ π`). All three translations must be coupled; distributing couplings, partial rotational
+boundary conditions (except single-axis constraints holding two components at zero or an inclined
+symmetry plane), rotational springs on coupled reference points, and coupled nodes shared with
+other reference points, ties or nodal boundary conditions are refused under `nonlinear_geometry`.
 
 **Distributing** (an interpolation constraint): the point moves with the rigid motion that fits the
 set's displacement best in the least-squares sense. For a set with element faces the fit is taken
@@ -133,7 +160,9 @@ surface does not reach them. Only the coupled degrees of freedom are tied. By vi
 or moment on the point is spread over the nodes with the same weights, so a uniform or linear
 traction on the faces is carried exactly, and the region stays free to deform (Heirman & Desmet
 2010). Nodes on one line cannot carry a rotation about that line: an error when rotations are
-coupled, their mean motion otherwise.
+coupled, their mean motion otherwise. A set is a line when the two smaller principal spreads of its
+weights (the eigenvalues of Σ w r rᵀ about the centroid) sum to at most 1e-8 of the largest, the test
+`remote_load` takes for the moments it carries.
 
 ![Kinematic and distributing couplings of a reference point to an end face](../../media/manual/constraints-and-connectors-1.svg)
 
@@ -158,6 +187,14 @@ elimination of prescribed values, bit for bit. A held distributing coupling poin
 node depend on all the others, a dense (3N)² block in the reduced matrix: its size is estimated
 from the rows and refused against the factorization's memory budget before anything is built, and
 every other reduction counts its entries, stopping at the budget, before it allocates them.
+
+An inclined symmetry plane's reaction is its row's own multiplier. Each of its rows,
+Σ cⱼ uⱼ = 0, is eliminated as Σ cⱼ uⱼ = s, s a value of its own held at zero, so
+u = T_f q + T_p u_p + T_s s and the plane's reaction is λ = T_sᵀ (K u − f), reported where the
+plane acts, λ cⱼ on the row's degrees of freedom. Seen through the couplings and ties this way, the
+force a coupling carries past the plane (to a reference point that nothing holds) is not the
+plane's, and the reactions still balance the loads; without couplings, λ cⱼ is the row's share of
+K u − f, along the normal.
 
 ### Ties (dual mortar)
 
@@ -237,6 +274,26 @@ bulk viscosity does (Belytschko et al. 2014, §6.2). Spring work counts as inter
 work as viscous (dissipated) energy. Their stable increment is bounded per degree of freedom
 ([explicit dynamics](explicit-dynamics.md)); a run warns when a spring or dashpot limits the
 increment.
+
+### Mechanical connectors
+
+A connector joins `first` to `second` (or to the ground) in a right-handed local frame
+E = [e₁, e₂, e₃] built from `axis` (e₁) and `axis2` (in the e₁–e₂ plane). Its kind locks some of the
+six relative degrees of freedom [u₁, u₂, u₃, θ₁, θ₂, θ₃] along those axes: rigid all six; hinge
+everything but θ₁; slider everything but u₁; cylindrical everything but u₁ and θ₁; spherical the
+three translations; planar u₁ and θ₂, θ₃ (e₁ is the plane normal); a bushing locks nothing. With r = x_second − x_first and θ the rotation of `first`, a
+locked translation is eᵢ·(u_second − u_first − θ × r) = 0, so `first` carries the rigid arm to the
+joint point at `second`; a locked rotation is eᵢ·(θ_second − θ_first) = 0; a grounded connector
+holds eᵢ·u = 0 and eᵢ·θ = 0. These are linear constraint rows, eliminated like couplings, in the
+small-rotation form the other constraints use (rigid-body offset kinematics and local-triad joint
+constraints, as in Shabana's and in Géradin and Cardona's treatments of multibody kinematics, listed
+under References). A degree of freedom a connector leaves free may carry a stiffness kᵢ, as a
+spring does, and a viscous damping cᵢ, which acts in harmonic and implicit dynamic steps; static
+and frequency steps ignore it with a warning. A bushing acts on the endpoints' degrees of freedom
+without a lever arm, so its endpoints must coincide (within rounding of the model's coordinates).
+In a 2D model the check refuses a connector that locks or springs a component out of the XY plane;
+it also refuses a bushing with separated endpoints and a separated spherical connector whose first
+end has no rotations. Abaqus and Nastran decks carry connectors; an LS-DYNA export refuses them.
 
 ## Algorithm
 
@@ -380,6 +437,16 @@ Tests:
   determinism; errors that name the problem; oversized reductions refused before allocating;
   uniform tension and pure bending through a distributing coupling on element faces are exact to
   round-off (10⁻⁹), and a set whose faces leave nodes out is refused by name.
+- `crates/solver/tests/finite_rotation_couplings.rs`: finite-rotation kinematic couplings under
+  `nonlinear_geometry: true` — stress-free rigid translation plus 149° arbitrary-axis rotation
+  across `Hex8`, `Hex20`, `Tet10`, and `Wedge6` preserving pairwise distances (`< 10⁻⁹`),
+  zero Cauchy stress (`< 10⁻¹⁰ E`), and zero logarithmic strain (`< 10⁻¹⁰`); composed
+  non-commuting rotations; small-rotation recovery (`10⁻⁶` rad matching linear statics to
+  `< 10⁻⁵` rel.); Simo–Vu-Quoc pure-bending elastica roll-up to 90° and 180° with mesh
+  convergence (`N_x = 8, 16, 32` converging below `0.5%`), plus 60° hollow-tube torsion; spatial
+  force balance (`< 10⁻⁸`) and moment balance (`< 10⁻⁷`); cutback state restoration and quadratic
+  Newton convergence; explicit refusals for distributing, partial-translation, partial-rotation,
+  rotational-spring, and shared-node combinations.
 - `crates/solver/tests/contact.rs`: `a_tie_passes_the_patch_test` (a linear field across
   non-matching hex8/tet4 meshes to round-off, to 10⁻⁶ on distorted quadrilateral faces, in linear
   and nonlinear steps; uniaxial tension across a tie σ_zz = Eε to 10⁻⁹); `heat_crosses_a_tie_exactly`
@@ -409,24 +476,30 @@ Tests:
 
 ## Limitations
 
-- Couplings and ties are small-displacement (linear) constraints in nonlinear steps; couplings
-  give a warning.
+- Distributing couplings and ties remain small-displacement (linear) constraints; nonlinear static
+  steps (`nonlinear_geometry: true`) refuse distributing couplings, partial-translation kinematic
+  couplings, and incompatible combinations explicitly, while ties keep a small-displacement linear
+  constraint.
 - Explicit dynamics refuses couplings, ties, boundary conditions and loads on reference points,
   discrete elements on reference points, rotary inertia and rotational springs.
 - Ties take linear and quadratic solid faces (`tri3`, `quad4`, `tri6`, `quad8` of `tet4`, `tet10`,
   `wedge6`, `hex8`, `hex20`, including mixed linear/quadratic pairs) in 3D models, for heat as for
   displacement; a secondary surface may not share a mid-side node between a `tri6` face and a
   `quad8` face. Nastran refuses ties.
-- Dashpots act only in explicit dynamics; static, nonlinear static and frequency steps ignore them
-  with a warning.
-- Connector elements (hinges, slots, joints with stops) and nonstructural mass are not
-  implemented.
+- Dashpots and connector damping act in explicit, harmonic and implicit dynamic steps; static, nonlinear
+  static and frequency steps ignore them with a warning.
+- Connector stops, locks and actuation, and nonstructural mass, are not implemented.
 
 ## Implementation
 
 - `crates/model/src/constraints.rs`: `ReferencePoint`, `Coupling`, `CouplingKind`, label policy.
 - `crates/model/src/tie.rs`: `Tie`. `crates/model/src/bcs.rs`: `Symmetry` (`from_normal`, `dofs`,
   `inclined`, `in_plane`). `crates/model/src/discrete.rs`: `PointMass`, `Spring`.
+- `crates/fem/src/rotation.rs`: `exp_so3`, `log_so3` (Rodrigues exponential map and Spurrier
+  quaternion extraction on `SO(3)`).
+- `crates/solver/src/nonlinear/coupling.rs`: `FiniteCouplings`, `CouplingState`, `TangentPrep`
+  (spatial lever arms, multiplicative `SO(3)` updates, coupling geometric stiffness + Woodbury
+  skew solver, and compatibility checks).
 - `crates/solver/src/constraints.rs`: coupling rows, `symmetry_rows`, `Reduction` (the
   elimination, reactions, memory budget).
 - `crates/solver/src/tie.rs`: pairing, dual shape functions, `rows_of`.
@@ -438,6 +511,8 @@ Tests:
 
 ## References
 
+- A. A. Shabana. *Computational Dynamics*, 3rd ed., Wiley 2010 (kinematics of rigid bodies and joint constraints; cited at book level).
+- M. Géradin, A. Cardona. *Flexible Multibody Dynamics: A Finite Element Approach*, Wiley 2001 (kinematics and joint constraints; cited at book level).
 - R. D. Cook, D. S. Malkus, M. E. Plesha, R. J. Witt. *Concepts and Applications of Finite Element Analysis*, 4th ed., Wiley 2002 (§2.2, §2.10, §9.2).
 - C. A. Felippa. *Introduction to Finite Element Methods*, ch. 8, University of Colorado lecture notes.
 - J. F. Abel, M. S. Shephard. *An algorithm for multipoint constraints in finite element analysis.* IJNME 14(3):464–467, 1979.
@@ -446,3 +521,6 @@ Tests:
 - A. Popp, B. I. Wohlmuth, M. W. Gee, W. A. Wall. *Dual quadratic mortar finite element methods for 3D finite deformation contact.* SIAM J. Sci. Comput. 34(4):B421–B446, 2012.
 - T. Belytschko, W. K. Liu, B. Moran, K. Elkhodary. *Nonlinear Finite Elements for Continua and Structures*, 2nd ed., Wiley 2014 (§2.4, §4.5, §6.2, §6.3).
 - S. Timoshenko, S. Woinowsky-Krieger. *Theory of Plates and Shells*, 2nd ed., McGraw-Hill 1959 (§30).
+- J. C. Simo, L. Vu-Quoc. *A three-dimensional finite-strain rod model. Part II: Computational aspects.* CMAME 58(1):79–116, 1986.
+- M. A. Crisfield. *Non-linear Finite Element Analysis of Solids and Structures*, vol. 2, Wiley 1997 (ch. 16).
+- R. A. Spurrier. *Comment on "Singularity-free extraction of a quaternion from a direction-cosine matrix".* J. Spacecraft and Rockets 15(4):255, 1978.

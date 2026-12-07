@@ -63,6 +63,11 @@ pub fn linked_design(name: &str, bodies: Vec<LinkedBody>) -> Result<Design> {
         cuts: Vec::new(),
         history: None,
         defeat: None,
+        // A linked design's bodies come as bodies: no part instances (FieldCraft's own reader
+        // finds those in a design's occurrences or a STEP tree).
+        instances: Vec::new(),
+        instance_warnings: Vec::new(),
+        source_instances: Arc::new(Vec::new()),
     })
 }
 

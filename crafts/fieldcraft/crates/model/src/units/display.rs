@@ -46,7 +46,9 @@ const TABLE: &[Row] = {
         (Q::Length, ["m", "mm", "mm", "mm", "in"]),
         (Q::Area, ["m²", "mm²", "mm²", "mm²", "in²"]),
         (Q::Volume, ["m³", "mm³", "mm³", "mm³", "in³"]),
+        (Q::SectionModulus, ["m³", "mm³", "mm³", "mm³", "in³"]),
         (Q::SecondMomentOfArea, ["m⁴", "mm⁴", "mm⁴", "mm⁴", "in⁴"]),
+        (Q::WarpingConstant, ["m⁶", "mm⁶", "mm⁶", "mm⁶", "in⁶"]),
         (Q::InverseLength, ["1/m", "1/mm", "1/mm", "1/mm", "1/in"]),
         (Q::Mass, ["kg", "t", "kg", "g", "lbf·s²/in"]),
         (Q::RotaryInertia, ["kg·m²", "t·mm²", "kg·mm²", "g·mm²", "lbf·s²·in"]),
@@ -61,6 +63,7 @@ const TABLE: &[Row] = {
         (Q::Velocity, ["m/s", "mm/s", "mm/ms", "mm/ms", "in/s"]),
         (Q::InverseVelocity, ["s/m", "s/mm", "ms/mm", "ms/mm", "s/in"]),
         (Q::Acceleration, ["m/s²", "mm/s²", "mm/ms²", "mm/ms²", "in/s²"]),
+        (Q::AccelerationPsd, ["(m/s²)²/Hz", "(mm/s²)²/Hz", "(mm/ms²)²/kHz", "(mm/ms²)²/kHz", "(in/s²)²/Hz"]),
         (Q::VolumeFlow, ["m³/s", "mm³/s", "mm³/ms", "mm³/ms", "in³/s"]),
         (Q::MassFlow, ["kg/s", "t/s", "kg/ms", "g/ms", "lbf·s/in"]),
         (Q::Momentum, ["N·s", "N·s", "kN·ms", "N·ms", "lbf·s"]),
@@ -92,6 +95,10 @@ const TABLE: &[Row] = {
         // No preset has a current base unit (nothing electrical enters a deck), so electrical units
         // stay SI in every one: a bare conductivity is S/m whatever the system, as it always was.
         (Q::ElectricalConductivity, ["S/m", "S/m", "S/m", "S/m", "S/m"]),
+        (Q::ElectricCurrentDensity, ["A/m²", "A/m²", "A/m²", "A/m²", "A/m²"]),
+        (Q::Magnetization, ["A/m", "A/m", "A/m", "A/m", "A/m"]),
+        (Q::MagneticFluxDensity, ["T", "T", "T", "T", "T"]),
+        (Q::MagneticVectorPotential, ["T·m", "T·m", "T·m", "T·m", "T·m"]),
     ]
 };
 

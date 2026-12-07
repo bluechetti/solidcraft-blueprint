@@ -401,6 +401,13 @@ pub static CATALOGUE: &[Capability] = &[
         "2D",
         "Quad or triangle mesh of a planar face or polygon in the XY plane for plane stress, plane strain and axisymmetric models; edges tagged",
     ),
+    ready(
+        "mesh.shell",
+        "Shell Mesh",
+        Mesh,
+        "2D",
+        "Triangle shell mesh of surface bodies (midsurfaces) or a solid's skin to a size: conforming where bodies share an edge, faces and edges tagged",
+    ),
     soon("mesh.quad.faces", "Quad Faces", Mesh, "Structured Hex", "M5", "All-quad meshes of faces on shared edge nodes"),
     covering(
         "mesh.hex.generate",
@@ -423,7 +430,7 @@ pub static CATALOGUE: &[Capability] = &[
         "Extrude to Surface",
         Mesh,
         "Structured Hex",
-        "Hex layers from a meshed or planar section up to a curved target surface, following the side faces",
+        "Hex layers from a meshed, planar or curved section up to a curved target surface, following the side faces",
     ),
     ready_more(
         "mesh.plan",
@@ -543,7 +550,7 @@ pub static CATALOGUE: &[Capability] = &[
         "Electromagnetic",
         Properties,
         "Materials",
-        "A material's relative permittivity and permeability, for cavity steps",
+        "A material's relative permittivity, permeability and in-plane magnetization, for cavity and magnetostatic steps",
         "model.material.create",
         // No elastic constants: a cavity's materials need none.
         r#"{"elastic": null, "electromagnetic": {}}"#,
@@ -564,6 +571,13 @@ pub static CATALOGUE: &[Capability] = &[
         "Solid, shell, beam, rod, 2D (plane stress, plane strain, axisymmetric) or axisymmetric shell section assigned to a set, with its element formulation",
         &["model.section.edit", "model.section.delete"],
     ),
+    ready(
+        "model.section.compute",
+        "Section Properties",
+        Properties,
+        "Sections",
+        "A beam section's area, second moments, principal axes, torsion constant, shear centre and warping constant, computed from its outline",
+    ),
     soon("model.section.composite", "Composite", Properties, "Sections", "M8", "Composite layups and continuum shells"),
     soon("model.orientation", "Orientation", Properties, "Sections", "M8", "Material orientations"),
     ready_more(
@@ -576,7 +590,14 @@ pub static CATALOGUE: &[Capability] = &[
     ),
     ready("model.units", "Units", Properties, "Model", "The units the model is shown and typed in"),
     // ---- Assembly ----
-    soon("assembly.instance", "Instances", Assembly, "Instances", "M7", "Part instances placed from SolidCraft occurrences"),
+    ready_more(
+        "assembly.instance",
+        "Instances",
+        Assembly,
+        "Instances",
+        "Part instances placed from SolidCraft occurrences",
+        &["assembly.instance.set"],
+    ),
     // ---- Steps ----
     ready_more(
         "model.step.create",
@@ -621,6 +642,15 @@ pub static CATALOGUE: &[Capability] = &[
         r#"{"procedure": {"type": "explicit_dynamic"}}"#,
     ),
     variant(
+        "model.step.implicit_dynamic",
+        "Implicit Dynamic",
+        Steps,
+        "Procedures",
+        "A linear implicit dynamic step: the transient response to step loads by Newmark's average acceleration or HHT-α, with Rayleigh and dashpot damping",
+        "model.step.create",
+        r#"{"procedure": {"type": "implicit_dynamic"}}"#,
+    ),
+    variant(
         "model.step.cavity",
         "Cavity",
         Steps,
@@ -630,6 +660,15 @@ pub static CATALOGUE: &[Capability] = &[
         r#"{"procedure": {"type": "cavity"}}"#,
     ),
     variant(
+        "model.step.harmonic",
+        "Harmonic",
+        Steps,
+        "Procedures",
+        "A steady-state harmonic step: the response to loads varying as F cos(ωt + φ) over a frequency sweep, with Rayleigh, structural and dashpot damping",
+        "model.step.create",
+        r#"{"procedure": {"type": "harmonic"}}"#,
+    ),
+    variant(
         "model.step.heat",
         "Heat Transfer",
         Steps,
@@ -637,6 +676,15 @@ pub static CATALOGUE: &[Capability] = &[
         "A steady or transient heat transfer step",
         "model.step.create",
         r#"{"procedure": {"type": "heat_transfer"}}"#,
+    ),
+    variant(
+        "model.step.magnetostatic",
+        "Magnetostatic",
+        Steps,
+        "Procedures",
+        "Linear 2D magnetostatics: nodal A_z, coil current, magnetization, B and Maxwell-stress force",
+        "model.step.create",
+        r#"{"procedure": {"type": "magnetostatic"}}"#,
     ),
     // ---- Loads & BCs ----
     ready_more(
@@ -652,7 +700,7 @@ pub static CATALOGUE: &[Capability] = &[
         "Load",
         Loads,
         "Loads",
-        "Force, moment, pressure, traction, gravity or body force; initial temperature and residual stress mapped from another analysis",
+        "Force, moment, pressure, traction, gravity or body force; hydrostatic pressure, bearing and remote loads; initial temperature and residual stress mapped from another analysis",
         &["model.load.edit", "model.load.delete", "model.initial_field.map", "model.initial_field.delete"],
     ),
     ready_more(
@@ -669,7 +717,12 @@ pub static CATALOGUE: &[Capability] = &[
         Loads,
         "Flow",
         "Velocity inlets, pressure outlets, walls, moving and slip walls, symmetry planes, periodic faces; held temperatures, heat fluxes and adiabatic faces; conducting solids' temperature limits",
-        &["model.fluid_domain.thermal_boundary", "model.fluid_domain.limit", "model.fluid_domain.absorbing_layer"],
+        &[
+            "model.fluid_domain.thermal_boundary",
+            "model.fluid_domain.limit",
+            "model.fluid_domain.absorbing_layer",
+            "model.fluid_domain.actuator_disk",
+        ],
     ),
     // ---- Interactions ----
     ready_more(
@@ -744,7 +797,14 @@ pub static CATALOGUE: &[Capability] = &[
         "Point mass and rotary inertia at nodes or a reference point",
         &["model.mass.edit", "model.mass.delete"],
     ),
-    soon("interaction.connector", "Connector", Interactions, "Connectors", "M7", "Connector elements between points"),
+    ready_more(
+        "model.connector.create",
+        "Connector",
+        Interactions,
+        "Connectors",
+        "Mechanical joint, rigid link or 6-DOF bushing between points or to the ground",
+        &["model.connector.edit", "model.connector.delete"],
+    ),
     soon("interaction.fsi", "FSI Interface", Interactions, "Coupled", "M13", "The fluid–structure interface"),
     // ---- Solve ----
     ready("solve.run", "Solve", Solve, "Run", "Solve every step in order and show the results"),
@@ -771,12 +831,40 @@ pub static CATALOGUE: &[Capability] = &[
         "Static",
         Solve,
         "Implicit",
-        "Linear static (or coupled temperature–displacement) solve of a step with FieldCraft's own solver; nonlinear static, buckling and heat transfer in the drop-down",
-        &["solve.nonlinear", "solve.buckle", "solve.heat"],
+        "Linear static (or coupled temperature–displacement) solve of a step with FieldCraft's own solver; nonlinear static, buckling, heat transfer and the static solve of a body with no mesh in the drop-down",
+        &["solve.nonlinear", "solve.buckle", "solve.heat", "solve.static.grid"],
     ),
-    ready("solve.frequency", "Frequency", Solve, "Implicit", "Natural frequencies and mode shapes of a frequency step"),
+    ready_more(
+        "solve.frequency",
+        "Frequency",
+        Solve,
+        "Implicit",
+        "Natural frequencies, mode shapes, participation factors and effective masses of a frequency step; the steady-state response of a harmonic step in the drop-down",
+        &["solve.harmonic"],
+    ),
+    ready("solve.psd", "Random PSD", Solve, "Implicit", "Base-excited random vibration (PSD) 1σ/3σ RMS displacement and von Mises stress"),
     ready("solve.cavity", "Cavity", Solve, "Implicit", "Resonant modes of an electromagnetic cavity step on Nédélec edge elements"),
-    ready("solve.driven", "Driven", Solve, "Implicit", "S-parameters of an electromagnetic driven step's waveguide ports over a frequency sweep"),
+    ready(
+        "solve.driven",
+        "Driven",
+        Solve,
+        "Implicit",
+        "S-parameters of an electromagnetic driven step's waveguide ports, or the far field of its sources in open space, over a frequency sweep",
+    ),
+    ready(
+        "solve.implicit_dynamic",
+        "Implicit Dynamic",
+        Solve,
+        "Implicit",
+        "Linear transient response of an implicit dynamic step by Newmark's average acceleration or HHT-α, on one factorization",
+    ),
+    ready(
+        "solve.magnetostatic",
+        "Magnetostatic",
+        Solve,
+        "Implicit",
+        "Linear 2D magnetostatics of a magnetostatic step: nodal A_z, B and Maxwell-stress force per unit depth",
+    ),
     ready(
         "solve.explicit",
         "Explicit",
@@ -908,7 +996,7 @@ pub static CATALOGUE: &[Capability] = &[
         "Cut the model by a plane and close the cut: the mesh sliced with its field on the plane, the design's bodies capped in their colours",
         &["view.style"],
     ),
-    ready("edit.undo", "Undo", Tools, "History", "Undo the last command that changed the model"),
+    covering("edit.undo", "Undo", Tools, "History", "Undo the last command that changed the model", &["edit.journal.step", "edit.roll"]),
     ready("edit.redo", "Redo", Tools, "History", "Redo the command undone last"),
     ready_more(
         "diagnostics.bug_report",
@@ -1134,6 +1222,9 @@ mod tests {
             // An explicit step's end time is typed.
             ("model.step.explicit", "model.step.create", "procedure", serde_json::json!({"procedure": {"end_time": 0.001}})),
             ("model.step.heat", "model.step.create", "procedure", serde_json::json!({})),
+            // A harmonic step's frequencies are typed.
+            ("model.step.harmonic", "model.step.create", "procedure", serde_json::json!({"procedure": {"start_hz": 10, "stop_hz": 10}})),
+            ("model.step.magnetostatic", "model.step.create", "procedure", serde_json::json!({})),
         ];
         for (id, command, key, typed) in cases {
             let c = find(id).unwrap_or_else(|| panic!("{id} is in the catalogue"));
@@ -1161,6 +1252,8 @@ mod tests {
         assert_eq!(tag("model.step.nonlinear"), Some(serde_json::json!("nonlinear_static")));
         assert_eq!(tag("model.step.explicit"), Some(serde_json::json!("explicit_dynamic")));
         assert_eq!(tag("model.step.heat"), Some(serde_json::json!("heat_transfer")));
+        assert_eq!(tag("model.step.harmonic"), Some(serde_json::json!("harmonic")));
+        assert_eq!(tag("model.step.magnetostatic"), Some(serde_json::json!("magnetostatic")));
         // Every preset is an object that parses (it is JSON text in the table).
         for c in CATALOGUE {
             if let Status::Variant { preset, .. } = c.status {

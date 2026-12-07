@@ -2131,6 +2131,7 @@ version = "0.9.1"
 dependencies = [
  "fieldcraft-decks",
  "fieldcraft-explicit",
+ "fieldcraft-fcm",
  "fieldcraft-fem",
  "fieldcraft-geometry",
  "fieldcraft-io",
@@ -2159,6 +2160,7 @@ dependencies = [
  "fieldcraft-fem",
  "fieldcraft-model",
  "fieldcraft-parallel",
+ "libm",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -2170,6 +2172,7 @@ dependencies = [
  "fieldcraft-fem",
  "fieldcraft-geometry",
  "fieldcraft-mesh",
+ "fieldcraft-model",
  "fieldcraft-parallel",
  "fieldcraft-solver",
  "libm",
@@ -2182,6 +2185,7 @@ version = "0.9.1"
 dependencies = [
  "fieldcraft-model",
  "libm",
+ "num-complex",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -2196,6 +2200,18 @@ dependencies = [
  "fieldcraft-solver",
  "libm",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fieldcraft-fv-gpu"
+version = "0.9.1"
+dependencies = [
+ "fieldcraft-fv",
+ "fieldcraft-gpu",
+ "fieldcraft-mesh",
+ "fieldcraft-model",
+ "thiserror 2.0.21",
+ "wgpu",
 ]
 
 [[package]]
@@ -2244,6 +2260,7 @@ dependencies = [
  "log",
  "quick-xml 0.42.0",
  "roxmltree",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2 0.11.2",
@@ -2887,7 +2904,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.61.3",
+ "windows 0.62.2",
 ]
 
 [[package]]

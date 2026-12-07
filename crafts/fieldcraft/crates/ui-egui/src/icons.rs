@@ -46,6 +46,7 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("geometry.partition", "split_body", ""),
     ("geometry.stitch", "stitch", ""),
     ("mesh.mirror", "mirror", ""),
+    ("mesh.shell", "surface", ""),
     ("mesh.node.move", "move", ""),
     ("ui.search", "zoom", ""),
     ("view.show_all", "eye", ""),
@@ -59,7 +60,7 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("interaction.contact.general", "contact_all", ""),
     ("interaction.contact.pair", "contact_new", ""),
     ("interaction.bolt", "fastener", ""),
-    ("interaction.connector", "joint", ""),
+    ("model.connector.create", "joint", ""),
     ("deck.read", "import", ""),
     ("deck.write.abaqus", "export", ""),
     ("deck.write.nastran", "export", ""),
@@ -73,12 +74,21 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("results.export.vtu", "export", ""),
     ("results.animate", "play", ""),
     ("solve.probe", "measure", ""),
+    ("model.section.compute", "measure", ""),
+    // Time stepping, until an implicit dynamic icon of FieldCraft's own is drawn (`cargo xtask icons`).
+    ("model.step.implicit_dynamic", "timeline_play", ""),
+    ("solve.implicit_dynamic", "timeline_play", ""),
+    ("solve.psd", "measure", ""),
     // A closed box, until icons of FieldCraft's own for the electromagnetic steps are drawn
     // (`cargo xtask icons`).
     ("solve.cavity", "box", ""),
     ("solve.driven", "box", ""),
+    ("solve.magnetostatic", "box", ""),
     ("model.step.cavity", "box", ""),
+    ("model.step.magnetostatic", "box", ""),
     ("model.material.electromagnetic", "box", ""),
+    // A curve, until a harmonic step icon of FieldCraft's own is drawn (`cargo xtask icons`).
+    ("model.step.harmonic", "graph", ""),
 ];
 
 /// SolidCraft's icons with FieldCraft's masters and aliases over them.

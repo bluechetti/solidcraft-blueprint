@@ -8,14 +8,16 @@ pub(crate) mod deck;
 mod defeature;
 pub(crate) mod define;
 pub mod diagnostics;
-mod edit;
+pub(crate) mod edit;
 mod extrude;
 pub(crate) mod file;
 pub(crate) mod forms;
 mod geometry;
 mod hex;
 mod image;
+mod implicit_dynamic;
 mod initial;
+mod instances;
 mod linearize;
 pub(crate) mod mesh;
 mod step;
@@ -46,21 +48,24 @@ mod orphan;
 mod path;
 pub(crate) mod plan;
 mod project;
+mod psd;
 pub(crate) mod relax;
 mod render;
 pub mod replace;
 mod results;
 pub(crate) mod seeds;
+mod shell;
 pub(crate) mod sizes;
 pub(crate) mod solve;
 mod spacemouse;
 pub mod spacemouse_driver;
+mod static_grid;
 pub(crate) mod stitch;
 mod supports;
 mod symmetry;
 pub mod link;
 mod tags;
-mod typed_path;
+pub(crate) mod typed_path;
 pub mod update;
 pub(crate) mod view;
 pub(crate) mod views;
@@ -139,6 +144,7 @@ pub static ALL: &[CommandSpec] = &[
     mesh::DELAUNAY_POINTS,
     mesh::SURFACE_CHECK,
     mesh::PLANAR,
+    shell::SHELL,
     mesh::TET_GENERATE,
     octree::HEX_OCTREE,
     block::BLOCK,
@@ -176,6 +182,8 @@ pub static ALL: &[CommandSpec] = &[
     define::SET_CREATE,
     define::SET_EDIT,
     define::SET_DELETE,
+    instances::LIST,
+    instances::SET,
     define::MATERIAL_CREATE,
     define::MATERIAL_EDIT,
     define::MATERIAL_DELETE,
@@ -187,6 +195,7 @@ pub static ALL: &[CommandSpec] = &[
     define::SECTION_CREATE,
     define::SECTION_EDIT,
     define::SECTION_DELETE,
+    define::SECTION_COMPUTE,
     define::REFERENCE_POINT_CREATE,
     define::REFERENCE_POINT_EDIT,
     define::REFERENCE_POINT_DELETE,
@@ -210,6 +219,9 @@ pub static ALL: &[CommandSpec] = &[
     define::SPRING_CREATE,
     define::SPRING_EDIT,
     define::SPRING_DELETE,
+    define::CONNECTOR_CREATE,
+    define::CONNECTOR_EDIT,
+    define::CONNECTOR_DELETE,
     define::BOUNDARY_CONDITION_CREATE,
     define::BOUNDARY_CONDITION_EDIT,
     define::BOUNDARY_CONDITION_DELETE,
@@ -231,6 +243,7 @@ pub static ALL: &[CommandSpec] = &[
     define::FLUID_COMPONENT_LIMIT,
     define::FLUID_ABSORBING_LAYER,
     define::FLUID_REFINE,
+    define::FLUID_ACTUATOR_DISK,
     define::STEP_CREATE,
     define::STEP_EDIT,
     define::STEP_DELETE,
@@ -247,19 +260,26 @@ pub static ALL: &[CommandSpec] = &[
     file::SAMPLE,
     edit::UNDO,
     edit::REDO,
+    edit::ROLL,
+    edit::JOURNAL_STEP,
     deck::WRITE,
     deck::READ,
     openfoam::WRITE,
     openfoam::read::READ,
     solve::RUN,
     solve::STATIC,
+    static_grid::STATIC_GRID,
     solve::NONLINEAR,
     solve::FREQUENCY,
+    solve::HARMONIC,
+    psd::PSD,
     solve::CAVITY,
     solve::DRIVEN,
+    solve::MAGNETOSTATIC,
     solve::BUCKLE,
     solve::HEAT,
     solve::EXPLICIT,
+    implicit_dynamic::IMPLICIT_DYNAMIC,
     solve::HISTORY,
     solve::SETTINGS,
     solve::FLUID,
@@ -346,15 +366,20 @@ pub(crate) fn points(p: &Value, key: &str, max_len: usize) -> Result<Vec<[f64; 3
 
 /// A required list of labels (each in 1..=MAX_LABEL), at most `max_len` long.
 pub(crate) fn labels(p: &Value, key: &str, max_len: usize) -> Result<Vec<u32>> {
+    labels_to(p, key, max_len, MAX_LABEL)
+}
+
+/// [`labels`] in 1..=`top`: a grid solve's result names its points above every mesh label.
+pub(crate) fn labels_to(p: &Value, key: &str, max_len: usize, top: u32) -> Result<Vec<u32>> {
     let raw = p
         .get(key)
         .and_then(Value::as_array)
         .filter(|a| a.len() <= max_len)
         .ok_or_else(|| wrong(p, key, ProblemKind::NotAList { max: max_len, what: "labels" }))?;
     raw.iter()
-        .map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| (1..=MAX_LABEL).contains(n)))
+        .map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| (1..=top).contains(n)))
         .collect::<Option<Vec<u32>>>()
-        .ok_or_else(|| EngineError::invalid(key, format!("must be labels in 1..={MAX_LABEL}")))
+        .ok_or_else(|| EngineError::invalid(key, format!("must be labels in 1..={top}")))
 }
 
 /// A required path parameter, as given.

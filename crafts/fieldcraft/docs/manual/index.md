@@ -15,12 +15,15 @@ A step's procedure decides which solver runs it. `solve.run` solves every step i
 | Procedure | Command | Solver | Precision | Page |
 |---|---|---|---|---|
 | `static` | `solve.static` | Sparse direct, `crates/solver` | f64, CPU | [Linear static](structural/linear-static.md) |
+| `static`, a body with no mesh | `solve.static.grid` | Finite cell method, `crates/fcm` | f64, CPU | [Static on a grid](structural/grid-static.md) |
 | `coupled_temperature_displacement` | `solve.static` | Sparse direct, `crates/solver` | f64, CPU | [Heat transfer](structural/heat-transfer.md) |
 | `frequency` | `solve.frequency` | Eigenvalue solver, `crates/solver` | f64, CPU | [Natural frequencies](structural/frequency.md) |
+| `harmonic` | `solve.harmonic` | Sparse direct (complex LDLᵀ), `crates/solver` | complex f64, CPU | [Harmonic response](structural/harmonic.md) |
 | `buckle` | `solve.buckle` | Eigenvalue solver, `crates/solver` | f64, CPU | [Linear buckling](structural/buckling.md) |
 | `heat_transfer` | `solve.heat` | Sparse direct, `crates/solver` | f64, CPU | [Heat transfer](structural/heat-transfer.md) |
 | `nonlinear_static` | `solve.nonlinear` | Newton iterations, `crates/solver` | f64, CPU | [Nonlinear static](structural/nonlinear-static.md) |
 | `explicit_dynamic` | `solve.explicit` | Central differences, `crates/explicit` | f64, CPU | [Explicit dynamics](structural/explicit-dynamics.md) |
+| `implicit_dynamic` | `solve.implicit_dynamic` | Sparse direct (Cholesky), `crates/solver` | f64, CPU | [Implicit dynamics](structural/implicit-dynamics.md) |
 | `fluid` | `solve.fluid` | Lattice Boltzmann, `crates/lbm`, `crates/lbm-gpu` | f64 on the CPU, f32 on the GPU | [Lattice Boltzmann flow](fluid/lattice-boltzmann.md) |
 
 The structural pages that apply to several procedures: [elements](structural/elements.md),
@@ -31,7 +34,7 @@ The structural pages that apply to several procedures: [elements](structural/ele
 operators](fluid/collision.md), [boundary conditions](fluid/boundary-conditions.md),
 [turbulence](fluid/turbulence.md), [large-eddy simulation](fluid/les.md), [heat
 transfer](fluid/heat-transfer.md), [fans and vents](fluid/fans-and-vents.md), [free
-surface](fluid/free-surface.md), [steady state and averaging](fluid/steady-state-and-averaging.md), [the GPU backend](fluid/gpu.md) and [fluid
+surface](fluid/free-surface.md), [steady state and averaging](fluid/steady-state-and-averaging.md), [the GPU backend](fluid/gpu.md), [finite-volume flow](fluid/finite-volume.md) (the wall zone's solver, a library so far) and [fluid
 results](fluid/fluid-results.md).
 
 ## Conventions
