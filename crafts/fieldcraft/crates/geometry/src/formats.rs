@@ -44,7 +44,8 @@ fn source_of_row(row: &FormatSpec) -> Option<Source> {
         ImportTarget::Brep => Some(Source::Brep),
         ImportTarget::Mesh => Some(Source::Triangles),
         ImportTarget::PointCloud if row.extensions.iter().any(|e| solidcraft_io::is_ply_path(&format!("x.{e}"))) => Some(Source::Triangles),
-        ImportTarget::PointCloud | ImportTarget::Kicad | ImportTarget::Sketch => None,
+        // BluePrint port (SolidCraft v0.57): the core reads drawings too, which FieldCraft does not open.
+        ImportTarget::PointCloud | ImportTarget::Kicad | ImportTarget::Sketch | ImportTarget::Drawing => None,
     }
 }
 

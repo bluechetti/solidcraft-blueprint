@@ -4,42 +4,58 @@
 //! 10.1007/978-3-319-99693-6) §9.6–9.8: face values by linear interpolation, the split S = a d + (S − a d),
 //! and corrected face gradients. Morinishi et al. 1998 (doi 10.1006/jcph.1998.5962) and Mahesh, Constantinescu
 //! & Moin 2004 (doi 10.1016/j.jcp.2003.11.031): the convective flux that conserves kinetic energy.
+//!
+//! Each operator has an `_into` form that writes into the caller's slice; the plain name allocates and calls it.
+//! Cell sums are cell-major: a cell evaluates its own faces' terms in face order.
 
-use fieldcraft_parallel::map_grained;
-
-use crate::gradient::DifferenceFit;
-use crate::mesh::{Face, Mesh};
+use crate::geometry::{CELLS_PER_TASK, FACES_PER_TASK, NO_CELL, cell_sum, fill};
+use crate::gradient::{DifferenceFit, LeastSquares};
+use crate::mesh::Mesh;
 use crate::vec3::{V3, add, dot, scale, sub};
 use crate::{Error, Result};
 
 type T3 = [[f64; 3]; 3];
 
-/// Faces per parallel task (a fixed partition: results do not depend on the thread count).
-const FACES_PER_TASK: usize = 4096;
-/// Cells per parallel task (a fixed partition: results do not depend on the thread count).
-const CELLS_PER_TASK: usize = 1024;
-
 /// Net mass outflow of each cell: Σ ±F_f.
 pub fn net_outflow(mesh: &Mesh, flux: &[f64]) -> Result<Vec<f64>> {
+    let mut out = vec![0.0; mesh.cells()];
+    net_outflow_into(mesh, flux, &mut out)?;
+    Ok(out)
+}
+
+/// [`net_outflow`] into `out`, one entry per cell.
+pub fn net_outflow_into(mesh: &Mesh, flux: &[f64], out: &mut [f64]) -> Result<()> {
     check_len("flux", flux.len(), mesh.faces().len())?;
-    let q: Vec<[f64; 1]> = flux.iter().map(|&f| [f]).collect();
-    Ok(gather(mesh, &q)?.into_iter().map(|s| s[0]).collect())
+    check_len("net outflow", out.len(), mesh.cells())?;
+    let g = mesh.geometry();
+    fill(out, CELLS_PER_TASK, |c| cell_sum(g, c, |f| [flux[f]])[0]);
+    Ok(())
 }
 
 /// Momentum carried out of each cell: Σ ±F_f ū_f, ū_f = ½(u_P + u_N) between cells (kinetic-energy-conserving
 /// form) and boundary_u(f) on a boundary face.
 pub fn convection(mesh: &Mesh, flux: &[f64], u: &[V3], boundary_u: &(dyn Fn(usize) -> V3 + Sync)) -> Result<Vec<V3>> {
+    let mut out = vec![[0.0; 3]; mesh.cells()];
+    convection_into(mesh, flux, u, boundary_u, &mut out)?;
+    Ok(out)
+}
+
+/// [`convection`] into `out`, one entry per cell.
+pub fn convection_into(mesh: &Mesh, flux: &[f64], u: &[V3], boundary_u: &(dyn Fn(usize) -> V3 + Sync), out: &mut [V3]) -> Result<()> {
     check_len("flux", flux.len(), mesh.faces().len())?;
     check_len("velocity", u.len(), mesh.cells())?;
-    let q = per_face(mesh, |f| {
-        let face = face_of(mesh, f)?;
-        let uf = match face.neighbour() {
-            Some(n) => scale(add(at(u, face.owner as usize)?, at(u, n)?), 0.5),
-            None => boundary_u(f),
-        };
-        Ok(scale(uf, at(flux, f)?))
-    })?;
-    gather(mesh, &q)
+    check_len("convection", out.len(), mesh.cells())?;
+    let g = mesh.geometry();
+    fill(out, CELLS_PER_TASK, |c| {
+        cell_sum(g, c, |f| {
+            let uf = match g.neighbour[f] {
+                NO_CELL => boundary_u(f),
+                n => scale(add(u[g.owner[f] as usize], u[n as usize]), 0.5),
+            };
+            scale(uf, flux[f])
+        })
+    });
+    Ok(())
 }
 
 /// The viscous stress at each face, τ = μ(g + gᵀ) + (μ_b − 2μ/3) tr(g) I from the face gradient g.
@@ -53,70 +69,205 @@ pub fn face_stresses(
     grad_u: &[T3],
     boundary_u: &(dyn Fn(usize) -> Option<V3> + Sync),
 ) -> Result<Vec<T3>> {
+    let mut out = vec![[[0.0; 3]; 3]; mesh.faces().len()];
+    face_stresses_into(mesh, mu, mu_bulk, u, grad_u, boundary_u, &mut out)?;
+    Ok(out)
+}
+
+/// [`face_stresses`] into `out`, one entry per face.
+pub fn face_stresses_into(
+    mesh: &Mesh,
+    mu: f64,
+    mu_bulk: f64,
+    u: &[V3],
+    grad_u: &[T3],
+    boundary_u: &(dyn Fn(usize) -> Option<V3> + Sync),
+    out: &mut [T3],
+) -> Result<()> {
     check_len("velocity", u.len(), mesh.cells())?;
     check_len("velocity gradient", grad_u.len(), mesh.cells())?;
-    per_face(mesh, |f| {
-        let face = face_of(mesh, f)?;
-        let o = face.owner as usize;
-        let (g, du) = match face.neighbour() {
-            Some(n) => (blend_t(face.lambda, &at(grad_u, o)?, &at(grad_u, n)?), sub(at(u, n)?, at(u, o)?)),
-            None => match boundary_u(f) {
-                Some(ub) => (at(grad_u, o)?, sub(ub, at(u, o)?)),
-                None => return Ok([[0.0; 3]; 3]),
+    check_len("stresses", out.len(), mesh.faces().len())?;
+    let g = mesh.geometry();
+    fill(out, FACES_PER_TASK, |f| {
+        let o = g.owner[f] as usize;
+        let (gr, du) = match g.neighbour[f] {
+            NO_CELL => match boundary_u(f) {
+                Some(ub) => (grad_u[o], sub(ub, u[o])),
+                None => return [[0.0; 3]; 3],
             },
+            n => {
+                let n = n as usize;
+                (blend_t(g.lambda[f], &grad_u[o], &grad_u[n]), sub(u[n], u[o]))
+            }
         };
-        Ok(stress(mu, mu_bulk, &correct_gradient(g, face.delta, du)?))
-    })
+        stress(mu, mu_bulk, &correct_gradient(gr, g.delta[f], du, g.dd[f]))
+    });
+    Ok(())
 }
 
 /// Viscous force on each cell: Σ ±τ_f S_f (τ_f·S_f with (τ·S)_i = Σ_j τ_ij S_j).
 pub fn viscous(mesh: &Mesh, stresses: &[T3]) -> Result<Vec<V3>> {
-    check_len("stresses", stresses.len(), mesh.faces().len())?;
-    let q = per_face(mesh, |f| Ok(mat_vec(&at(stresses, f)?, face_of(mesh, f)?.area)))?;
-    gather(mesh, &q)
+    let mut out = vec![[0.0; 3]; mesh.cells()];
+    viscous_into(mesh, stresses, &mut out)?;
+    Ok(out)
 }
 
-/// Pressure at each face: between cells the mean of the two linear extrapolations,
-/// ½[(p_P + g_P·(x_f − x_P)) + (p_N + g_N·(x_f − x_N'))] with x_N' = x_P + d (exact for linear p);
-/// boundary_p(f) on a boundary face.
+/// [`viscous`] into `out`, one entry per cell.
+pub fn viscous_into(mesh: &Mesh, stresses: &[T3], out: &mut [V3]) -> Result<()> {
+    check_len("stresses", stresses.len(), mesh.faces().len())?;
+    check_len("viscous force", out.len(), mesh.cells())?;
+    let g = mesh.geometry();
+    fill(out, CELLS_PER_TASK, |c| cell_sum(g, c, |f| mat_vec(&stresses[f], g.area[f])));
+    Ok(())
+}
+
+/// Share θ of the two linear extrapolations in a face pressure. With the transposed mass flux the explicit pressure
+/// operator is (1 − s)(1 + θs)² + s² times the Helmholtz matrix's on a uniform grid, s = sin²(kh/2); θ = ½ removes its
+/// first-order term.
+pub const EXTRAPOLATION_SHARE: f64 = 0.5;
+
+/// Pressure at each face: between cells the mean of the two linear extrapolations, weighted by θ (see
+/// [`EXTRAPOLATION_SHARE`]): ½(p_P + p_N) + (θ/2)[g_P·(x_f − x_P) + g_N·(x_f − x_N')] with x_N' = x_P + d (exact for
+/// linear p on uniform cells); boundary_p(f) on a boundary face.
 pub fn face_pressure(mesh: &Mesh, p: &[f64], grad_p: &[V3], boundary_p: &(dyn Fn(usize) -> f64 + Sync)) -> Result<Vec<f64>> {
+    let mut out = vec![0.0; mesh.faces().len()];
+    face_pressure_into(mesh, p, grad_p, boundary_p, &mut out)?;
+    Ok(out)
+}
+
+/// [`face_pressure`] into `out`, one entry per face.
+pub fn face_pressure_into(mesh: &Mesh, p: &[f64], grad_p: &[V3], boundary_p: &(dyn Fn(usize) -> f64 + Sync), out: &mut [f64]) -> Result<()> {
     check_len("pressure", p.len(), mesh.cells())?;
     check_len("pressure gradient", grad_p.len(), mesh.cells())?;
-    per_face(mesh, |f| {
-        let face = face_of(mesh, f)?;
-        let o = face.owner as usize;
-        match face.neighbour() {
-            Some(n) => {
-                let xp = at(mesh.centres(), o)?;
-                let to_p = sub(face.centre, xp);
-                let to_n = sub(face.centre, add(xp, face.delta));
-                let from_p = at(p, o)? + dot(at(grad_p, o)?, to_p);
-                let from_n = at(p, n)? + dot(at(grad_p, n)?, to_n);
-                Ok(0.5 * (from_p + from_n))
-            }
-            None => Ok(boundary_p(f)),
+    check_len("face pressure", out.len(), mesh.faces().len())?;
+    let g = mesh.geometry();
+    fill(out, FACES_PER_TASK, |f| match g.neighbour[f] {
+        NO_CELL => boundary_p(f),
+        n => {
+            let o = g.owner[f] as usize;
+            let n = n as usize;
+            let mean = 0.5 * (p[o] + p[n]);
+            let slope = dot(grad_p[o], g.to_face[f]) + dot(grad_p[n], g.to_face_from_neighbour[f]);
+            mean + EXTRAPOLATION_SHARE * 0.5 * slope
         }
-    })
+    });
+    Ok(())
 }
 
 /// Σ ±p_f S_f per cell (the Green–Gauss pressure integral; its negative is the pressure force on the cell).
 pub fn pressure_integral(mesh: &Mesh, face_p: &[f64]) -> Result<Vec<V3>> {
+    let mut out = vec![[0.0; 3]; mesh.cells()];
+    pressure_integral_into(mesh, face_p, &mut out)?;
+    Ok(out)
+}
+
+/// [`pressure_integral`] into `out`, one entry per cell.
+pub fn pressure_integral_into(mesh: &Mesh, face_p: &[f64], out: &mut [V3]) -> Result<()> {
     check_len("face pressure", face_p.len(), mesh.faces().len())?;
-    let q = per_face(mesh, |f| Ok(scale(face_of(mesh, f)?.area, at(face_p, f)?)))?;
-    gather(mesh, &q)
+    check_len("pressure integral", out.len(), mesh.cells())?;
+    let g = mesh.geometry();
+    fill(out, CELLS_PER_TASK, |c| cell_sum(g, c, |f| scale(g.area[f], face_p[f])));
+    Ok(())
+}
+
+/// The buffers of [`transposed_mass_flux_into`]: the cell moments, the cell β and the face weights, sized for a mesh.
+pub struct TransposeScratch {
+    moments: Vec<V3>,
+    beta: Vec<V3>,
+    weight: Vec<f64>,
+}
+
+impl TransposeScratch {
+    pub fn new(mesh: &Mesh) -> TransposeScratch {
+        TransposeScratch { moments: vec![[0.0; 3]; mesh.cells()], beta: vec![[0.0; 3]; mesh.cells()], weight: vec![0.0; mesh.faces().len()] }
+    }
+}
+
+/// The mass flux whose divergence is the negative transpose of the Green–Gauss integral of [`face_pressure`]'s
+/// pressures with `lsq`'s gradient: ½(v_P + v_N)·S plus the transposed fit of the moments
+/// W_c = θ/2 Σ (x_f − x_c′) S_f·(v_P − v_N) + Σ_b d_b excess(b), θ = [`EXTRAPOLATION_SHARE`]. `excess(b)` is S_b·v_P minus
+/// the prescribed flux on a boundary face whose pressure is extrapolated and whose flux is prescribed, 0 on any other.
+/// A uniform v gives v·S. Written into `out`, one entry per face.
+pub fn transposed_mass_flux_into(
+    mesh: &Mesh,
+    lsq: &LeastSquares,
+    v: &[V3],
+    excess: &(dyn Fn(usize) -> f64 + Sync),
+    scratch: &mut TransposeScratch,
+    out: &mut [f64],
+) -> Result<()> {
+    check_len("velocity", v.len(), mesh.cells())?;
+    check_len("mass flux", out.len(), mesh.faces().len())?;
+    check_len("moments", scratch.moments.len(), mesh.cells())?;
+    let g = mesh.geometry();
+    let TransposeScratch { moments, beta, weight } = scratch;
+    fill(moments, CELLS_PER_TASK, |c| {
+        let (faces, signs) = g.faces_of(c);
+        let mut w = [0.0; 3];
+        for (&f, &sign) in faces.iter().zip(signs) {
+            let f = f as usize;
+            if sign == 0.0 {
+                continue;
+            }
+            match g.neighbour[f] {
+                NO_CELL => w = add(w, scale(g.delta[f], excess(f))),
+                n => {
+                    // c's centre as seen across the face: x_f − x_P for the owner, x_f − x_N' for the neighbour.
+                    let beside = if sign > 0.0 { g.to_face[f] } else { g.to_face_from_neighbour[f] };
+                    let jump = dot(g.area[f], sub(v[g.owner[f] as usize], v[n as usize]));
+                    w = add(w, scale(beside, EXTRAPOLATION_SHARE * 0.5 * jump));
+                }
+            }
+        }
+        w
+    });
+    lsq.transpose_into(mesh, moments, beta, weight)?;
+    fill(out, FACES_PER_TASK, |f| {
+        let o = g.owner[f] as usize;
+        let mid = match g.neighbour[f] {
+            NO_CELL => dot(g.area[f], v[o]),
+            n if n as usize == o => dot(g.area[f], v[o]),
+            n => 0.5 * dot(g.area[f], add(v[o], v[n as usize])),
+        };
+        mid + weight[f]
+    });
+    Ok(())
 }
 
 /// (λ v_P + (1−λ) v_N)·S_f per face; boundary_v(f)·S_f on a boundary face.
 pub fn face_normal(mesh: &Mesh, v: &[V3], boundary_v: &(dyn Fn(usize) -> V3 + Sync)) -> Result<Vec<f64>> {
+    let mut out = vec![0.0; mesh.faces().len()];
+    face_normal_into(mesh, v, boundary_v, &mut out)?;
+    Ok(out)
+}
+
+/// [`face_normal`] into `out`, one entry per face.
+pub fn face_normal_into(mesh: &Mesh, v: &[V3], boundary_v: &(dyn Fn(usize) -> V3 + Sync), out: &mut [f64]) -> Result<()> {
     check_len("velocity", v.len(), mesh.cells())?;
-    per_face(mesh, |f| {
-        let face = face_of(mesh, f)?;
-        let vf = match face.neighbour() {
-            Some(n) => blend_v(face.lambda, at(v, face.owner as usize)?, at(v, n)?),
-            None => boundary_v(f),
+    check_len("face normal", out.len(), mesh.faces().len())?;
+    let g = mesh.geometry();
+    fill(out, FACES_PER_TASK, |f| {
+        let vf = match g.neighbour[f] {
+            NO_CELL => boundary_v(f),
+            n => blend_v(g.lambda[f], v[g.owner[f] as usize], v[n as usize]),
         };
-        Ok(dot(vf, face.area))
-    })
+        dot(vf, g.area[f])
+    });
+    Ok(())
+}
+
+/// Work arrays of [`filtered_difference_flux_into`], sized for one mesh.
+pub struct FilterScratch {
+    r: Vec<f64>,
+    next: Vec<f64>,
+    g: Vec<V3>,
+}
+
+impl FilterScratch {
+    /// Work arrays for `mesh`: two face arrays and one cell gradient array.
+    pub fn new(mesh: &Mesh) -> FilterScratch {
+        FilterScratch { r: vec![0.0; mesh.faces().len()], next: vec![0.0; mesh.faces().len()], g: vec![[0.0; 3]; mesh.cells()] }
+    }
 }
 
 /// a_f (I − P)^order r_f per face: the part of each face's pressure difference r_f (p_N − p_P between cells,
@@ -129,33 +280,56 @@ pub fn filtered_difference_flux(
     boundary_p: &(dyn Fn(usize) -> f64 + Sync),
     order: usize,
 ) -> Result<Vec<f64>> {
+    let mut scratch = FilterScratch::new(mesh);
+    let mut out = vec![0.0; mesh.faces().len()];
+    filtered_difference_flux_into(mesh, fit, p, boundary_p, order, &mut scratch, &mut out)?;
+    Ok(out)
+}
+
+/// [`filtered_difference_flux`] into `out`, one entry per face, with the work arrays in `scratch`.
+pub fn filtered_difference_flux_into(
+    mesh: &Mesh,
+    fit: &DifferenceFit,
+    p: &[f64],
+    boundary_p: &(dyn Fn(usize) -> f64 + Sync),
+    order: usize,
+    scratch: &mut FilterScratch,
+    out: &mut [f64],
+) -> Result<()> {
     check_len("pressure", p.len(), mesh.cells())?;
-    let mut r = per_face(mesh, |f| {
-        let face = face_of(mesh, f)?;
-        let o = face.owner as usize;
-        match face.neighbour() {
-            _ if face.is_self_periodic() => Ok(0.0),
-            Some(n) => Ok(at(p, n)? - at(p, o)?),
-            None if fit.carries(mesh, f) => Ok(boundary_p(f) - at(p, o)?),
-            None => Ok(0.0),
+    check_len("filter scratch", scratch.r.len(), mesh.faces().len())?;
+    check_len("filter scratch", scratch.next.len(), mesh.faces().len())?;
+    check_len("filter scratch", scratch.g.len(), mesh.cells())?;
+    check_len("filtered flux", out.len(), mesh.faces().len())?;
+    let g = mesh.geometry();
+    let FilterScratch { r, next, g: grad } = scratch;
+    fill(r, FACES_PER_TASK, |f| {
+        let o = g.owner[f] as usize;
+        match g.neighbour[f] {
+            n if n == g.owner[f] => 0.0,
+            NO_CELL if fit.includes_patch(g.patch[f]) => boundary_p(f) - p[o],
+            NO_CELL => 0.0,
+            n => p[n as usize] - p[o],
         }
-    })?;
+    });
     for _ in 0..order {
-        let g = fit.gradient(mesh, &r)?;
-        let next = per_face(mesh, |f| {
-            let face = face_of(mesh, f)?;
-            let o = face.owner as usize;
-            let rf = at(&r, f)?;
-            match face.neighbour() {
-                _ if face.is_self_periodic() => Ok(0.0),
-                Some(n) => Ok(rf - 0.5 * dot(add(at(&g, o)?, at(&g, n)?), face.delta)),
-                None if fit.carries(mesh, f) => Ok(rf - dot(at(&g, o)?, face.delta)),
-                None => Ok(0.0),
+        fit.gradient_into(mesh, r.as_slice(), grad.as_mut_slice())?;
+        let (rv, gv) = (r.as_slice(), grad.as_slice());
+        fill(next, FACES_PER_TASK, |f| {
+            let o = g.owner[f] as usize;
+            let rf = rv[f];
+            match g.neighbour[f] {
+                n if n == g.owner[f] => 0.0,
+                NO_CELL if fit.includes_patch(g.patch[f]) => rf - dot(gv[o], g.delta[f]),
+                NO_CELL => 0.0,
+                n => rf - 0.5 * dot(add(gv[o], gv[n as usize]), g.delta[f]),
             }
-        })?;
-        r = next;
+        });
+        std::mem::swap(r, next);
     }
-    per_face(mesh, |f| Ok(face_of(mesh, f)?.coeff * at(&r, f)?))
+    let rv = r.as_slice();
+    fill(out, FACES_PER_TASK, |f| g.coeff[f] * rv[f]);
+    Ok(())
 }
 
 /// (T v)_i = Σ_j T_ij v_j.
@@ -175,42 +349,6 @@ fn check_len(what: &str, got: usize, want: usize) -> Result<()> {
     if got == want { Ok(()) } else { Err(Error::Invalid(format!("{what} has {got} entries; the mesh needs {want}"))) }
 }
 
-fn at<T: Copy>(s: &[T], i: usize) -> Result<T> {
-    s.get(i).copied().ok_or_else(|| Error::Internal(format!("index {i} is past the end of a {}-entry array", s.len())))
-}
-
-fn face_of(mesh: &Mesh, f: usize) -> Result<&Face> {
-    mesh.faces().get(f).ok_or_else(|| Error::Internal(format!("face {f} is not in the mesh")))
-}
-
-/// `term(f)` for every face, in parallel on fixed blocks, in face order.
-fn per_face<T: Send>(mesh: &Mesh, term: impl Fn(usize) -> Result<T> + Sync + Send) -> Result<Vec<T>> {
-    map_grained(mesh.faces().len(), FACES_PER_TASK, term).into_iter().collect()
-}
-
-/// Σ ±q_f over each cell's faces in face order: +q where the cell owns the face, −q otherwise.
-/// A self-periodic face (its neighbour is its owner) is skipped: its two terms cancel.
-fn gather<const K: usize>(mesh: &Mesh, q: &[[f64; K]]) -> Result<Vec<[f64; K]>> {
-    check_len("face values", q.len(), mesh.faces().len())?;
-    map_grained(mesh.cells(), CELLS_PER_TASK, |c| -> Result<[f64; K]> {
-        let mut sum = [0.0; K];
-        for &f in mesh.faces_of(c) {
-            let face = face_of(mesh, f as usize)?;
-            if face.is_self_periodic() {
-                continue;
-            }
-            let sign = if face.owner as usize == c { 1.0 } else { -1.0 };
-            let v = at(q, f as usize)?;
-            for k in 0..K {
-                sum[k] += sign * v[k];
-            }
-        }
-        Ok(sum)
-    })
-    .into_iter()
-    .collect()
-}
-
 /// The stress of a face gradient: τ = μ(g + gᵀ) + (μ_b − 2μ/3) tr(g) I (Stokes' hypothesis fixes the 2/3).
 fn stress(mu: f64, mu_bulk: f64, g: &T3) -> T3 {
     let tr = g[0][0] + g[1][1] + g[2][2];
@@ -226,17 +364,14 @@ fn stress(mu: f64, mu_bulk: f64, g: &T3) -> T3 {
 }
 
 /// Corrects each row of a face gradient along the face's delta so that its difference matches `du`:
-/// g_i + ((du_i − g_i·d)/|d|²) d. Rows are independent; the result is exact for a gradient consistent with du.
-fn correct_gradient(mut g: T3, d: V3, du: V3) -> Result<T3> {
-    let dd = dot(d, d);
-    if !(dd > 0.0 && dd.is_finite()) {
-        return Err(Error::Internal("a face's delta has no length".into()));
-    }
+/// g_i + ((du_i − g_i·d)/|d|²) d, with dd = |d|² stored per face. Rows are independent; the result is exact
+/// for a gradient consistent with du.
+fn correct_gradient(mut g: T3, d: V3, du: V3, dd: f64) -> T3 {
     for i in 0..3 {
         let c = (du[i] - dot(g[i], d)) / dd;
         g[i] = add(g[i], scale(d, c));
     }
-    Ok(g)
+    g
 }
 
 #[cfg(test)]
@@ -343,7 +478,7 @@ mod tests {
         let fit_include = [true; 6];
         for kind in [ElementKind::Hex8, ElementKind::Wedge6] {
             let m = random_mesh(kind);
-            let fit = DifferenceFit::new(&m, &fit_include).expect("fit");
+            let fit = DifferenceFit::new(&m, &fit_include, &[false; 6]).expect("fit");
             let p: Vec<f64> = m.centres().iter().map(|&x| lin(x)).collect();
             let bp = |f: usize| lin(m.faces()[f].centre);
             let flux = filtered_difference_flux(&m, &fit, &p, &bp, 2).expect("filtered flux");
@@ -357,7 +492,7 @@ mod tests {
     #[test]
     fn face_pressure_is_exact_for_linear_pressure() {
         let grad = [1.0, -2.0, 4.0];
-        let m = random_mesh(ElementKind::Hex8);
+        let m = affine_mesh(ElementKind::Hex8);
         let p: Vec<f64> = m.centres().iter().map(|&x| lin(x)).collect();
         let gp = vec![grad; m.cells()];
         let bp = |f: usize| lin(m.faces()[f].centre);
@@ -399,6 +534,50 @@ mod tests {
         }
     }
 
+    /// A uniform velocity gives v·S on every face, with no excess.
+    #[test]
+    fn uniform_velocity_gives_its_face_flux() {
+        let m = random_mesh(ElementKind::Hex8);
+        let fit = LeastSquares::new(&m, &[true; 6]).expect("fit");
+        let v = [0.4, -1.1, 0.7];
+        let vc = vec![v; m.cells()];
+        let mut flux = vec![0.0; m.faces().len()];
+        transposed_mass_flux_into(&m, &fit, &vc, &|_| 0.0, &mut TransposeScratch::new(&m), &mut flux).expect("flux");
+        for (f, face) in m.faces().iter().enumerate() {
+            let want = dot(v, face.area);
+            assert!((flux[f] - want).abs() <= 1e-12 * want.abs().max(1.0), "face {f}: {} vs {want}", flux[f]);
+        }
+    }
+
+    /// On a uniform box an interior x face carries the exact face value of a linear v and of v = x² (θ = ½ removes the
+    /// quadratic correction: W_c = −¼ per cell, β = −⅛, t = −¼, and ½(v_P + v_N) = x_f² + ¼).
+    #[test]
+    fn interior_faces_of_a_uniform_box_are_exact_for_linear_and_quadratic_velocity() {
+        let m = uniform_box(8);
+        let fit = LeastSquares::new(&m, &[true; 6]).expect("fit");
+        let linear: Vec<V3> = m.centres().iter().map(|x| [x[0], 0.0, 0.0]).collect();
+        let quadratic: Vec<V3> = m.centres().iter().map(|x| [x[0] * x[0], 0.0, 0.0]).collect();
+        let mut flux_lin = vec![0.0; m.faces().len()];
+        let mut flux_quad = vec![0.0; m.faces().len()];
+        transposed_mass_flux_into(&m, &fit, &linear, &|_| 0.0, &mut TransposeScratch::new(&m), &mut flux_lin).expect("flux");
+        transposed_mass_flux_into(&m, &fit, &quadratic, &|_| 0.0, &mut TransposeScratch::new(&m), &mut flux_quad).expect("flux");
+        let mut checked = 0;
+        for (f, face) in m.faces().iter().enumerate() {
+            let Some(_) = face.neighbour() else { continue };
+            let xo = m.centres()[face.owner as usize][0];
+            if face.is_self_periodic() || face.area[0].abs() < 0.5 || xo < 1.5 || xo > 5.5 {
+                continue;
+            }
+            let xf = face.centre[0];
+            let want_lin = face.area[0] * xf;
+            let want_quad = face.area[0] * xf * xf;
+            assert!((flux_lin[f] - want_lin).abs() <= 1e-12 * want_lin.abs(), "linear face {f}: {} vs {want_lin}", flux_lin[f]);
+            assert!((flux_quad[f] - want_quad).abs() <= 1e-12 * want_quad.abs(), "quadratic face {f}: {} vs {want_quad}", flux_quad[f]);
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
     #[test]
     fn lengths_are_checked() {
         let m = random_mesh(ElementKind::Hex8);
@@ -415,7 +594,7 @@ mod tests {
         assert!(face_pressure(&m, &vec![0.0; n - 1], &vec![[0.0; 3]; n], &pb).is_err());
         assert!(pressure_integral(&m, &[]).is_err());
         assert!(face_normal(&m, &vec![[0.0; 3]; n - 1], &vb).is_err());
-        let fit = DifferenceFit::new(&m, &[true; 6]).expect("fit");
+        let fit = DifferenceFit::new(&m, &[true; 6], &[false; 6]).expect("fit");
         assert!(filtered_difference_flux(&m, &fit, &vec![0.0; n - 1], &none_p, 2).is_err());
     }
 }

@@ -25,7 +25,7 @@ use syn::visit::{self, Visit};
 pub const LIST: &str = "xtask/mesh-decisions";
 
 /// The crates whose code decides geometry: the document, the engine and the kernel.
-pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/kernel"];
+pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/feature-drawing", "crates/feature-plastic", "crates/kernel"];
 
 /// The crates where `ModelBody::mesh()` (no argument) is a display mesh. In the kernel, the
 /// one argument-less `mesh()` is a T-spline's control net (`geom::tspline::TSpline::mesh`),
@@ -129,7 +129,6 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ("crates/doc/src/placement_reuse.rs:same_feature", "mesh bodies: compares imported mesh source-array identities"),
     ("crates/doc/src/project3d.rs:flat_outline", "mesh bodies: the flat patch of an imported mesh's triangles that a face pick on it means"),
     ("crates/engine/src/selection_context.rs:scan_selection", "mesh bodies: where on a scan the triangles the user selected lie, named to the agent"),
-    ("crates/engine/src/cmd/component_link.rs:session_bodies", "mesh bodies: copies a linked mesh body's data"),
     ("crates/engine/src/cmd/file.rs:mesh_data", "mesh bodies: copies a linked mesh body's data"),
     ("crates/engine/src/cmd/file.rs:mesh_to_origin", "mesh bodies: a mesh import moved so its points' box sits on the origin"),
     ("crates/engine/src/cmd/file.rs:saved_preview", "the preview picture saved in a design"),
@@ -140,6 +139,7 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ),
     ("crates/engine/src/cmd/plugin.rs:mesh", "a plugin's model.mesh export: a bounded copy of a body's display tessellation"),
     ("crates/kernel/src/body.rs:Body::classify_point", "mesh bodies: its mesh-body branch (a B-rep is classified by SMLib)"),
+    ("crates/kernel/src/body.rs:Body::mesh_measured", "the mesher: a body's tessellation, with the faces it lies off"),
     ("crates/kernel/src/body.rs:Body::mesh_untimed", "the mesher: a body's tessellation"),
     ("crates/kernel/src/body.rs:Body::retained_bytes", "the evaluation cache's memory estimate"),
     ("crates/kernel/src/body.rs:Body::unmeshed_faces", "the mesher's report of faces it left out"),
@@ -646,6 +646,10 @@ mod tests {
         std::fs::write(src.join("eval/nested.rs"), "fn hit(b: &Body) { b.mesh(&t); }").unwrap();
         std::fs::write(src.join("tests.rs"), "fn fixture(b: &Body) { b.mesh(&t); }").unwrap();
         std::fs::write(root.join("crates/engine/src/lib.rs"), "").unwrap();
+        for feature in ["crates/feature-drawing", "crates/feature-plastic"] {
+            std::fs::create_dir_all(root.join(feature).join("src")).unwrap();
+            std::fs::write(root.join(feature).join("src/lib.rs"), "").unwrap();
+        }
         std::fs::write(root.join("crates/kernel/src/lib.rs"), "mod tess;").unwrap();
         std::fs::write(root.join("crates/kernel/src/tess/mod.rs"), "fn mesher(b: &Body) { b.mesh_plan(&t); }").unwrap();
         let found = scan_skipping(&root, &[("crates/kernel/src/tess", "the mesher")], &[]).unwrap();

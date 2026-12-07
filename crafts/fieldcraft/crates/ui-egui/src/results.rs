@@ -74,6 +74,9 @@ pub struct Plot {
     pub unavailable: bool,
     /// The display units, which the numbers shown with the plot (the contour's too) are in.
     pub units: fieldcraft_model::DisplaySystem,
+    /// A harmonic step's animation angle ωt (radians), while it plays: the drawn shape is
+    /// X cos ωt − Y sin ωt, the motion at that point of the cycle.
+    pub cycle: Option<f64>,
 }
 
 /// The part of a plot that does not change with the animation frame.
@@ -107,8 +110,18 @@ impl Plot {
             Kind::Cavity(c) => {
                 c.modes.get(self.pick.mode.checked_sub(1)?).map(|m| (self.pick.mode, mode_value(false, 0.0, m.frequency, &self.units)))
             }
-            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) => None,
+            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Harmonic(_) | Kind::Magnetostatic(_) => None,
         }
+    }
+
+    /// A harmonic step's frequency shown (in the display units), its frame and the number of
+    /// frequencies.
+    pub fn frequency(&self) -> Option<(usize, f64, usize)> {
+        let Kind::Harmonic(h) = self.result.kind() else { return None };
+        let n = h.frames.len();
+        let k = self.pick.frame.unwrap_or(n.checked_sub(1)?);
+        let f = h.frames.get(k)?.frequency;
+        Some((k, fieldcraft_engine::results::shown(fieldcraft_engine::results::Quantity::Frequency, f, &self.units), n))
     }
 
     /// An explicit or transient heat step's frame shown, its time in the display units (a nonlinear static step's:
@@ -181,31 +194,36 @@ pub fn panel_active(session: &Session) -> bool {
 pub fn frame(view: &ResultsView, result: &StepResult, now: f64) -> Option<u64> {
     let plays = match result.kind() {
         // A temperature field and a cavity mode's field magnitude are drawn as they are.
-        Kind::Heat(_) | Kind::Cavity(_) => false,
+        Kind::Heat(_) | Kind::Cavity(_) | Kind::Magnetostatic(_) => false,
         Kind::Fluid(_) => true,
         Kind::Explicit(_) => view.deformed || view.contour.is_some(),
         Kind::Static(r) if r.nonlinear.is_some() => view.deformed || view.contour.is_some(),
-        Kind::Static(_) | Kind::Frequency(_) | Kind::Buckling(_) => view.deformed || view.contour.is_some_and(|f| !f.is_thermal()),
+        Kind::Static(_) | Kind::Frequency(_) | Kind::Buckling(_) | Kind::Harmonic(_) => {
+            view.deformed || view.contour.is_some_and(|f| !f.is_thermal())
+        }
     };
     (view.animate && plays && now.is_finite()).then(|| ((now.max(0.0) / PERIOD * FRAMES as f64).floor() as u64) % FRAMES)
 }
 
 /// The deformation multiplier of an animation frame: a mode swings through ±1, a static step
-/// grows from 0 to 1 and back; an explicit step's frames are drawn as they are.
+/// grows from 0 to 1 and back; an explicit step's frames are drawn as they are. A harmonic
+/// step's real part X is drawn times cos ωt (its imaginary part Y times −sin ωt, [`cycle`]).
 pub fn swing(result: &StepResult, frame: Option<u64>) -> f64 {
     let Some(k) = frame else { return 1.0 };
     let a = std::f64::consts::TAU * k as f64 / FRAMES as f64;
     match result.kind() {
+        Kind::Harmonic(_) => a.cos(),
         Kind::Frequency(_) | Kind::Buckling(_) => a.sin(),
         // A nonlinear step plays its increments' frames.
         Kind::Static(r) if r.nonlinear.is_some() => 1.0,
         Kind::Static(_) => 0.5 * (1.0 - a.cos()),
-        Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => 1.0,
+        Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) | Kind::Magnetostatic(_) => 1.0,
     }
 }
 
 /// Only linear static and modal plots interpolate a solved field. Other procedures draw
-/// their recorded frames, without an extra load multiplier.
+/// their recorded frames, without an extra load multiplier; a harmonic step's contours (its
+/// amplitudes, phases and parts) stay as solved while its shape goes round the cycle.
 fn amplitude(result: &StepResult, frame: Option<u64>) -> Option<f64> {
     frame?;
     match result.kind() {
@@ -213,6 +231,12 @@ fn amplitude(result: &StepResult, frame: Option<u64>) -> Option<f64> {
         Kind::Frequency(_) | Kind::Buckling(_) => Some(swing(result, frame)),
         _ => None,
     }
+}
+
+/// A harmonic step's angle ωt (radians) at animation `frame`, while it plays.
+pub fn cycle(result: &StepResult, frame: Option<u64>) -> Option<f64> {
+    let k = frame?;
+    matches!(result.kind(), Kind::Harmonic(_)).then(|| std::f64::consts::TAU * k as f64 / FRAMES as f64)
 }
 
 /// What is drawn at animation `frame`: the view's mode and field frame, an animated explicit
@@ -240,7 +264,10 @@ pub fn scale(view: &ResultsView, result: &StepResult, pick: Pick, base: &Display
 /// The part of the session's results plot that depends on what is drawn (`pick`), not on the
 /// animation's deformation multiplier: the deformation scale and the contour values.
 pub fn prepare(session: &Session, base: &DisplayMesh, pick: Pick, bodies: &[&str]) -> Option<Prepared> {
-    let (view, result, _) = shown(session)?;
+    let (view, result, _) = shown(session).filter(|(_, r, _)| r.drawn_in(session))?;
+    // A grid solve's result is on the surface it was sampled on, not on the model's mesh.
+    let own = result.own_display(base, bodies);
+    let base = own.as_ref().unwrap_or(base);
     if matches!(result.kind(), Kind::Fluid(_)) {
         let mut view = view.clone();
         view.frame = pick.frame;
@@ -297,8 +324,11 @@ pub fn prepare(session: &Session, base: &DisplayMesh, pick: Pick, bodies: &[&str
 
 /// The plot of the session's results view on the model's display data at animation `frame`,
 /// with its [`prepare`]d part.
-pub fn plot(session: &Session, base: &DisplayMesh, frame: Option<u64>, prepared: &Prepared) -> Option<Plot> {
-    let (view, result, current) = shown(session)?;
+pub fn plot(session: &Session, base: &DisplayMesh, bodies: &[&str], frame: Option<u64>, prepared: &Prepared) -> Option<Plot> {
+    // A result with nothing to draw (a grid solve's result on a hidden body): the model shows.
+    let (view, result, current) = shown(session).filter(|(_, r, _)| r.drawn_in(session))?;
+    let own = result.own_display(base, bodies);
+    let base = own.as_ref().unwrap_or(base);
     let nodes = result.nodes();
     let pick = pick(view, result, frame);
     let amplitude = amplitude(result, frame);
@@ -322,13 +352,26 @@ pub fn plot(session: &Session, base: &DisplayMesh, frame: Option<u64>, prepared:
     let unit = fieldcraft_engine::results::deformation_unit(result, session.units());
     let factor = if view.deformed { prepared.scale * unit * swing(result, frame) } else { 0.0 };
     let u = displacements(result, pick).unwrap_or(&[]);
+    // A harmonic step moves as X cos ωt − Y sin ωt: its imaginary part Y, times −sin ωt.
+    let cycle = cycle(result, frame);
+    let (imag, lag): (&[[f64; 3]], f64) = match (result.kind(), cycle) {
+        (Kind::Harmonic(h), Some(a)) if view.deformed => (
+            fieldcraft_engine::results::harmonic::frame(h, pick).map(|f| f.displacement_imag.as_slice()).unwrap_or(&[]),
+            -prepared.scale * unit * a.sin(),
+        ),
+        _ => (&[], 0.0),
+    };
     // A fluid step does not move the part: it stays drawn as it is, geometry included.
     let display = if matches!(result.kind(), Kind::Fluid(_)) {
         base.clone()
     } else {
         base.displaced(|label| {
             let i = nodes.binary_search(&label).ok()?;
-            u.get(i).map(|d| Vec3::from(*d) * factor)
+            let d = u.get(i)?;
+            Some(match imag.get(i) {
+                Some(y) => Vec3::from([0, 1, 2].map(|c| d[c] * factor + y[c] * lag)),
+                None => Vec3::from(*d) * factor,
+            })
         })
     };
     Some(Plot {
@@ -343,6 +386,7 @@ pub fn plot(session: &Session, base: &DisplayMesh, frame: Option<u64>, prepared:
         amplitude,
         unavailable: prepared.unavailable,
         units: session.units().clone(),
+        cycle,
     })
 }
 
@@ -467,7 +511,7 @@ pub(crate) mod tests {
     fn plot_at(s: &Session, base: &DisplayMesh, frame: Option<u64>) -> Option<Plot> {
         let (view, result, _) = shown(s)?;
         let bodies: Vec<&str> = s.design.iter().flat_map(|d| &d.bodies).map(|b| b.name.as_str()).collect();
-        plot(s, base, frame, &prepare(s, base, pick(view, result, frame), &bodies)?)
+        plot(s, base, &bodies, frame, &prepare(s, base, pick(view, result, frame), &bodies)?)
     }
 
     /// The sample cantilever, solved (static step `Load`, frequency step `Modes`).
@@ -547,6 +591,60 @@ pub(crate) mod tests {
         let hidden = super::scene(&p, Style::ShadedEdges, crate::scene::Show { mesh: false, ..crate::scene::Show::DEFAULT }, &t, None);
         assert_eq!(hidden.tris, scene.tris);
         assert!(hidden.lines.iter().all(|l| l.color != rgb(t.mesh_edge)), "no element edges");
+    }
+
+    /// A grid solve's result is drawn on the surface it was sampled on, not on the model's mesh
+    /// (here none): a 20 × 10 × 10 mm block hanging from its end in gravity, solved on a grid.
+    #[test]
+    fn a_grid_result_is_drawn_on_its_own_surface() {
+        let recipe = r#"{"commands": [
+            {"command": "sketch.create", "params": {"plane": "XY", "name": "Profile"}},
+            {"command": "sketch.line", "params": {"points": [[0, 0], [20, 0], [20, 10], [0, 10]], "closed": true}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"distance": 10, "body_name": "Block"}}
+        ]}"#;
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("fieldcraft-ui-grid-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block.solidcraft");
+        std::fs::write(&path, fieldcraft_geometry::script_design(recipe).unwrap()).unwrap();
+        let mut s = Session::default();
+        s.execute("geometry.open", &json!({"path": path.to_str().unwrap()})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let shape = s.design.as_deref().unwrap().body("Block").unwrap();
+        let end = shape.faces().iter().find(|f| shape.face_centre(&f.name).unwrap()[0].abs() < 1e-6).unwrap().name.clone();
+        s.run_script(&json!([
+            {"command": "model.set.create", "params": {"name": "all", "geometry": [{"body": "Block"}]}},
+            {"command": "model.set.create", "params": {"name": "end", "geometry": [{"body": "Block", "face": end}]}},
+            {"command": "model.material.create", "params": {"name": "Steel", "elastic": {"type": "isotropic", "young": 210000, "poisson": 0.3}, "density": 7.85e-9}},
+            {"command": "model.section.create", "params": {"name": "Solid", "set": "all", "material": "Steel", "kind": {"type": "solid"}}},
+            {"command": "model.boundary_condition.create", "params": {"name": "Clamp", "type": "fixed", "target": {"set": "end"}}},
+            {"command": "model.load.create", "params": {"name": "Weight", "type": "gravity", "acceleration": [0, 0, -9810]}},
+            {"command": "model.step.create", "params": {"name": "Hang", "procedure": {"type": "static"}, "boundary_conditions": ["Clamp"], "loads": ["Weight"]}},
+        ]))
+        .unwrap();
+        s.execute("solve.static.grid", &json!({"cell_size": 5, "degree": 2, "max_dofs": 4000})).unwrap();
+        s.execute("results.contour", &json!({"step": "Hang", "field": "von_mises"})).unwrap();
+        s.execute("results.deformed", &json!({"show": false})).unwrap();
+        let (base, _) = fieldcraft_engine::view::display(&s);
+        let (result, _) = s.latest_result("Hang").unwrap();
+        let surface = result.grid().unwrap().display.clone();
+        let p = plot_at(&s, &base, None).unwrap();
+        assert!(!surface.tris.is_empty() && p.display.tris == surface.tris);
+        let legend = p.contour.clone().unwrap();
+        assert!(legend.max.1 > legend.min.1, "{legend:?}");
+        let scene = scene(&p, Style::Shaded, crate::scene::Show::DEFAULT, &Tokens::light(), None);
+        assert!(scene.tris.len() >= surface.tris.len());
+        // Deformed, the free end sags: by a tenth of the block's size at the automatic scale.
+        s.execute("results.deformed", &json!({"show": true, "scale": "auto"})).unwrap();
+        let p = plot_at(&s, &base, None).unwrap();
+        let sag = AUTO_FRACTION * surface.bounds.diagonal();
+        assert!(p.display.bounds.min.z < surface.bounds.min.z - 0.5 * sag, "{:?}", p.display.bounds);
+        // With its body hidden, nothing of it is drawn: the model is shown.
+        s.execute("view.hide", &json!({"items": [{"kind": "body", "name": "Block"}]})).unwrap();
+        assert!(prepare(&s, &base, Pick::default(), &["Block"]).is_none());
+        assert!(plot(&s, &base, &["Block"], None, &Prepared::default()).is_none());
     }
 
     /// A 40 × 30 × 10 mm plate in a tank of 5 mm cells, a liquid flowing past it along x, solved.
@@ -762,7 +860,7 @@ pub(crate) mod tests {
         let values = vec![35.0; shown(&s).unwrap().1.nodes().len()];
         prepared.contour =
             Some(Arc::new(Contour { field: Field::Temperature, bands: Bands::new(20.0, 50.0, 6), min: (1, 35.0), max: (1, 35.0), values }));
-        let p = plot(&s, &base, Some(0), &prepared).unwrap();
+        let p = plot(&s, &base, &[], Some(0), &prepared).unwrap();
         assert!(Arc::ptr_eq(p.contour.as_ref().unwrap(), prepared.contour.as_ref().unwrap()));
         let mut view = shown(&s).unwrap().0.clone();
         for step in ["Load", "Modes"] {

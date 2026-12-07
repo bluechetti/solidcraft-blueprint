@@ -23,10 +23,15 @@ pub struct Reply {
     pub label: String,
     pub params: Value,
     pub value: Value,
+    pub can_rerun: bool,
 }
 
 /// The solvers whose reply is a step's summary ([`solve_summary`]).
-const SOLVES: [&str; 6] = ["solve.static", "solve.nonlinear", "solve.heat", "solve.frequency", "solve.buckle", "solve.explicit"];
+const SOLVES: [&str; 7] =
+    ["solve.static", "solve.nonlinear", "solve.heat", "solve.frequency", "solve.buckle", "solve.explicit", "solve.implicit_dynamic"];
+
+/// Commands whose reply never offers "Run again": clearing meshes fails on the bodies it just cleared.
+pub const NO_RERUN: [&str; 1] = ["mesh.clear"];
 
 /// Replies that only read the model, refreshed when it changes; any other reply closes then.
 pub const LIVE: [&str; 3] = ["model.check", "model.activity", "geometry.defeature.propose"];
@@ -125,6 +130,7 @@ pub fn sentence(command: &str, v: &Value) -> Option<String> {
         }
         "edit.undo" => v["undone"].as_str().map(|c| format!("Undid {}", crate::command_label(c))),
         "edit.redo" => v["redone"].as_str().map(|c| format!("Redid {}", crate::command_label(c))),
+        "edit.journal.step" => v["command"].as_str().map(|c| format!("Updated {}", crate::command_label(c))),
         _ => None,
     }
 }
@@ -185,7 +191,7 @@ pub fn done(command: &str, label: &str, params: &Value, v: &Value) -> String {
             label.map(|l| format!("Opened the {l} sample"))
         }
         "solve.run" => v.get("steps").and_then(Value::as_array).map(|s| format!("Solved {}", plural(s.len() as u64, "step"))),
-        "edit.undo" | "edit.redo" => sentence(command, v),
+        "edit.undo" | "edit.redo" | "edit.journal.step" => sentence(command, v),
         c if c.starts_with("solve.") => Some(format!("Solved {step}", step = params["step"].as_str().unwrap_or("the step"))),
         _ => None,
     };
@@ -286,6 +292,8 @@ enum Act {
         name: String,
         features: Vec<u64>,
     },
+    /// Switch a linear static step to a small-sliding, one-increment nonlinear static step.
+    MakeStepNonlinear(String),
 }
 
 /// The reply's section of the context panel.
@@ -296,7 +304,7 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
     // longest key.
     kit::scope(ui, |ui| {
         ui.add_space(4.0);
-        if reply.command != "mesh.clear"
+        if reply.can_rerun
             && kit::button(ui, "Run again", kit::Button::Normal)
                 .backing_on_hover_text(format!("{} again, with the same parameters", reply.label))
                 .clicked()
@@ -368,6 +376,9 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                     }
                 }
                 let _ = set_defeature(app, &name, all);
+            }
+            Act::MakeStepNonlinear(step) => {
+                let _ = app.make_step_nonlinear(&step);
             }
         }
     }
@@ -578,6 +589,11 @@ fn model_fix(message: &str) -> Option<(&'static str, Act)> {
     }
 }
 
+/// Whether a `model.check` diagnostic is about contact in a linear static step.
+fn is_contact_linear_step_diagnostic(message: &str) -> bool {
+    message.contains(fieldcraft_model::check::CONTACT_LINEAR_STEP_HINT)
+}
+
 /// Check Model: each diagnostic with its severity, the item it is about and its message, and a
 /// button to where it is fixed.
 fn diagnostics(app: &ModelApp, ui: &mut egui::Ui, v: &Value, acts: &mut Vec<Act>) {
@@ -592,9 +608,10 @@ fn diagnostics(app: &ModelApp, ui: &mut egui::Ui, v: &Value, acts: &mut Vec<Act>
         let message = d["message"].as_str().unwrap_or_default();
         let (status, tip) = if error { (kit::CheckStatus::Error, "Error: blocks solving") } else { (kit::CheckStatus::Warning, "Warning") };
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            if let Some((kind, name)) = subject_definition(app, subject) {
+            let def = subject_definition(app, subject);
+            if let Some((kind, name)) = &def {
                 if kit::button(ui, "Show", kit::Button::Small).backing_on_hover_text(format!("Select {subject} to see and edit it")).clicked() {
-                    acts.push(Act::Select(kind, name));
+                    acts.push(Act::Select(*kind, name.clone()));
                 }
             } else if subject == "model"
                 && let Some((text, act)) = model_fix(message)
@@ -605,6 +622,18 @@ fn diagnostics(app: &ModelApp, ui: &mut egui::Ui, v: &Value, acts: &mut Vec<Act>
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 kit::check_status_line(ui, &format!("fc_check:{i}"), subject, status).backing_on_hover_text(tip);
                 kit::text(ui, message, kit::Text::Report("fc_check:message", false));
+                if let Some((Def::Step, step_name)) = &def
+                    && is_contact_linear_step_diagnostic(message)
+                    && app.session.model.step(step_name).is_some_and(|s| matches!(s.procedure, fieldcraft_model::Procedure::Static {}))
+                {
+                    ui.add_space(4.0);
+                    if kit::button(ui, format!("Switch `{step_name}` to nonlinear static"), kit::Button::Normal)
+                        .backing_on_hover_text("Change this step's procedure to nonlinear static (small sliding, one increment)")
+                        .clicked()
+                    {
+                        acts.push(Act::MakeStepNonlinear(step_name.clone()));
+                    }
+                }
             });
         });
         if i + 1 < list.len() {
@@ -1229,7 +1258,7 @@ mod tests {
     fn reply_rows_share_one_value_column() {
         let mut app = ModelApp::new(fieldcraft_engine::Session::default());
         let value = json!({"nodes": 12, "elements": 4, "boundary conditions": 2, "steps": 1});
-        app.reply = Some(Reply { command: "model.info".into(), label: "Model Info".into(), params: json!({}), value });
+        app.reply = Some(Reply { command: "model.info".into(), label: "Model Info".into(), params: json!({}), value, can_rerun: true });
         let t = Tokens::get(false);
         let ctx = egui::Context::default();
         for _ in 0..2 {
@@ -1250,7 +1279,8 @@ mod tests {
     #[test]
     fn run_again_is_the_kits_ordinary_button() {
         let mut app = ModelApp::new(fieldcraft_engine::Session::default());
-        app.reply = Some(Reply { command: "model.info".into(), label: "Model Info".into(), params: json!({}), value: json!({"nodes": 1}) });
+        app.reply =
+            Some(Reply { command: "model.info".into(), label: "Model Info".into(), params: json!({}), value: json!({"nodes": 1}), can_rerun: true });
         let t = Tokens::get(false);
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| show(&mut app, ui, &t));

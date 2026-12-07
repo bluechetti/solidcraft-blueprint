@@ -8,8 +8,12 @@
 //!    momentum. The step is then repeated with the convective term ½(Cⁿ + C*), C* the convection of
 //!    the predicted state (trapezoidal: AB2 convection grows a sound mode by a factor 1 + 4M sin⁴(φ/2)
 //!    per step at any Δt, the trapezoidal weight does not); the viscous and body forces stay AB2.
-//! 2. **Face fluxes** F* = interp(m̂)·S − Δt D(p̂)_f, with m̂ = (ρu)ⁿ + Δt R_AB/V − Δt ∇p̂ (Green–Gauss,
-//!    p̂ = pⁿ + ½δp̃) and D = a(I − P)² of the face pressure differences, P the per-cell fit of those differences
+//! 2. **Face fluxes** F* = T(m̂) − Δt D(p̂)_f, with m̂ = (ρu)ⁿ + Δt R_AB/V − Δt ∇p̂ (Green–Gauss,
+//!    p̂ = pⁿ + ½δp̃), T(m̂) the transpose of the Green–Gauss integral of the face pressures ([`flux::transposed_mass_flux_into`],
+//!    whose divergence is −(V∇)ᵀ: the discrete integration by parts of Morinishi et al. 1998, doi 10.1006/jcph.1998.5962),
+//!    with the face pressure taking half of each linear extrapolation (θ = ½, [`flux::EXTRAPOLATION_SHARE`]: derived in
+//!    `tests/acoustics.rs` as the share whose first-order term vanishes on the explicit pressure operator),
+//!    and D = a(I − P)² of the face pressure differences, P the per-cell fit of those differences
 //!    weighted by the two-point coefficients a. a(I − P) is symmetric positive semi-definite on any mesh, so D is
 //!    a density diffusion and no skewed cell has an anti-diffusing direction. The filter is this solver's own
 //!    construction, from a stability analysis of this scheme: Rhie & Chow 1983's difference of the two-point
@@ -18,8 +22,9 @@
 //! 3. **Helmholtz equation** of the increment e = δp − δp̃, from the Crank–Nicolson mass balance
 //!    V(ρⁿ⁺¹ − ρⁿ)/Δt + ½Σ(Fⁿ⁺¹ + Fⁿ) = 0 with Fⁿ⁺¹ = F* − (Δt/2) a_f (e_N − e_P):
 //!    (4V/(c_s²Δt²)) e_P + Σ a_f (e_P − e_N) = −(2/Δt) Σ (F* + Fⁿ) − 4Vδp̃_P/(c_s²Δt²). Symmetric positive definite
-//!    and constant on a fixed mesh at a fixed Δt: factored once ([`fieldcraft_solver::cholesky`]).
-//! 4. **Two passes.** Pass 2 repeats the projection from tⁿ with δp̃ = pass 1's δp, on the same factor. The
+//!    and constant on a fixed mesh at a fixed Δt: solved by Chebyshev iteration with the line preconditioner, its
+//!    count fixed at set-up from the line bound to reach f64 rounding ([`crate::pressure`]).
+//! 4. **Two passes.** Pass 2 repeats the projection from tⁿ with δp̃ = pass 1's δp, with the same solve. The
 //!    correction is ρⁿ⁺¹ = ρⁿ + δp/c_s², (ρu)ⁿ⁺¹ = (ρu)ahead − Δt ∇(pⁿ + ½δp), so the pressure acts at the
 //!    midpoint in cells and faces alike.
 //!
@@ -30,18 +35,17 @@
 //! increment solved for is zero there. A face between
 //! a computed cell and a receiver takes the receiver's acceleration from its imposed momentum and
 //! its extrapolated pressure gradient.
-
-use std::collections::BTreeMap;
-
-use fieldcraft_solver::cholesky::{Factor, FactorError, UpperColumns};
-use fieldcraft_solver::ordering::fill_reducing_order;
-use fieldcraft_solver::sparse::Csr;
+//!
+//! Every array of a step lives in [`Work`], sized once in [`Solver::new`]; a step writes each element it reads
+//! and swaps buffers at its end, so it allocates nothing.
 
 use crate::boundary::{Boundaries, Condition, receivers};
-use crate::flux;
+use crate::flux::{self, FilterScratch, TransposeScratch};
 use crate::force::{WallForce, wall_force};
+use crate::geometry::{CELLS_PER_TASK, FACES_PER_TASK, NO_CELL, fill, map_in_place};
 use crate::gradient::{DifferenceFit, LeastSquares};
 use crate::mesh::Mesh;
+use crate::pressure::{LineSolve, SolveWork, for_zone};
 use crate::vec3::{V3, add, dot, scale, sub};
 use crate::{Error, Limits, Result};
 
@@ -140,6 +144,24 @@ struct Projection {
     grad: Vec<V3>,
 }
 
+impl Projection {
+    fn new(cells: usize, faces: usize) -> Projection {
+        Projection {
+            rho: vec![0.0; cells],
+            momentum: vec![[0.0; 3]; cells],
+            flux: vec![0.0; faces],
+            dp: vec![0.0; cells],
+            grad: vec![[0.0; 3]; cells],
+        }
+    }
+}
+
+/// The δp̃ and its midpoint gradient a projection starts from.
+struct Guess<'a> {
+    dp: &'a [f64],
+    grad: &'a [V3],
+}
+
 /// How a face's mass flux is found.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum FaceRole {
@@ -151,18 +173,20 @@ enum FaceRole {
     Imposed,
 }
 
-/// The split of the mesh into computed and receiver cells, and the Helmholtz matrix of the
-/// computed ones, factored once in a fill-reducing order.
+/// The split of the mesh into computed and receiver cells, and the line solve of the Helmholtz equation of the
+/// computed ones, its iteration count fixed at set-up.
 struct Zone {
     receiver: Vec<bool>,
     face_role: Vec<FaceRole>,
-    /// `column[k]`: the computed cell that is column k of the factor.
-    column: Vec<usize>,
-    factor: Factor,
+    solve: LineSolve,
 }
 
-/// A fractional-step solver on one mesh at a fixed time step.
-pub struct Solver<'a> {
+/// The pressure solve's tolerance: f64's unit round-off, so the algebraic error stays below rounding for every
+/// resolved mode (Crank–Nicolson's own error vanishes as ωΔt → 0, so no flow-dependent tolerance exists).
+const PRESSURE_TOLERANCE: f64 = f64::EPSILON / 2.0;
+
+/// The immutable parts of a solver: the mesh, its conditions, the fluid, the time step and the operators built once.
+struct Model<'a> {
     mesh: &'a Mesh,
     boundaries: &'a Boundaries,
     fluid: Fluid,
@@ -171,14 +195,136 @@ pub struct Solver<'a> {
     density_lsq: LeastSquares,
     velocity_lsq: LeastSquares,
     difference_fit: DifferenceFit,
+}
+
+/// A fractional-step solver on one mesh at a fixed time step.
+pub struct Solver<'a> {
+    model: Model<'a>,
     state: State,
     history: Option<History>,
+    work: Work,
     steps: usize,
     max_steps: usize,
 }
 
-fn internal(what: &str) -> Error {
-    Error::Internal(format!("an index out of range in the step ({what})"))
+/// Every array a step reads or writes, sized once from the mesh.
+struct Work {
+    fields: Fields,
+    scratch: Scratch,
+    ctx: StepContext,
+    /// Green–Gauss gradient of pⁿ per cell.
+    gg: Vec<V3>,
+    /// The convective term C at tⁿ per cell, and the viscous forces (overwritten each step).
+    convected: Vec<V3>,
+    viscous: Vec<V3>,
+    /// The viscous and body forces at tⁿ per cell, and their Adams–Bashforth 2 extrapolation.
+    rest: Vec<V3>,
+    rest_ab: Vec<V3>,
+    /// The convective term extrapolated, and the pass 1 force (AB2 of all forces) per cell.
+    convection_ab: Vec<V3>,
+    force_ab: Vec<V3>,
+    /// The convection of the predicted state, u* per cell, and the pass 2 force per cell.
+    convected_p: Vec<V3>,
+    u_p: Vec<V3>,
+    force_c: Vec<V3>,
+    /// δp of the receivers' known increment, and its midpoint gradient when the mesh has receivers.
+    dp_receivers: Vec<f64>,
+    grad_receivers: Vec<V3>,
+    pass1: Projection,
+    pass2: Projection,
+}
+
+impl Work {
+    fn new(mesh: &Mesh, solve: &LineSolve) -> Work {
+        let (n, nf) = (mesh.cells(), mesh.faces().len());
+        Work {
+            fields: Fields::new(n, nf),
+            scratch: Scratch::new(mesh, solve),
+            ctx: StepContext {
+                gg_half: vec![[0.0; 3]; n],
+                p: vec![0.0; n],
+                rho1: vec![0.0; n],
+                m_imposed: vec![[0.0; 3]; n],
+                imposed_flux: vec![0.0; nf],
+                prescribed_flux: vec![0.0; nf],
+            },
+            gg: vec![[0.0; 3]; n],
+            convected: vec![[0.0; 3]; n],
+            viscous: vec![[0.0; 3]; n],
+            rest: vec![[0.0; 3]; n],
+            rest_ab: vec![[0.0; 3]; n],
+            convection_ab: vec![[0.0; 3]; n],
+            force_ab: vec![[0.0; 3]; n],
+            convected_p: vec![[0.0; 3]; n],
+            u_p: vec![[0.0; 3]; n],
+            force_c: vec![[0.0; 3]; n],
+            dp_receivers: vec![0.0; n],
+            grad_receivers: vec![[0.0; 3]; n],
+            pass1: Projection::new(n, nf),
+            pass2: Projection::new(n, nf),
+        }
+    }
+}
+
+/// The per-step buffers of a projection and of the pressure gradients.
+struct Scratch {
+    pressure: PressureScratch,
+    /// The face pressures of a gradient of p + ½δp.
+    pressure_face: Vec<f64>,
+    /// p + ½δp̃ per cell.
+    p_half: Vec<f64>,
+    /// (ρu)ⁿ + Δt × the non-pressure acceleration, per computed cell.
+    ahead: Vec<V3>,
+    /// The predicted momentum with ∇p̂ removed, per cell.
+    m_hat: Vec<V3>,
+    /// The face mass flux of m̂ (the transpose of the face pressure integral) and the filter's difference flux, per face.
+    m_hat_flux: Vec<f64>,
+    transpose: TransposeScratch,
+    filter: Vec<f64>,
+    filter_scratch: FilterScratch,
+    /// The face fluxes F* + Fⁿ per face, and the net outflow of that sum per cell.
+    sum: Vec<f64>,
+    net: Vec<f64>,
+    /// The Helmholtz right side per cell and its solution e per cell (receivers stay 0: the line solve writes
+    /// only the computed cells), and the solve's iterates.
+    shifted: Vec<f64>,
+    e: Vec<f64>,
+    solve_work: SolveWork,
+}
+
+impl Scratch {
+    fn new(mesh: &Mesh, solve: &LineSolve) -> Scratch {
+        let (n, nf) = (mesh.cells(), mesh.faces().len());
+        Scratch {
+            pressure: PressureScratch::new(n),
+            pressure_face: vec![0.0; nf],
+            p_half: vec![0.0; n],
+            ahead: vec![[0.0; 3]; n],
+            m_hat: vec![[0.0; 3]; n],
+            m_hat_flux: vec![0.0; nf],
+            transpose: TransposeScratch::new(mesh),
+            filter: vec![0.0; nf],
+            filter_scratch: FilterScratch::new(mesh),
+            sum: vec![0.0; nf],
+            net: vec![0.0; n],
+            shifted: vec![0.0; n],
+            e: vec![0.0; n],
+            solve_work: SolveWork::new(solve),
+        }
+    }
+}
+
+/// The work arrays of a pressure gradient: the cell values, their least-squares gradients and the Green–Gauss input.
+struct PressureScratch {
+    cells: Vec<[f64; 1]>,
+    lsq: Vec<[V3; 1]>,
+    grad: Vec<V3>,
+}
+
+impl PressureScratch {
+    fn new(cells: usize) -> PressureScratch {
+        PressureScratch { cells: vec![[0.0]; cells], lsq: vec![[[0.0; 3]; 1]; cells], grad: vec![[0.0; 3]; cells] }
+    }
 }
 
 /// `values[owner of face f]`: the value a boundary face takes from its cell.
@@ -199,30 +345,84 @@ struct Fields {
     p: Vec<f64>,
     /// Gauge pressure per face.
     face_p: Vec<f64>,
+    /// Velocity gradient per cell.
+    grad_u: Vec<[V3; 3]>,
     /// Viscous stress per face.
     stresses: Vec<[V3; 3]>,
 }
 
-/// Adams–Bashforth 2: 3/2 now − 1/2 before; `now` on the first step.
-fn ab2(now: &[V3], before: Option<&[V3]>) -> Vec<V3> {
-    match before {
-        Some(b) => now.iter().zip(b).map(|(a, b)| sub(scale(*a, 1.5), scale(*b, 0.5))).collect(),
-        None => now.to_vec(),
+impl Fields {
+    fn new(cells: usize, faces: usize) -> Fields {
+        Fields {
+            u: vec![[0.0; 3]; cells],
+            p: vec![0.0; cells],
+            face_p: vec![0.0; faces],
+            grad_u: vec![[[0.0; 3]; 3]; cells],
+            stresses: vec![[[0.0; 3]; 3]; faces],
+        }
     }
 }
 
-fn factor_error(e: FactorError) -> Error {
-    match e {
-        FactorError::TooLarge { entries, limit } => Error::Limit(format!(
-            "the pressure equation's factor needs {entries} entries, more than the limit of {limit} (a coarser mesh, or raise max_factor_entries)"
-        )),
-        FactorError::OutOfMemory { entries } => Error::Limit(format!("not enough memory for the pressure equation's factor ({entries} entries)")),
-        FactorError::NotPositiveDefinite { .. } | FactorError::Singular { .. } => {
-            Error::Internal("the pressure equation is not positive definite (its diagonal dominates by construction)".into())
-        }
-        FactorError::Internal(what) => Error::Internal(what),
-        FactorError::Cancelled => Error::Internal("the factorization was cancelled".into()),
+/// Adams–Bashforth 2 into `out`: 3/2 now − 1/2 before; `now` on the first step.
+fn ab2_into(now: &[V3], before: Option<&[V3]>, out: &mut [V3]) {
+    fill(out, CELLS_PER_TASK, |c| match before {
+        Some(b) => sub(scale(now[c], 1.5), scale(b[c], 0.5)),
+        None => now[c],
+    });
+}
+
+/// p + ½δp per cell into `out`: the pressure at the midpoint of a pass.
+fn half_pressure_into(p: &[f64], dp: &[f64], out: &mut [f64]) {
+    fill(out, CELLS_PER_TASK, |c| p[c] + 0.5 * dp[c]);
+}
+
+/// The checks a solver's inputs must pass: positive finite density, speed of sound and time step, finite viscosities
+/// not negative, a finite body force, the mesh within `limits.max_cells`, and a time step inside the viscous stability
+/// limit.
+pub fn check_inputs(mesh: &Mesh, boundaries: &Boundaries, fluid: &Fluid, dt: f64, limits: &Limits) -> Result<()> {
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    if !(positive(fluid.density) && positive(fluid.sound_speed) && positive(dt)) {
+        return Err(Error::Invalid("the density, the speed of sound and the time step must be positive and finite".into()));
     }
+    if !(fluid.viscosity.is_finite() && fluid.viscosity >= 0.0 && fluid.bulk_viscosity.is_finite() && fluid.bulk_viscosity >= 0.0) {
+        return Err(Error::Invalid("the viscosities must be finite and not negative".into()));
+    }
+    if fluid.body_force.iter().any(|g| !g.is_finite()) {
+        return Err(Error::Invalid("the body force must be finite".into()));
+    }
+    if mesh.cells() > limits.max_cells {
+        return Err(Error::Limit(format!("the mesh has {} cells, more than the limit of {}", mesh.cells(), limits.max_cells)));
+    }
+    let dt_limit = Solver::viscous_time_step(mesh, boundaries, fluid)?;
+    if dt > dt_limit {
+        return Err(Error::Invalid(format!("the time step {dt} is past the viscous stability limit {dt_limit} (explicit viscous term)")));
+    }
+    Ok(())
+}
+
+/// The state at t = 0 from `initial(x) = (ρ, u)` at the cell centres; the face fluxes are the interpolated momentum
+/// (ρ_owner times the imposed velocity on a wall or an inflow). Refuses a density that is not positive or a velocity
+/// that is not finite.
+pub fn initial_state(mesh: &Mesh, boundaries: &Boundaries, initial: &dyn Fn([f64; 3]) -> (f64, [f64; 3])) -> Result<State> {
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    let mut density = Vec::with_capacity(mesh.cells());
+    let mut momentum = Vec::with_capacity(mesh.cells());
+    for x in mesh.centres() {
+        let (r, u) = initial(*x);
+        if !(positive(r) && u.iter().all(|v| v.is_finite())) {
+            return Err(Error::Invalid(format!("the initial field at {x:?} has a density that is not positive or a velocity that is not finite")));
+        }
+        density.push(r);
+        momentum.push(scale(u, r));
+    }
+    let flux = flux::face_normal(mesh, &momentum, &|f| {
+        let r = owner_value(mesh, &density, f, f64::NAN);
+        match (boundaries.at_face(mesh, f), mesh.faces().get(f)) {
+            (Some(c), Some(face)) if c.prescribes_flux() => c.velocity(face.centre, 0.0).map_or([f64::NAN; 3], |u| scale(u, r)),
+            _ => owner_value(mesh, &momentum, f, [f64::NAN; 3]),
+        }
+    })?;
+    Ok(State { time: 0.0, density, momentum, flux })
 }
 
 impl<'a> Solver<'a> {
@@ -267,58 +467,19 @@ impl<'a> Solver<'a> {
         initial: &dyn Fn([f64; 3]) -> (f64, [f64; 3]),
         limits: &Limits,
     ) -> Result<Solver<'a>> {
-        let positive = |v: f64| v.is_finite() && v > 0.0;
-        if !(positive(fluid.density) && positive(fluid.sound_speed) && positive(dt)) {
-            return Err(Error::Invalid("the density, the speed of sound and the time step must be positive and finite".into()));
-        }
-        if !(fluid.viscosity.is_finite() && fluid.viscosity >= 0.0 && fluid.bulk_viscosity.is_finite() && fluid.bulk_viscosity >= 0.0) {
-            return Err(Error::Invalid("the viscosities must be finite and not negative".into()));
-        }
-        if fluid.body_force.iter().any(|g| !g.is_finite()) {
-            return Err(Error::Invalid("the body force must be finite".into()));
-        }
-        if mesh.cells() > limits.max_cells {
-            return Err(Error::Limit(format!("the mesh has {} cells, more than the limit of {}", mesh.cells(), limits.max_cells)));
-        }
-        let dt_limit = Solver::viscous_time_step(mesh, boundaries, &fluid)?;
-        if dt > dt_limit {
-            return Err(Error::Invalid(format!("the time step {dt} is past the viscous stability limit {dt_limit} (explicit viscous term)")));
-        }
+        check_inputs(mesh, boundaries, &fluid, dt, limits)?;
         let zone = Zone::new(mesh, boundaries, fluid.sound_speed, dt, limits)?;
         let density_lsq = LeastSquares::new(mesh, &boundaries.density_given())?;
         let velocity_lsq = LeastSquares::new(mesh, &boundaries.velocity_given())?;
-        let difference_fit = DifferenceFit::new(mesh, &boundaries.pressure_given())?;
+        let difference_fit = DifferenceFit::new(mesh, &boundaries.pressure_given(), &boundaries.walls())?;
 
-        let mut density = Vec::with_capacity(mesh.cells());
-        let mut momentum = Vec::with_capacity(mesh.cells());
-        for x in mesh.centres() {
-            let (r, u) = initial(*x);
-            if !(positive(r) && u.iter().all(|v| v.is_finite())) {
-                return Err(Error::Invalid(format!(
-                    "the initial field at {x:?} has a density that is not positive or a velocity that is not finite"
-                )));
-            }
-            density.push(r);
-            momentum.push(scale(u, r));
-        }
-        let flux = flux::face_normal(mesh, &momentum, &|f| {
-            let r = owner_value(mesh, &density, f, f64::NAN);
-            match (boundaries.at_face(mesh, f), mesh.faces().get(f)) {
-                (Some(c), Some(face)) if c.prescribes_flux() => c.velocity(face.centre, 0.0).map_or([f64::NAN; 3], |u| scale(u, r)),
-                _ => owner_value(mesh, &momentum, f, [f64::NAN; 3]),
-            }
-        })?;
+        let state = initial_state(mesh, boundaries, initial)?;
+        let work = Work::new(mesh, &zone.solve);
         Ok(Solver {
-            mesh,
-            boundaries,
-            fluid,
-            dt,
-            zone,
-            density_lsq,
-            velocity_lsq,
-            difference_fit,
-            state: State { time: 0.0, density, momentum, flux },
+            model: Model { mesh, boundaries, fluid, dt, zone, density_lsq, velocity_lsq, difference_fit },
+            state,
             history: None,
+            work,
             steps: 0,
             max_steps: limits.max_steps,
         })
@@ -330,23 +491,23 @@ impl<'a> Solver<'a> {
 
     /// Whether `cell` is a receiver (imposed, not computed).
     pub fn is_receiver(&self, cell: usize) -> bool {
-        self.zone.receiver.get(cell).copied().unwrap_or(false)
+        self.model.zone.receiver.get(cell).copied().unwrap_or(false)
     }
 
-    /// Entries of the pressure equation's Cholesky factor.
-    pub fn factor_entries(&self) -> usize {
-        self.zone.factor.entries()
+    /// The line bound ρ of the pressure solve and its fixed Chebyshev iteration count per solve.
+    pub fn pressure_solve(&self) -> (f64, usize) {
+        (self.model.zone.solve.rho(), self.model.zone.solve.iterations())
     }
 
     /// Total mass Σ ρV (kg).
     pub fn mass(&self) -> f64 {
-        self.state.density.iter().zip(self.mesh.volumes()).map(|(r, v)| r * v).sum()
+        self.state.density.iter().zip(self.model.mesh.volumes()).map(|(r, v)| r * v).sum()
     }
 
     /// Kinetic energy Σ ½ ρ|u|² V (J).
     pub fn kinetic_energy(&self) -> f64 {
         let st = &self.state;
-        st.momentum.iter().zip(&st.density).zip(self.mesh.volumes()).map(|((m, r), v)| 0.5 * dot(*m, *m) / r * v).sum()
+        st.momentum.iter().zip(&st.density).zip(self.model.mesh.volumes()).map(|((m, r), v)| 0.5 * dot(*m, *m) / r * v).sum()
     }
 
     /// The gauge pressure at every face: a boundary face's is its outflow pressure or its cell's
@@ -359,44 +520,20 @@ impl<'a> Solver<'a> {
     /// pressures and viscous stresses the scheme takes through their faces.
     pub fn wall_force(&self, patches: &[u16], about: [f64; 3]) -> Result<WallForce> {
         let fields = self.fields()?;
-        wall_force(self.mesh, patches, &fields.face_p, &fields.stresses, about)
+        wall_force(self.model.mesh, patches, &fields.face_p, &fields.stresses, about)
     }
 
+    /// The fields at tⁿ, in new buffers (the step itself uses [`Work`]).
     fn fields(&self) -> Result<Fields> {
-        let (mesh, bounds, fluid, t) = (self.mesh, self.boundaries, self.fluid, self.state.time);
-        let condition = |f: usize| bounds.at_face(mesh, f);
-        let given_velocity = |f: usize| condition(f).and_then(|c| c.velocity(mesh.faces().get(f).map_or([f64::NAN; 3], |x| x.centre), t));
-        let u: Vec<V3> = (0..mesh.cells()).map(|c| self.state.velocity(c)).collect();
-        let p: Vec<f64> = self.state.density.iter().map(|r| fluid.pressure(*r)).collect();
-        let face_p = self.pressure_faces(&p)?;
-        let grad_u = self.velocity_lsq.gradient(mesh, &u, &|f| given_velocity(f).unwrap_or_else(|| owner_value(mesh, &u, f, [f64::NAN; 3])))?;
-        let (mu, mu_bulk) = (fluid.density * fluid.viscosity, fluid.density * fluid.bulk_viscosity);
-        let stresses = flux::face_stresses(mesh, mu, mu_bulk, &u, &grad_u, &given_velocity)?;
-        Ok(Fields { u, p, face_p, stresses })
-    }
-
-    /// The face pressures of a cell pressure p, from its least-squares cell gradient (outflow pressures on outflow faces).
-    fn pressure_faces(&self, p: &[f64]) -> Result<Vec<f64>> {
-        let (mesh, bounds) = (self.mesh, self.boundaries);
-        let outflow = |f: usize| bounds.at_face(mesh, f).and_then(Condition::pressure);
-        let cells: Vec<[f64; 1]> = p.iter().map(|v| [*v]).collect();
-        let grad_p: Vec<V3> = self
-            .density_lsq
-            .gradient(mesh, &cells, &|f| [outflow(f).unwrap_or_else(|| owner_value(mesh, &cells, f, [f64::NAN])[0])])?
-            .into_iter()
-            .map(|g| g[0])
-            .collect();
-        flux::face_pressure(mesh, p, &grad_p, &|f| outflow(f).unwrap_or_else(|| extrapolate(mesh, p, &grad_p, f)))
-    }
-
-    /// The Green–Gauss gradient per cell of a cell pressure p.
-    fn pressure_gradient(&self, p: &[f64]) -> Result<Vec<V3>> {
-        green_gauss(self.mesh, &self.pressure_faces(p)?)
+        let mesh = self.model.mesh;
+        let mut fields = Fields::new(mesh.cells(), mesh.faces().len());
+        fields_into(&self.model, &self.state, &mut fields, &mut PressureScratch::new(mesh.cells()))?;
+        Ok(fields)
     }
 
     /// Advance one step of a mesh with no receiver port.
     pub fn step(&mut self) -> Result<()> {
-        if self.zone.receiver.iter().any(|r| *r) {
+        if self.model.zone.receiver.iter().any(|r| *r) {
             return Err(Error::Invalid("the mesh has a receiver port: step it with the imposed receiver states (step_with)".into()));
         }
         self.step_with(&|_| (f64::NAN, [f64::NAN; 3]))
@@ -407,19 +544,22 @@ impl<'a> Solver<'a> {
         if self.steps >= self.max_steps {
             return Err(Error::Limit(format!("the run reached its limit of {} steps", self.max_steps)));
         }
-        let (mesh, bounds, fluid, zone) = (self.mesh, self.boundaries, self.fluid, &self.zone);
+        let model = &self.model;
+        let (mesh, bounds, fluid, zone, dt) = (model.mesh, model.boundaries, model.fluid, &model.zone, model.dt);
         let n = mesh.cells();
-        let dt = self.dt;
         let c2 = fluid.sound_speed * fluid.sound_speed;
-        let (t, t1) = (self.state.time, self.state.time + dt);
-        let (rho, m, flux_n) = (&self.state.density, &self.state.momentum, &self.state.flux);
+        let state = &self.state;
+        let history = self.history.as_ref();
+        let work = &mut self.work;
+        let (t, t1) = (state.time, state.time + dt);
+        let (rho, m, flux_n) = (&state.density, &state.momentum, &state.flux);
         let condition = |f: usize| bounds.at_face(mesh, f);
         let centre = |f: usize| mesh.faces().get(f).map_or([f64::NAN; 3], |x| x.centre);
         let given_velocity = |f: usize, at: f64| condition(f).and_then(|c| c.velocity(centre(f), at));
 
-        // The receivers' imposed state at tⁿ⁺¹.
-        let mut rho1 = rho.clone();
-        let mut m_imposed = m.clone();
+        // The receivers' imposed state at tⁿ⁺¹; the other cells keep their tⁿ state.
+        fill(&mut work.ctx.rho1, CELLS_PER_TASK, |c| rho[c]);
+        fill(&mut work.ctx.m_imposed, CELLS_PER_TASK, |c| m[c]);
         for c in (0..n).filter(|c| zone.receiver[*c]) {
             let (r, u) = imposed(c);
             if !(r.is_finite() && r > 0.0 && u.iter().all(|v| v.is_finite())) {
@@ -427,140 +567,187 @@ impl<'a> Solver<'a> {
                     "the receiver cell {c} was given a density that is not positive or a velocity that is not finite"
                 )));
             }
-            rho1[c] = r;
-            m_imposed[c] = scale(u, r);
+            work.ctx.rho1[c] = r;
+            work.ctx.m_imposed[c] = scale(u, r);
         }
 
         // Fields and gradients at tⁿ.
-        let Fields { u, p, face_p, stresses } = self.fields()?;
-        let u_value = |f: usize| given_velocity(f, t).unwrap_or_else(|| owner_value(mesh, &u, f, [f64::NAN; 3]));
-        let gg = green_gauss(mesh, &face_p)?;
+        fields_into(model, state, &mut work.fields, &mut work.scratch.pressure)?;
+        std::mem::swap(&mut work.ctx.p, &mut work.fields.p);
+        let fields = &work.fields;
+        let u = &fields.u;
+        let u_value = |f: usize| given_velocity(f, t).unwrap_or_else(|| owner_value(mesh, u, f, [f64::NAN; 3]));
+        green_gauss_into(mesh, &fields.face_p, &mut work.gg)?;
 
         // Forces at tⁿ: the convective term C, and the rest (viscous and body force).
-        let convected = flux::convection(mesh, flux_n, &u, &u_value)?;
-        let viscous = flux::viscous(mesh, &stresses)?;
-        let rest: Vec<V3> = (0..n).map(|c| add(viscous[c], scale(fluid.body_force, rho[c] * mesh.volumes()[c]))).collect();
-        let history = self.history.as_ref();
-        let rest_ab = ab2(&rest, history.map(|h| h.rest.as_slice()));
-        let convection_ab = ab2(&convected, history.map(|h| h.convection.as_slice()));
-        let force_ab: Vec<V3> = rest_ab.iter().zip(&convection_ab).map(|(r, c)| sub(*r, *c)).collect();
-        let gg_half = ab2(&gg, history.map(|h| h.pressure_gradient.as_slice()));
+        flux::convection_into(mesh, flux_n, u, &u_value, &mut work.convected)?;
+        flux::viscous_into(mesh, &fields.stresses, &mut work.viscous)?;
+        let body = fluid.body_force;
+        fill(&mut work.rest, CELLS_PER_TASK, |c| add(work.viscous[c], scale(body, rho[c] * mesh.volumes()[c])));
+        ab2_into(&work.rest, history.map(|h| h.rest.as_slice()), &mut work.rest_ab);
+        ab2_into(&work.convected, history.map(|h| h.convection.as_slice()), &mut work.convection_ab);
+        fill(&mut work.force_ab, CELLS_PER_TASK, |c| sub(work.rest_ab[c], work.convection_ab[c]));
+        ab2_into(&work.gg, history.map(|h| h.pressure_gradient.as_slice()), &mut work.ctx.gg_half);
 
         // What both passes share: the fluxes that do not depend on the predicted momentum.
-        let imposed_flux = flux::face_normal(mesh, &m_imposed, &|f| owner_value(mesh, &m_imposed, f, [f64::NAN; 3]))?;
+        let m_imposed = &work.ctx.m_imposed;
+        flux::face_normal_into(mesh, m_imposed, &|f| owner_value(mesh, m_imposed, f, [f64::NAN; 3]), &mut work.ctx.imposed_flux)?;
         let rho_ahead = |c: usize| history.map_or(rho[c], |h| 2.0 * rho[c] - h.density[c]);
-        let prescribed_flux: Vec<f64> = mesh
-            .faces()
-            .iter()
-            .enumerate()
-            .map(|(f, face)| match zone.face_role[f] {
-                FaceRole::Prescribed => rho_ahead(face.owner as usize) * dot(given_velocity(f, t1).unwrap_or([f64::NAN; 3]), face.area),
-                _ => 0.0,
-            })
-            .collect();
-        let ctx = StepContext { gg_half, p, rho1, m_imposed, imposed_flux, prescribed_flux };
+        let faces = mesh.faces();
+        fill(&mut work.ctx.prescribed_flux, FACES_PER_TASK, |f| match zone.face_role[f] {
+            FaceRole::Prescribed => rho_ahead(faces[f].owner as usize) * dot(given_velocity(f, t1).unwrap_or([f64::NAN; 3]), faces[f].area),
+            _ => 0.0,
+        });
 
         // Pass 1 from the receivers' known increment; its δp and midpoint gradient seed pass 2.
-        let dp_receivers: Vec<f64> = (0..n).map(|c| if zone.receiver[c] { c2 * (ctx.rho1[c] - rho[c]) } else { 0.0 }).collect();
-        let grad_receivers =
-            if zone.receiver.iter().any(|r| *r) { self.pressure_gradient(&half_pressure(&ctx.p, &dp_receivers))? } else { gg.clone() };
-        let pass1 = self.project(&force_ab, &ctx, &dp_receivers, &grad_receivers)?;
-        check_finite(&pass1.rho, &pass1.momentum, t1)?;
-        let u_p: Vec<V3> = (0..n).map(|c| scale(pass1.momentum[c], 1.0 / pass1.rho[c])).collect();
-        let u_predicted = |f: usize| given_velocity(f, t1).unwrap_or_else(|| owner_value(mesh, &u_p, f, [f64::NAN; 3]));
-        let convected_p = flux::convection(mesh, &pass1.flux, &u_p, &u_predicted)?;
+        fill(&mut work.dp_receivers, CELLS_PER_TASK, |c| if zone.receiver[c] { c2 * (work.ctx.rho1[c] - rho[c]) } else { 0.0 });
+        let has_receivers = zone.receiver.iter().any(|r| *r);
+        if has_receivers {
+            half_pressure_into(&work.ctx.p, &work.dp_receivers, &mut work.scratch.p_half);
+            pressure_gradient(model, &work.scratch.p_half, &mut work.scratch.pressure, &mut work.scratch.pressure_face, &mut work.grad_receivers)?;
+        }
+        let grad_half: &[V3] = if has_receivers { &work.grad_receivers } else { &work.gg };
+        project(model, state, &work.ctx, &work.force_ab, Guess { dp: &work.dp_receivers, grad: grad_half }, &mut work.scratch, &mut work.pass1)?;
+        check_finite(&work.pass1.rho, &work.pass1.momentum, t1)?;
+        fill(&mut work.u_p, CELLS_PER_TASK, |c| scale(work.pass1.momentum[c], 1.0 / work.pass1.rho[c]));
+        let u_p = &work.u_p;
+        let u_predicted = |f: usize| given_velocity(f, t1).unwrap_or_else(|| owner_value(mesh, u_p, f, [f64::NAN; 3]));
+        flux::convection_into(mesh, &work.pass1.flux, u_p, &u_predicted, &mut work.convected_p)?;
 
         // Pass 2: the same state at tⁿ with the trapezoidal convection ½(Cⁿ + C*).
-        let force_c: Vec<V3> = (0..n).map(|c| sub(rest_ab[c], scale(add(convected[c], convected_p[c]), 0.5))).collect();
-        let pass2 = self.project(&force_c, &ctx, &pass1.dp, &pass1.grad)?;
-        check_finite(&pass2.rho, &pass2.momentum, t1)?;
+        fill(&mut work.force_c, CELLS_PER_TASK, |c| sub(work.rest_ab[c], scale(add(work.convected[c], work.convected_p[c]), 0.5)));
+        project(model, state, &work.ctx, &work.force_c, Guess { dp: &work.pass1.dp, grad: &work.pass1.grad }, &mut work.scratch, &mut work.pass2)?;
+        check_finite(&work.pass2.rho, &work.pass2.momentum, t1)?;
 
-        let old_density = std::mem::replace(&mut self.state.density, pass2.rho);
-        self.history = Some(History { convection: convected, rest, pressure_gradient: gg, density: old_density });
+        // Commit: the buffers of tⁿ become tⁿ⁻¹'s, and the pass 2 buffers become the state.
+        match self.history.as_mut() {
+            Some(h) => {
+                std::mem::swap(&mut h.convection, &mut work.convected);
+                std::mem::swap(&mut h.rest, &mut work.rest);
+                std::mem::swap(&mut h.pressure_gradient, &mut work.gg);
+                std::mem::swap(&mut h.density, &mut self.state.density);
+            }
+            None => {
+                self.history = Some(History {
+                    convection: work.convected.clone(),
+                    rest: work.rest.clone(),
+                    pressure_gradient: work.gg.clone(),
+                    density: self.state.density.clone(),
+                });
+            }
+        }
+        std::mem::swap(&mut self.state.density, &mut work.pass2.rho);
+        std::mem::swap(&mut self.state.momentum, &mut work.pass2.momentum);
+        std::mem::swap(&mut self.state.flux, &mut work.pass2.flux);
         self.state.time = t1;
-        self.state.momentum = pass2.momentum;
-        self.state.flux = pass2.flux;
         self.steps += 1;
         Ok(())
     }
-
-    /// One projection of a pass. `dp_guess` is δp̃ (the receivers' known increment in pass 1, pass 1's δp in
-    /// pass 2) and `grad_half` the Green–Gauss gradient of pⁿ + ½δp̃. Solves for the increment e on δp̃.
-    fn project(&self, force: &[V3], ctx: &StepContext, dp_guess: &[f64], grad_half: &[V3]) -> Result<Projection> {
-        let (mesh, fluid, zone, dt) = (self.mesh, self.fluid, &self.zone, self.dt);
-        let n = mesh.cells();
-        let c2 = fluid.sound_speed * fluid.sound_speed;
-        let (rho, m, flux_n) = (&self.state.density, &self.state.momentum, &self.state.flux);
-
-        // Each computed cell's momentum one step on before the pressure: (ρu)ⁿ + Δt × the non-pressure
-        // acceleration (a receiver's from its imposed state), and the predicted momentum with ∇p̂ removed.
-        let ahead: Vec<V3> = (0..n)
-            .map(|c| {
-                let accel = if zone.receiver[c] {
-                    add(scale(sub(ctx.m_imposed[c], m[c]), 1.0 / dt), ctx.gg_half[c])
-                } else {
-                    scale(force[c], 1.0 / mesh.volumes()[c])
-                };
-                add(m[c], scale(accel, dt))
-            })
-            .collect();
-        let m_hat: Vec<V3> = (0..n).map(|c| if zone.receiver[c] { ctx.m_imposed[c] } else { sub(ahead[c], scale(grad_half[c], dt)) }).collect();
-
-        // Face fluxes F* = interp(m̂)·S − Δt D(p̂) on the projected faces.
-        let p_half = half_pressure(&ctx.p, dp_guess);
-        let outflow = |f: usize| self.boundaries.at_face(mesh, f).and_then(Condition::pressure).unwrap_or(f64::NAN);
-        let filter = flux::filtered_difference_flux(mesh, &self.difference_fit, &p_half, &outflow, FILTER_ORDER)?;
-        let m_hat_flux = flux::face_normal(mesh, &m_hat, &|f| owner_value(mesh, &m_hat, f, [f64::NAN; 3]))?;
-        let flux_star: Vec<f64> = zone
-            .face_role
-            .iter()
-            .enumerate()
-            .map(|(f, role)| match role {
-                FaceRole::Projected => m_hat_flux[f] - dt * filter[f],
-                FaceRole::Prescribed => ctx.prescribed_flux[f],
-                FaceRole::Imposed => ctx.imposed_flux[f],
-            })
-            .collect();
-
-        // Helmholtz solve for the increment e at the computed cells: the mass term of δp̃ moves to the right side.
-        let sum: Vec<f64> = flux_star.iter().zip(flux_n).map(|(a, b)| a + b).collect();
-        let net = flux::net_outflow(mesh, &sum)?;
-        let shifted: Vec<f64> = (0..n).map(|c| net[c] + 2.0 * mesh.volumes()[c] * dp_guess[c] / (c2 * dt)).collect();
-        let mut e = vec![0.0; n];
-        zone.solve(&shifted, dt, &mut e)?;
-
-        // Corrections: Fⁿ⁺¹ = F* − (Δt/2) a (e_N − e_P) on the projected faces; δp = δp̃ + e.
-        let mut flux1 = flux_star;
-        for (f, face) in mesh.faces().iter().enumerate() {
-            if zone.face_role[f] == FaceRole::Projected {
-                let other = face.neighbour().map_or(0.0, |c| e[c]);
-                flux1[f] -= 0.5 * dt * face.coeff * (other - e[face.owner as usize]);
-            }
-        }
-        let dp: Vec<f64> = dp_guess.iter().zip(&e).map(|(a, b)| a + b).collect();
-        let grad = self.pressure_gradient(&half_pressure(&ctx.p, &dp))?;
-        let mut rho1 = ctx.rho1.clone();
-        let mut m1 = vec![[0.0; 3]; n];
-        for c in 0..n {
-            if zone.receiver[c] {
-                m1[c] = ctx.m_imposed[c];
-            } else {
-                rho1[c] = rho[c] + dp[c] / c2;
-                m1[c] = sub(ahead[c], scale(grad[c], dt));
-            }
-        }
-        Ok(Projection { rho: rho1, momentum: m1, flux: flux1, dp, grad })
-    }
 }
 
-/// The Green–Gauss gradient per cell: the face pressures' integral over the cell, divided by its volume.
-fn green_gauss(mesh: &Mesh, face_p: &[f64]) -> Result<Vec<V3>> {
-    Ok(flux::pressure_integral(mesh, face_p)?.into_iter().zip(mesh.volumes()).map(|(s, v)| scale(s, 1.0 / v)).collect())
+/// The fields of the state at its time into `fields`: velocity, pressure, face pressure, velocity gradient, stresses.
+fn fields_into(model: &Model, state: &State, fields: &mut Fields, pressure: &mut PressureScratch) -> Result<()> {
+    let (mesh, bounds, fluid, t) = (model.mesh, model.boundaries, model.fluid, state.time);
+    let Fields { u, p, face_p, grad_u, stresses } = fields;
+    fill(u, CELLS_PER_TASK, |c| state.velocity(c));
+    fill(p, CELLS_PER_TASK, |c| fluid.pressure(state.density[c]));
+    pressure_faces_into(model, p, pressure, face_p)?;
+    let u: &[V3] = u;
+    let given_velocity = |f: usize| bounds.at_face(mesh, f).and_then(|c| c.velocity(mesh.faces().get(f).map_or([f64::NAN; 3], |x| x.centre), t));
+    model.velocity_lsq.gradient_into(mesh, u, &|f| given_velocity(f).unwrap_or_else(|| owner_value(mesh, u, f, [f64::NAN; 3])), grad_u)?;
+    let (mu, mu_bulk) = (fluid.density * fluid.viscosity, fluid.density * fluid.bulk_viscosity);
+    flux::face_stresses_into(mesh, mu, mu_bulk, u, grad_u, &given_velocity, stresses)?;
+    Ok(())
 }
 
-/// p + ½δp per cell: the pressure at the midpoint of a pass.
-fn half_pressure(p: &[f64], dp: &[f64]) -> Vec<f64> {
-    p.iter().zip(dp).map(|(p, d)| p + 0.5 * d).collect()
+/// The face pressures of a cell pressure p into `out`, from its least-squares cell gradient (outflow pressures on outflow faces).
+fn pressure_faces_into(model: &Model, p: &[f64], s: &mut PressureScratch, out: &mut [f64]) -> Result<()> {
+    let (mesh, bounds) = (model.mesh, model.boundaries);
+    let outflow = |f: usize| bounds.at_face(mesh, f).and_then(Condition::pressure);
+    let PressureScratch { cells, lsq, grad } = s;
+    fill(cells, CELLS_PER_TASK, |c| [p[c]]);
+    model.density_lsq.gradient_into(mesh, cells, &|f| [outflow(f).unwrap_or_else(|| owner_value(mesh, cells, f, [f64::NAN])[0])], lsq)?;
+    fill(grad, CELLS_PER_TASK, |c| lsq[c][0]);
+    flux::face_pressure_into(mesh, p, grad, &|f| outflow(f).unwrap_or_else(|| extrapolate(mesh, p, grad, f)), out)
+}
+
+/// The Green–Gauss gradient per cell of a cell pressure p: the face pressures' integral, divided by the cell volume.
+fn pressure_gradient(model: &Model, p: &[f64], s: &mut PressureScratch, face: &mut [f64], out: &mut [V3]) -> Result<()> {
+    pressure_faces_into(model, p, s, face)?;
+    green_gauss_into(model.mesh, face, out)
+}
+
+/// The Green–Gauss gradient per cell into `out`: the face pressures' integral over the cell, divided by its volume.
+fn green_gauss_into(mesh: &Mesh, face_p: &[f64], out: &mut [V3]) -> Result<()> {
+    flux::pressure_integral_into(mesh, face_p, out)?;
+    let volumes = mesh.volumes();
+    map_in_place(out, CELLS_PER_TASK, |c, s| scale(s, 1.0 / volumes[c]));
+    Ok(())
+}
+
+/// One projection of a pass. `guess` is δp̃ (the receivers' known increment in pass 1, pass 1's δp in
+/// pass 2) and its midpoint gradient. Solves for the increment e on δp̃ and writes the pass into `out`.
+fn project(model: &Model, state: &State, ctx: &StepContext, force: &[V3], guess: Guess, scratch: &mut Scratch, out: &mut Projection) -> Result<()> {
+    let (mesh, fluid, zone, dt) = (model.mesh, model.fluid, &model.zone, model.dt);
+    let c2 = fluid.sound_speed * fluid.sound_speed;
+    let (rho, m, flux_n) = (&state.density, &state.momentum, &state.flux);
+    let volumes = mesh.volumes();
+    let Scratch { pressure, pressure_face, p_half, ahead, m_hat, m_hat_flux, transpose, filter, filter_scratch, sum, net, shifted, e, solve_work } =
+        scratch;
+
+    // Each computed cell's momentum one step on before the pressure: (ρu)ⁿ + Δt × the non-pressure
+    // acceleration (a receiver's from its imposed state), and the predicted momentum with ∇p̂ removed.
+    fill(ahead, CELLS_PER_TASK, |c| {
+        let accel =
+            if zone.receiver[c] { add(scale(sub(ctx.m_imposed[c], m[c]), 1.0 / dt), ctx.gg_half[c]) } else { scale(force[c], 1.0 / volumes[c]) };
+        add(m[c], scale(accel, dt))
+    });
+    fill(m_hat, CELLS_PER_TASK, |c| if zone.receiver[c] { ctx.m_imposed[c] } else { sub(ahead[c], scale(guess.grad[c], dt)) });
+
+    // Face fluxes F* = T(m̂) − Δt D(p̂) on the projected faces, written into the pass's flux.
+    half_pressure_into(&ctx.p, guess.dp, p_half);
+    let outflow = |f: usize| model.boundaries.at_face(mesh, f).and_then(Condition::pressure).unwrap_or(f64::NAN);
+    flux::filtered_difference_flux_into(mesh, &model.difference_fit, p_half, &outflow, FILTER_ORDER, filter_scratch, filter)?;
+    // T(m̂) is the transpose of the pressure integral (module doc, item 2), including the vertex points of walled corner
+    // cells, whose weight rides the faces of their path (`LeastSquares::transpose_into`).
+    let excess = |f: usize| match zone.face_role.get(f) {
+        Some(FaceRole::Prescribed) => mesh.faces().get(f).map_or(f64::NAN, |face| {
+            dot(face.area, owner_value(mesh, m_hat, f, [f64::NAN; 3])) - ctx.prescribed_flux.get(f).copied().unwrap_or(f64::NAN)
+        }),
+        _ => 0.0,
+    };
+    flux::transposed_mass_flux_into(mesh, &model.density_lsq, m_hat, &excess, transpose, m_hat_flux)?;
+    fill(&mut out.flux, FACES_PER_TASK, |f| match zone.face_role[f] {
+        FaceRole::Projected => m_hat_flux[f] - dt * filter[f],
+        FaceRole::Prescribed => ctx.prescribed_flux[f],
+        FaceRole::Imposed => ctx.imposed_flux[f],
+    });
+
+    // Helmholtz solve for the increment e at the computed cells: the mass term of δp̃ moves to the right side.
+    fill(sum, FACES_PER_TASK, |f| out.flux[f] + flux_n[f]);
+    flux::net_outflow_into(mesh, sum, net)?;
+    fill(shifted, CELLS_PER_TASK, |c| -2.0 / dt * (net[c] + 2.0 * volumes[c] * guess.dp[c] / (c2 * dt)));
+    zone.solve.solve(shifted, e, solve_work)?;
+
+    // Corrections: Fⁿ⁺¹ = F* − (Δt/2) a (e_N − e_P) on the projected faces; δp = δp̃ + e.
+    let g = mesh.geometry();
+    map_in_place(&mut out.flux, FACES_PER_TASK, |f, x| {
+        if zone.face_role[f] == FaceRole::Projected {
+            let other = match g.neighbour[f] {
+                NO_CELL => 0.0,
+                n => e[n as usize],
+            };
+            x - 0.5 * dt * g.coeff[f] * (other - e[g.owner[f] as usize])
+        } else {
+            x
+        }
+    });
+    fill(&mut out.dp, CELLS_PER_TASK, |c| guess.dp[c] + e[c]);
+    half_pressure_into(&ctx.p, &out.dp, p_half);
+    pressure_gradient(model, p_half, pressure, pressure_face, &mut out.grad)?;
+    fill(&mut out.rho, CELLS_PER_TASK, |c| if zone.receiver[c] { ctx.rho1[c] } else { rho[c] + out.dp[c] / c2 });
+    fill(&mut out.momentum, CELLS_PER_TASK, |c| if zone.receiver[c] { ctx.m_imposed[c] } else { sub(ahead[c], scale(out.grad[c], dt)) });
+    Ok(())
 }
 
 /// Refuses a solution whose density is not positive or whose momentum is not finite at `t`.
@@ -589,64 +776,28 @@ impl Zone {
             })
             .collect();
 
-        // Rows of the computed cells, in cell order.
-        let cells: Vec<usize> = (0..mesh.cells()).filter(|c| computed(*c)).collect();
-        let mut row = vec![None; mesh.cells()];
-        for (r, c) in cells.iter().enumerate() {
-            row[*c] = Some(r);
-        }
-        let mass = 4.0 / (sound_speed * sound_speed * dt * dt);
-        let mut entries: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); cells.len()];
-        for (r, &c) in cells.iter().enumerate() {
-            let mut diagonal = mass * mesh.volumes().get(c).copied().ok_or_else(|| internal("volume"))?;
-            for &f in mesh.faces_of(c) {
-                let face = mesh.faces().get(f as usize).ok_or_else(|| internal("face"))?;
-                match face.other(c) {
-                    Some(o) if o == c => {}
-                    Some(o) => {
-                        diagonal += face.coeff;
-                        // A receiver neighbour holds the increment at zero: it adds to the diagonal only.
-                        if let Some(ro) = row.get(o).copied().ok_or_else(|| internal("neighbour"))? {
-                            *entries[r].entry(ro).or_insert(0.0) -= face.coeff;
-                        }
-                    }
-                    // δp = 0 on a pressure outflow's faces.
-                    None if boundaries.at_face(mesh, f as usize).and_then(Condition::pressure).is_some() => diagonal += face.coeff,
-                    None => {}
-                }
-            }
-            *entries[r].entry(r).or_insert(0.0) += diagonal;
-        }
-
-        let points: Vec<V3> = cells.iter().map(|c| mesh.centres()[*c]).collect();
-        let adjacency: Vec<Vec<usize>> = entries.iter().map(|e| e.keys().copied().collect()).collect();
-        let order = fill_reducing_order(&points, &adjacency);
-        let mut position = vec![0usize; cells.len()];
-        for (k, r) in order.iter().enumerate() {
-            position[*r] = k;
-        }
-        let (mut ptr, mut idx, mut val) = (vec![0usize], Vec::new(), Vec::new());
-        for r in &order {
-            let mut cols: Vec<(usize, f64)> = entries[*r].iter().map(|(c, v)| (position[*c], *v)).collect();
-            cols.sort_by_key(|e| e.0);
-            idx.extend(cols.iter().map(|e| e.0));
-            val.extend(cols.iter().map(|e| e.1));
-            ptr.push(idx.len());
-        }
-        let a = Csr { n: cells.len(), ptr, idx, val };
-        let factor = Factor::new(&UpperColumns::from_symmetric(&a), limits.max_factor_entries).map_err(factor_error)?;
-        let column = order.iter().map(|r| cells[*r]).collect();
-        Ok(Zone { receiver, face_role, column, factor })
+        let (_, solve) = for_zone(mesh, boundaries, sound_speed, dt, PRESSURE_TOLERANCE, limits)?;
+        Ok(Zone { receiver, face_role, solve })
     }
+}
 
-    /// Solves the Helmholtz equation of the increment with right-hand side −(2/Δt) net per computed
-    /// cell (receivers hold a zero increment), writing it into the computed cells of `dp`.
-    fn solve(&self, net: &[f64], dt: f64, dp: &mut [f64]) -> Result<()> {
-        let mut x: Vec<f64> = self.column.iter().map(|c| -2.0 / dt * net[*c]).collect();
-        self.factor.solve(&mut x)?;
-        for (c, v) in self.column.iter().zip(x) {
-            dp[*c] = v;
-        }
-        Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::box_mesh;
+    use fieldcraft_model::ElementKind;
+
+    /// The solver's state at t = 0 is the initial state of its field, with one moving wall.
+    #[test]
+    fn initial_state_is_the_solvers() {
+        let mesh = box_mesh(ElementKind::Hex8, [1.0, 1.0, 1.0], [3, 3, 3], &[]);
+        let conditions = (0..6u16).map(|p| (p, Condition::wall(if p == 5 { [0.5, 0.0, 0.0] } else { [0.0; 3] }))).collect();
+        let boundaries = Boundaries::new(&mesh, conditions).expect("boundaries");
+        let initial = |x: [f64; 3]| (1.0 + 0.1 * x[0], [x[1], 0.0, 0.0]);
+        let fluid = Fluid { density: 1.0, sound_speed: 1.0, viscosity: 0.01, bulk_viscosity: 0.0, body_force: [0.0; 3] };
+        let dt = 0.5 * Solver::viscous_time_step(&mesh, &boundaries, &fluid).expect("viscous step");
+        let solver = Solver::new(&mesh, &boundaries, fluid, dt, &initial, &Limits::default()).expect("solver");
+        assert_eq!(solver.state(), &initial_state(&mesh, &boundaries, &initial).expect("initial state"));
+        assert_eq!(solver.state().time, 0.0);
     }
 }

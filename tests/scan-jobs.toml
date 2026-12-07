@@ -168,8 +168,8 @@ what = "the scan within 0.2 mm of the rim built"
 step = 4
 value = "/fit/after/within"
 at_least = 0.9
-now = 0.5295
-recorded = "2026-12-01: first recording, on scan-gaps at 625fe2a90d"
+now = 0.5696
+recorded = "2026-12-05: a slab joined by a merge leans only by a line within the tolerance"
 
 # The same wheel by Revolve It: its turned body from the scan's own section through a spoke, the
 # windows between the spokes cut and patterned. The spokes are crowned, not turned, so a revolve
@@ -349,7 +349,7 @@ seconds_max = 1800
 steps = """
 [
  {"command": "file.insert_mesh", "params": {"path": "{scan}"}},
- {"command": "scan.to_cad", "params": {"tolerance": 0.2, "second_try": false}}
+ {"command": "scan.to_cad", "params": {"tolerance": 0.2, "want": "editable"}}
 ]
 """
 
@@ -358,13 +358,13 @@ what = "the scan within 0.2 mm of the model"
 step = 1
 value = "/verdict/scan_within"
 at_least = 0.9
-now = 0.8802
-recorded = "2026-12-01: Scan to CAD wraps a part its route builds badly (second try)"
+now = 0.9103
+recorded = "2026-12-05: a slab joined by a merge leans only by a line within the tolerance"
 
 [[job.check]]
 what = "the model within 0.2 mm of the scan"
 step = 1
 value = "/verdict/model_within"
 at_least = 0.9
-now = 0.8542
-recorded = "2026-12-01: Scan to CAD wraps a part its route builds badly (second try)"
+now = 0.8814
+recorded = "2026-12-05: a slab joined by a merge leans only by a line within the tolerance"

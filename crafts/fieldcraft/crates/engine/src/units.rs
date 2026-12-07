@@ -480,10 +480,38 @@ pub fn with_units(form: &[Field], params: &Value, input: &DisplaySystem) -> Valu
 /// list (of lists) of them. Replies are converted from the command's frame into the display
 /// system by these, and get a `units` object naming the unit of each quantity they hold.
 pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
+    (
+        "assembly.instance",
+        &[
+            ("/instances/*/origin", Dim::Length),
+            ("/instances/*/transform/3", Dim::Length),
+            ("/instances/*/transform/7", Dim::Length),
+            ("/instances/*/transform/11", Dim::Length),
+        ],
+    ),
     ("deck.openfoam", &[("/location", Dim::Length)]),
     ("view.section", &[("/origin", Dim::Length)]),
     ("results.openfoam", &[("/spacing", Dim::Length), ("/end_time", Dim::Time), ("/max_speed", Dim::Velocity)]),
     ("model.initial_field.map", &[("/max_distance", Dim::Length), ("/tolerance", Dim::Length)]),
+    (
+        "model.section.compute",
+        &[
+            ("/area", Dim::Area),
+            ("/centroid", Dim::Length),
+            ("/iy", Dim::Of(Quantity::SecondMomentOfArea)),
+            ("/iz", Dim::Of(Quantity::SecondMomentOfArea)),
+            ("/iyz", Dim::Of(Quantity::SecondMomentOfArea)),
+            ("/principal/angle", Dim::Of(Quantity::Angle)),
+            ("/principal/i11", Dim::Of(Quantity::SecondMomentOfArea)),
+            ("/principal/i22", Dim::Of(Quantity::SecondMomentOfArea)),
+            ("/torsion", Dim::Of(Quantity::SecondMomentOfArea)),
+            ("/shear_centre", Dim::Length),
+            ("/warping", Dim::Of(Quantity::WarpingConstant)),
+            ("/mesh/size", Dim::Length),
+            ("/convergence/warping", Dim::Of(Quantity::WarpingConstant)),
+            ("/convergence/shear_centre", Dim::Length),
+        ],
+    ),
     (
         "model.material.specific_volume",
         &[
@@ -495,6 +523,7 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
         ],
     ),
     ("solve.static", STATIC),
+    ("solve.static.grid", STATIC_GRID),
     ("solve.nonlinear", NONLINEAR),
     (
         "solve.heat",
@@ -510,6 +539,7 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
         ],
     ),
     ("solve.cavity", &[("/modes/*/frequency", Dim::Hertz)]),
+    ("solve.harmonic", &[("/frequencies", Dim::Hertz), ("/peak/frequency", Dim::Hertz), ("/peak/amplitude", Dim::Length)]),
     (
         "solve.driven",
         &[
@@ -519,15 +549,48 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
             ("/ports/*/next_cutoff", Dim::Hertz),
             ("/points/*/frequency", Dim::Hertz),
             ("/points/*/beta", Dim::InverseLength),
+            ("/points/*/far_field/power", Dim::Power),
+            ("/points/*/far_field/pattern/*/cross_section", Dim::Area),
+        ],
+    ),
+    (
+        "solve.magnetostatic",
+        &[
+            ("/max_b/value", Dim::Of(Quantity::MagneticFluxDensity)),
+            ("/bodies/*/force", Dim::Of(Quantity::ForcePerLength)),
+            ("/bodies/*/torque", Dim::Of(Quantity::Force)),
         ],
     ),
     (
         "solve.frequency",
         &[
             ("/total_mass", Dim::Mass),
+            ("/total_mass_axis", Dim::Mass),
+            ("/center_of_mass", Dim::Length),
+            ("/total_inertia", Dim::Inertia),
             ("/modes/*/frequency", Dim::Hertz),
             ("/modes/*/eigenvalue", Dim::Eigenvalue),
+            ("/modes/*/participation", Dim::Participation),
             ("/modes/*/effective_mass", Dim::Mass),
+            ("/modes/*/rotation_effective_mass", Dim::Inertia),
+        ],
+    ),
+    (
+        "solve.psd",
+        &[
+            ("/input_rms_acceleration", Dim::Acceleration),
+            ("/max_displacement_1sigma/value", Dim::Length),
+            ("/max_displacement_3sigma/value", Dim::Length),
+            ("/max_von_mises_1sigma/value", Dim::Stress),
+            ("/max_von_mises_3sigma/value", Dim::Stress),
+            ("/nodes/*/displacement_1sigma", Dim::Length),
+            ("/nodes/*/displacement_3sigma", Dim::Length),
+            ("/nodes/*/displacement_mag_1sigma", Dim::Length),
+            ("/nodes/*/displacement_mag_3sigma", Dim::Length),
+            ("/nodes/*/stress_1sigma", Dim::Stress),
+            ("/nodes/*/stress_3sigma", Dim::Stress),
+            ("/nodes/*/von_mises_1sigma", Dim::Stress),
+            ("/nodes/*/von_mises_3sigma", Dim::Stress),
         ],
     ),
     (
@@ -550,6 +613,16 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
             ("/mass_scaling/target_increment", Dim::Time),
             ("/mass_scaling/added_mass", Dim::Mass),
             ("/mass_scaling/sections/*/1", Dim::Mass),
+        ],
+    ),
+    (
+        "solve.implicit_dynamic",
+        &[
+            ("/increment", Dim::Time),
+            ("/time", Dim::Time),
+            ("/total_mass", Dim::Mass),
+            ("/energy/*", Dim::Of(Quantity::Energy)),
+            ("/max_displacement/value", Dim::Length),
         ],
     ),
     (
@@ -745,6 +818,7 @@ const GEOMETRY_REPLIES: &[(&str, Numbers)] = &[
         &[("/volume", Dim::Of(Quantity::Volume)), ("/shells/*/volume", Dim::Of(Quantity::Volume)), ("/defects/listed/*/at", Dim::Length)],
     ),
     ("mesh.tet.generate", MESHED),
+    ("mesh.shell", &[("/size", Dim::Length)]),
     ("mesh.hex.generate", MESHED),
     ("mesh.hex.sweep", MESHED),
     ("mesh.hex.mapped", MESHED),
@@ -790,6 +864,26 @@ const STATIC: &[(&str, Dim)] = &[
     ("/reference_points/*/displacement", Dim::Motion),
     ("/reference_points/*/reaction", Dim::Reaction),
     ("/max_temperature/value", Dim::Temperature),
+];
+
+/// The summary of a static step solved on a grid.
+const STATIC_GRID: &[(&str, Dim)] = &[
+    ("/cell_size", Dim::Length),
+    ("/tolerance", Dim::Length),
+    ("/max_displacement/value", Dim::Length),
+    ("/max_displacement/at", Dim::Length),
+    ("/max_von_mises/value", Dim::Stress),
+    ("/max_von_mises/at", Dim::Length),
+    ("/applied_total", Dim::Force),
+    ("/reaction_total", Dim::Force),
+    ("/reactions/*/force", Dim::Force),
+    ("/volume", Dim::Of(Quantity::Volume)),
+    ("/surface_volume", Dim::Of(Quantity::Volume)),
+    ("/strain_energy", Dim::Of(Quantity::Energy)),
+    ("/points/*/at", Dim::Length),
+    ("/points/*/displacement", Dim::Length),
+    ("/points/*/stress", Dim::Stress),
+    ("/points/*/von_mises", Dim::Stress),
 ];
 
 /// A nonlinear static step's summary.
@@ -896,6 +990,17 @@ fn express_all(
             for (i, x) in a.iter_mut().enumerate() {
                 express_all(x, dim, parent, i, from, to, units)?;
             }
+        }
+        Value::Number(n) if dim == Dim::Participation => {
+            // Γ = φᵀ M r of a mass-normalised mode: √mass, and √mass · length for a rotation.
+            let (mass, length) = (Quantity::Mass, Quantity::Length);
+            let factor = (from.unit_ref(mass).factor() / to.unit_ref(mass).factor()).sqrt();
+            let factor = if index < 3 { factor } else { factor * from.unit_ref(length).factor() / to.unit_ref(length).factor() };
+            if let Some(y) = serde_json::Number::from_f64(n.as_f64().unwrap_or(f64::NAN) * factor) {
+                *v = Value::Number(y);
+            }
+            let (m, l) = (to.unit_ref(mass).symbol().to_string(), to.unit_ref(length).symbol().to_string());
+            units.insert("participation".to_string(), json!([format!("√{m}"), format!("√{m}·{l}")]));
         }
         Value::Number(n) => {
             let Some(q) = dim.resolve(parent, index) else { return Ok(()) };
@@ -1072,6 +1177,21 @@ mod tests {
         let mut reply = estimate.clone();
         convert_reply("solve.fluid", &mut reply, si(), &display).unwrap();
         assert_eq!(reply, estimate);
+    }
+
+    /// A mode's participation factors in tonnes and millimetres: √mass for a translation (1/√1000
+    /// of the √kg value), √mass·length for a rotation (that times 1000 mm per m), named in the units.
+    #[test]
+    fn participation_factors_are_shown_in_root_mass_units() {
+        let mut reply = json!({"modes": [{"participation": [4.0, 0.0, -4.0, 2.0, 0.0, 0.0], "effective_mass": [16.0, 0.0, 16.0]}]});
+        convert_reply("solve.frequency", &mut reply, si(), &DisplaySystem::default()).unwrap();
+        let g = reply["modes"][0]["participation"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+        let root = 1000.0_f64.sqrt();
+        for (got, want) in g.iter().zip([4.0 / root, 0.0, -4.0 / root, 2.0 * 1000.0 / root, 0.0, 0.0]) {
+            assert!((got - want).abs() <= 1e-12 * want.abs().max(1.0), "{g:?}");
+        }
+        assert_eq!(reply["units"]["participation"], json!(["√t", "√t·mm"]));
+        assert_eq!(reply["units"]["mass"], "t");
     }
 
     #[test]

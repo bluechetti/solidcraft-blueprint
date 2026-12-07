@@ -114,7 +114,7 @@ pub fn app_bar(app: &mut ModelApp, ui: &mut egui::Ui) {
 
 /// The bar's contents within `content`, the room the window's own buttons leave in `r`.
 fn bar(app: &mut ModelApp, ui: &mut egui::Ui, r: Rect, content: Rect) {
-    let (undo, redo) = app.session.undo_depth();
+    let (can_undo, can_redo) = (app.session.can_undo(), app.session.can_redo());
     let busy = app.busy().is_some();
     let (save_tip, undo_tip, redo_tip) =
         (format!("Save ({})", shortcut("S")), format!("Undo ({})", shortcut("Z")), format!("Redo ({})", shortcut("Shift+Z")));
@@ -133,8 +133,8 @@ fn bar(app: &mut ModelApp, ui: &mut egui::Ui, r: Rect, content: Rect) {
         file_open: app.ui.menu.as_deref() == Some("file"),
         actions: vec![
             button("save", "save", &save_tip, !busy, false),
-            button("undo", "undo", &undo_tip, undo > 0 && !busy, true),
-            button("redo", "redo", &redo_tip, redo > 0 && !busy, true),
+            button("undo", "undo", &undo_tip, can_undo && !busy, true),
+            button("redo", "redo", &redo_tip, can_redo && !busy, true),
         ],
         quick: 1,
         help: chrome("help", "help", "Help: navigation, keys, updates, about"),
@@ -376,7 +376,18 @@ fn document_tab(app: &mut ModelApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32
     let close_key = shortcut("W");
     let menu = [kit::Item::action("close", "Close", "").key(&close_key)];
     let mut strip = app_bar::TabStrip {
-        tabs: vec![app_bar::DocTab { name: &name, list_name: &name, dirty, place: &place, security: None, views: &[], collapsed: false }],
+        // BluePrint port (SolidCraft v0.57): the core's tabs can show an agent at work; FieldCraft's has none.
+        tabs: vec![app_bar::DocTab {
+            name: &name,
+            list_name: &name,
+            dirty,
+            place: &place,
+            security: None,
+            views: &[],
+            collapsed: false,
+            agent: None,
+            agent_tip: "",
+        }],
         selected: 0,
         shown_selected: (!app.start_shown()).then_some(0),
         pop_out: false,

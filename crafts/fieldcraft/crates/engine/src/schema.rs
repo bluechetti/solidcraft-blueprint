@@ -63,6 +63,8 @@ pub enum Kind {
         max: Option<f64>,
         /// `min` itself is refused: the number must be above it.
         open: bool,
+        /// `max` itself is refused: the number must be below it.
+        open_max: bool,
     },
     /// A whole number in `min..=max`.
     Integer {
@@ -253,6 +255,7 @@ pub enum Collection {
     Tie,
     Mass,
     Spring,
+    Connector,
     BoundaryCondition,
     Load,
     /// An amplitude (`model.amplitude.*`).
@@ -263,6 +266,8 @@ pub enum Collection {
     SolvedStep,
     /// A body of the open design.
     Body,
+    /// A part instance placed from an assembly occurrence.
+    Instance,
     /// A datum plane, axis or point.
     Datum,
     /// A datum plane.
@@ -306,6 +311,7 @@ impl Collection {
             Collection::Tie => "tie",
             Collection::Mass => "point mass",
             Collection::Spring => "spring",
+            Collection::Connector => "connector",
             Collection::BoundaryCondition => "boundary condition",
             Collection::Load => "load",
             Collection::Amplitude => "amplitude",
@@ -313,6 +319,7 @@ impl Collection {
             Collection::Step => "step",
             Collection::SolvedStep => "solved step",
             Collection::Body => "body",
+            Collection::Instance => "instance",
             Collection::Datum => "datum",
             Collection::DatumPlane => "datum plane",
             Collection::DatumAxis => "datum axis",
@@ -346,6 +353,7 @@ impl Session {
             Collection::Tie => Box::new(m.ties().keys().map(String::as_str)),
             Collection::Mass => Box::new(m.masses().keys().map(String::as_str)),
             Collection::Spring => Box::new(m.springs().keys().map(String::as_str)),
+            Collection::Connector => Box::new(m.connectors().keys().map(String::as_str)),
             Collection::BoundaryCondition => Box::new(m.boundary_conditions().keys().map(String::as_str)),
             Collection::Load => Box::new(m.loads().keys().map(String::as_str)),
             Collection::Amplitude => Box::new(m.amplitudes().keys().map(String::as_str)),
@@ -353,6 +361,24 @@ impl Session {
             Collection::Step => Box::new(m.steps().iter().map(|s| s.name.as_str())),
             Collection::SolvedStep => Box::new(self.solved_steps()),
             Collection::Body => Box::new(self.design.iter().flat_map(|d| d.bodies.iter().map(|b| b.name.as_str()))),
+            Collection::Instance => {
+                let mut ids = std::collections::HashSet::<&str>::new();
+                let mut counts = std::collections::HashMap::<&str, usize>::new();
+                for inst in m.instances() {
+                    ids.insert(inst.id.as_str());
+                    *counts.entry(inst.path.as_str()).or_default() += 1;
+                }
+                return m
+                    .instances()
+                    .iter()
+                    .take(MAX_NAMES)
+                    .map(|inst| {
+                        let shadowed = ids.contains(inst.path.as_str()) && inst.id != inst.path;
+                        let unique_path = counts.get(inst.path.as_str()).copied().unwrap_or(0) == 1;
+                        if unique_path && !inst.path.is_empty() && !shadowed { inst.path.clone() } else { inst.id.clone() }
+                    })
+                    .collect();
+            }
             Collection::Datum => Box::new(m.datums().keys().map(String::as_str)),
             Collection::DatumPlane => Box::new(m.datums().iter().filter(|(_, d)| d.plane().is_some()).map(|(n, _)| n.as_str())),
             Collection::DatumAxis => Box::new(m.datums().iter().filter(|(_, d)| d.axis().is_some()).map(|(n, _)| n.as_str())),
@@ -419,6 +445,10 @@ pub enum Dim {
     SpringStiffness,
     /// A dashpot's coefficient, torsional likewise.
     SpringDamping,
+    /// A connector's local stiffness `[k1, k2, k3, kr1, kr2, kr3]`: translational then rotational.
+    ConnectorStiffness,
+    /// A connector's local damping `[c1, c2, c3, cr1, cr2, cr3]`: translational then rotational.
+    ConnectorDamping,
     /// Prescribed motion `[u1, u2, u3, ur1, ur2, ur3]`: three lengths, then three angles.
     Motion,
     /// A reaction `[f1, f2, f3, m1, m2, m3]`: three forces, then three moments.
@@ -427,6 +457,12 @@ pub enum Dim {
     DofDisplacement,
     /// A fan curve's `[flow, pressure rise]` rows.
     FanCurve,
+    /// A base-acceleration PSD table's `[frequency, spectral density]` rows.
+    PsdCurve,
+    /// A mass-normalised mode's participation factors `[Γ_x, Γ_y, Γ_z, Γ_rx, Γ_ry, Γ_rz]`: √mass for
+    /// the translations, √mass·length for the rotations (a half power of the mass unit, which no
+    /// [`Quantity`] holds).
+    Participation,
     /// A geometry check finding's `value` or `limit`: an area for a `small_face`, else a length.
     Finding,
     /// Any other quantity.
@@ -441,10 +477,14 @@ impl Dim {
             Dim::None
             | Dim::SpringStiffness
             | Dim::SpringDamping
+            | Dim::ConnectorStiffness
+            | Dim::ConnectorDamping
             | Dim::Motion
             | Dim::Reaction
             | Dim::DofDisplacement
             | Dim::FanCurve
+            | Dim::PsdCurve
+            | Dim::Participation
             | Dim::Finding => {
                 return None;
             }
@@ -502,12 +542,15 @@ impl Dim {
         match self {
             Dim::SpringStiffness => Some(if dof("direction").is_some_and(|d| d >= 4) { Q::RotationalStiffness } else { Q::Stiffness }),
             Dim::SpringDamping => Some(if dof("direction").is_some_and(|d| d >= 4) { Q::RotationalDamping } else { Q::Damping }),
+            Dim::ConnectorStiffness => Some(if index < 3 { Q::Stiffness } else { Q::RotationalStiffness }),
+            Dim::ConnectorDamping => Some(if index < 3 { Q::Damping } else { Q::RotationalDamping }),
             Dim::Motion => Some(if index < 3 { Q::Length } else { Q::Angle }),
             Dim::Reaction => Some(if index < 3 { Q::Force } else { Q::Moment }),
             Dim::DofDisplacement => {
                 Some(if parent.and_then(|p| p.get("direction")).and_then(Value::as_u64).is_some_and(|d| d >= 4) { Q::Angle } else { Q::Length })
             }
             Dim::FanCurve => Some(if index == 0 { Q::VolumeFlow } else { Q::Pressure }),
+            Dim::PsdCurve => Some(if index == 0 { Q::Frequency } else { Q::AccelerationPsd }),
             Dim::Finding => Some(if parent.and_then(|p| p.get("kind")).and_then(Value::as_str) == Some("small_face") { Q::Area } else { Q::Length }),
             d => d.quantity(),
         }
@@ -519,10 +562,14 @@ impl Dim {
             Dim::None => return None,
             Dim::SpringStiffness => "stiffness",
             Dim::SpringDamping => "damping",
+            Dim::ConnectorStiffness => "stiffness",
+            Dim::ConnectorDamping => "damping",
             Dim::Motion => "displacement",
             Dim::Reaction => "force",
             Dim::DofDisplacement => "displacement",
             Dim::FanCurve => "volume flow and pressure",
+            Dim::PsdCurve => "frequency and acceleration PSD",
+            Dim::Participation => "participation factor",
             Dim::Finding => "length",
             d => d.quantity().map(Quantity::name)?,
         })
@@ -616,21 +663,25 @@ impl Field {
 }
 
 pub const fn num(key: &'static str, label: &'static str, dim: Dim) -> Field {
-    field(key, label, Kind::Number { dim, min: None, max: None, open: false })
+    field(key, label, Kind::Number { dim, min: None, max: None, open: false, open_max: false })
 }
 pub const fn range(key: &'static str, label: &'static str, dim: Dim, min: f64, max: f64) -> Field {
-    field(key, label, Kind::Number { dim, min: Some(min), max: Some(max), open: false })
+    field(key, label, Kind::Number { dim, min: Some(min), max: Some(max), open: false, open_max: false })
 }
 /// A number above `min` (not equal to it) and at most `max`.
 pub const fn above(key: &'static str, label: &'static str, dim: Dim, min: f64, max: f64) -> Field {
-    field(key, label, Kind::Number { dim, min: Some(min), max: Some(max), open: true })
+    field(key, label, Kind::Number { dim, min: Some(min), max: Some(max), open: true, open_max: false })
+}
+/// A number above `min` and below `max`, neither of them itself.
+pub const fn between(key: &'static str, label: &'static str, dim: Dim, min: f64, max: f64) -> Field {
+    field(key, label, Kind::Number { dim, min: Some(min), max: Some(max), open: true, open_max: true })
 }
 pub const fn positive(key: &'static str, label: &'static str, dim: Dim) -> Field {
-    field(key, label, Kind::Number { dim, min: Some(0.0), max: None, open: false })
+    field(key, label, Kind::Number { dim, min: Some(0.0), max: None, open: false, open_max: false })
 }
 /// A number above zero (zero itself refused).
 pub const fn above_zero(key: &'static str, label: &'static str, dim: Dim) -> Field {
-    field(key, label, Kind::Number { dim, min: Some(0.0), max: None, open: true })
+    field(key, label, Kind::Number { dim, min: Some(0.0), max: None, open: true, open_max: false })
 }
 pub const fn int(key: &'static str, label: &'static str, min: i64, max: i64) -> Field {
     field(key, label, Kind::Integer { min, max })
@@ -892,6 +943,8 @@ pub enum ProblemKind {
     Above(f64),
     /// A number not above the field's (excluded) minimum.
     NotAbove(f64),
+    /// A number not below the field's (excluded) maximum.
+    NotBelow(f64),
     /// Not a whole number in `min..=max`.
     NotAWholeNumber {
         min: i64,
@@ -968,6 +1021,7 @@ impl Problem {
             ProblemKind::Below(lo) => format!("at least {lo}"),
             ProblemKind::Above(hi) => format!("at most {hi}"),
             ProblemKind::NotAbove(lo) => format!("above {lo}"),
+            ProblemKind::NotBelow(hi) => format!("below {hi}"),
             ProblemKind::NotAWholeNumber { min, max } => format!("a whole number in {min}..={max}"),
             ProblemKind::NotText => "text".into(),
             ProblemKind::NotABool => "true or false".into(),
@@ -1207,10 +1261,11 @@ fn check(fields: &'static [Field], obj: &Map<String, Value>, prefix: &str, out: 
 /// What is wrong with `v` as the value of `f`; nested problems go to `out`.
 fn value_problem(f: &'static Field, v: &Value, path: &str, out: &mut Vec<Problem>, depth: usize) -> Option<ProblemKind> {
     match f.kind {
-        Kind::Number { min, max, open, .. } => match (v.as_f64().filter(|x| x.is_finite()), min, max) {
+        Kind::Number { min, max, open, open_max, .. } => match (v.as_f64().filter(|x| x.is_finite()), min, max) {
             (None, ..) => Some(ProblemKind::NotANumber),
             (Some(x), Some(lo), _) if open && x <= lo => Some(ProblemKind::NotAbove(lo)),
             (Some(x), Some(lo), _) if x < lo => Some(ProblemKind::Below(lo)),
+            (Some(x), _, Some(hi)) if open_max && x >= hi => Some(ProblemKind::NotBelow(hi)),
             (Some(x), _, Some(hi)) if x > hi => Some(ProblemKind::Above(hi)),
             _ => None,
         },
@@ -1449,13 +1504,13 @@ fn variant_schemas(tag: &str, variants: &[Variant], depth: usize) -> Value {
 
 fn field_schema(f: &Field, depth: usize) -> Value {
     let mut s = match f.kind {
-        Kind::Number { dim, min, max, open } => {
+        Kind::Number { dim, min, max, open, open_max } => {
             let mut s = json!({"type": "number"});
             if let Some(lo) = min {
                 s[if open { "exclusiveMinimum" } else { "minimum" }] = json!(lo);
             }
             if let Some(hi) = max {
-                s["maximum"] = json!(hi);
+                s[if open_max { "exclusiveMaximum" } else { "maximum" }] = json!(hi);
             }
             if dim != Dim::None {
                 s["x-dimension"] = json!(format!("{dim:?}").to_lowercase());
@@ -1837,6 +1892,19 @@ mod tests {
         assert_eq!(unknown.first().map(Problem::for_agents).as_deref(), Some("`type` must be a known type (not `spin`)"));
         assert_eq!(problems(LOADISH, &json!([1])).first().map(Problem::for_agents).as_deref(), Some("the parameters must be a JSON object"));
         assert!(field_at(LOADISH, "magnitude").is_some_and(|f| f.label == "Magnitude"));
+    }
+
+    /// A number strictly between its bounds: both refused, by the check and by the schema.
+    #[test]
+    fn between_refuses_both_bounds() {
+        const FRACTION: &[Field] = &[between("r", "Reflection", Dim::None, 0.0, 1.0)];
+        for (r, kind) in [(0.0, Some(ProblemKind::NotAbove(0.0))), (1.0, Some(ProblemKind::NotBelow(1.0))), (1e-6, None), (0.5, None)] {
+            assert_eq!(problems(FRACTION, &json!({"r": r})).first().map(|p| p.kind.clone()), kind, "{r}");
+        }
+        let s = json_schema(FRACTION);
+        assert_eq!(s["properties"]["r"]["exclusiveMinimum"], json!(0.0));
+        assert_eq!(s["properties"]["r"]["exclusiveMaximum"], json!(1.0));
+        assert!(s["properties"]["r"].get("maximum").is_none());
     }
 
     #[test]

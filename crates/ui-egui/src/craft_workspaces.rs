@@ -407,6 +407,7 @@ fn host_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, craft: C
             .collect(),
         labels,
         accent,
+        small_icons: false,
         exit: false,
         reveal: None,
         more_tip: solidcraft_ui_text::tr_label("More toolbar panels"),

@@ -24,7 +24,7 @@ pub const DEFORMED: CommandSpec = CommandSpec {
 pub const CONTOUR: CommandSpec = CommandSpec {
     id: "results.contour",
     label: "Contours",
-    params: r#"{"step": "Load", "field": "von_mises", "bands": 12, "range"?: {"min"?: 0, "max"?: 80} | "auto"} — contours of a nodal field: displacement, displacement_x/y/z, velocity (explicit and fluid steps), pressure (fluid steps), temperature (thermal frames), wall_heat_flux (signed face average on thermal fluid obstacles), von_mises, max/mid/min_principal, stress_xx/yy/zz/xy/xz/yz (stresses for static steps), contact_pressure, contact_gap, contact_status (0 open, 1 closed or stick, 2 slip), contact_shear, contact_slip (friction; nonlinear static steps with contact, at the contacts' secondary surfaces); "none" turns them off; 2 to 24 bands; `range` clamps the legend (a bound left out, null or "auto" follows the field; values above `max` are drawn in the over colour), kept until the field changes"#,
+    params: r#"{"step": "Load", "field": "von_mises", "bands": 12, "range"?: {"min"?: 0, "max"?: 80} | "auto"} — contours of a nodal field: displacement, displacement_x/y/z, velocity (explicit and fluid steps), pressure (fluid steps), temperature (thermal frames), wall_heat_flux (signed face average on thermal fluid obstacles), von_mises, max/mid/min_principal, stress_xx/yy/zz/xy/xz/yz (stresses for static steps), contact_pressure, contact_gap, contact_status (0 open, 1 closed or stick, 2 slip), contact_shear, contact_slip (friction; nonlinear static steps with contact, at the contacts' secondary surfaces), amplitude, amplitude_x/y/z, phase_x/y/z (radians), displacement_imag_x/y/z (harmonic steps, at the frequency shown; their displacement fields are the real part, the response at phase 0); "none" turns them off; 2 to 24 bands; `range` clamps the legend (a bound left out, null or "auto" follows the field; values above `max` are drawn in the over colour), kept until the field changes"#,
     form: Some(super::forms::CONTOUR),
     kind: CommandKind::Session,
     requires: &[Requirement::Result],
@@ -54,7 +54,7 @@ pub const ANIMATE: CommandSpec = CommandSpec {
 pub const FRAME: CommandSpec = CommandSpec {
     id: "results.frame",
     label: "Field Frame",
-    params: r#"{"step": "Impact", "frame": 3, "time": 0.002} — shows a field frame of a solved explicit or fluid step, by index from 0 or the frame nearest a time (neither: the last), or of a nonlinear static step (one per converged increment, `time` its load factor). The shape and recorded contours follow the frame: a nonlinear frame's stresses and contact pressure, gap, status, shear and slip are those of its own converged increment (a frame keeps its stress only when the step's `output` requests stress, and frames past the step's field cap, 30 million values, keep displacements only, showing no stress or contact contours; the complete final frame always has the final fields)"#,
+    params: r#"{"step": "Impact", "frame": 3, "time": 0.002} — shows a field frame of a solved explicit or fluid step, by index from 0 or the frame nearest a time (neither: the last), or of a nonlinear static step (one per converged increment, `time` its load factor), or a harmonic step's frequency (one frame per frequency of its sweep, by `frame`; the reply's `frames` lists them). The shape and recorded contours follow the frame: a nonlinear frame's stresses and contact pressure, gap, status, shear and slip are those of its own converged increment (a frame keeps its stress only when the step's `output` requests stress, and frames past the step's field cap, 30 million values, keep displacements only, showing no stress or contact contours; the complete final frame always has the final fields)"#,
     form: Some(super::forms::FRAME),
     kind: CommandKind::Session,
     requires: &[Requirement::Result],
@@ -64,7 +64,7 @@ pub const FRAME: CommandSpec = CommandSpec {
 pub const REACTIONS: CommandSpec = CommandSpec {
     id: "results.reactions",
     label: "Reaction Sums",
-    params: r#"{"step": "Load", "sets": ["root"], "about": [0, 0, 0], "frame": 3} — reaction force and moment (about the point) summed over each node set, and over the whole model; `sets` (none or empty) defaults to the sets the step's boundary conditions hold; `frame` (nonlinear static steps, from 0 as in results.frame; default the final state) reads the reactions of that converged increment and adds its `load_factor` (solve.history gives every frame's sums at once)"#,
+    params: r#"{"step": "Load", "sets": ["root"], "about": [0, 0, 0], "frame": 3} — reaction force and moment (about the point) summed over each node set, and over the whole model; `sets` (none or empty) defaults to the sets the step's boundary conditions hold; `frame` (nonlinear static steps, from 0 as in results.frame; default the final state) reads the reactions of that converged increment and adds its `load_factor` (solve.history gives every frame's sums at once). A step solved on a grid (solve.static.grid) keeps the force of each supported face: each set (of faces of the solved body) sums its faces' forces with their count as `faces`, with no moment, and `about` and `frame` are refused"#,
     form: Some(super::forms::REACTIONS),
     kind: CommandKind::Session,
     requires: &[Requirement::Result, Requirement::StressResult],
@@ -147,18 +147,22 @@ pub(super) enum Want {
     Any,
     /// Steps with modes: frequency, buckling and cavity.
     Modes,
-    /// Steps with frames: explicit dynamics, fluid and nonlinear static (one per converged
-    /// increment).
+    /// Steps with frames: explicit dynamics, fluid, nonlinear static (one per converged
+    /// increment) and harmonic (one per frequency).
     Frames,
     Fluid,
+    /// Steps solved on the model's mesh, for the command named, which reads a result through
+    /// the mesh's nodes and elements: not a grid solve's ([`crate::StepResult::on_mesh`]).
+    Mesh(&'static str),
 }
 
 impl Want {
     fn fits(self, s: &Session, step: &str) -> bool {
         s.latest_result(step).is_some_and(|(r, _)| match (self, r.kind()) {
+            (Want::Mesh(_), _) => r.grid().is_none(),
             (Want::Any, _) | (Want::Frames | Want::Fluid, Kind::Fluid(_)) => true,
             (Want::Modes, Kind::Frequency(_) | Kind::Buckling(_) | Kind::Cavity(_)) => true,
-            (Want::Frames, Kind::Explicit(_)) => true,
+            (Want::Frames, Kind::Explicit(_) | Kind::Harmonic(_)) => true,
             (Want::Frames, Kind::Static(r)) => r.nonlinear.is_some(),
             (Want::Modes | Want::Frames | Want::Fluid, _) => false,
         })
@@ -167,8 +171,9 @@ impl Want {
         match self {
             Want::Any => "solved",
             Want::Modes => "frequency, buckling or cavity",
-            Want::Frames => "explicit, fluid or nonlinear static",
+            Want::Frames => "explicit, fluid, nonlinear static or harmonic",
             Want::Fluid => "fluid",
+            Want::Mesh(_) => "mesh-solved",
         }
     }
 }
@@ -181,6 +186,9 @@ pub(super) fn step_for(s: &Session, p: &Value, want: Want) -> Result<String> {
             return Err(EngineError::Params(format!("step `{name}` has no result; {}", solved_list(s))));
         }
         if !want.fits(s, &name) {
+            if let (Want::Mesh(what), Some((r, _))) = (want, s.latest_result(&name)) {
+                r.on_mesh(what)?;
+            }
             return Err(EngineError::Params(format!("step `{name}` is not a {} step", want.name())));
         }
         return Ok(name);
@@ -379,6 +387,7 @@ fn frame(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Kind::Explicit(e)) => e.frames.iter().map(|f| f.time).collect(),
         Some(Kind::Static(r)) => r.nonlinear.as_ref().map(|h| h.load_factors()).unwrap_or_default(),
         Some(Kind::Fluid(f)) => f.frames.iter().map(|f| f.time).collect(),
+        Some(Kind::Harmonic(h)) => h.frequencies(),
         _ => Vec::new(),
     };
     let last = times.len().checked_sub(1).ok_or_else(|| EngineError::Params(format!("step `{step}` has no field frames")))?;
@@ -386,6 +395,9 @@ fn frame(s: &mut Session, p: &Value) -> Result<Value> {
     let time_value = match (p.get("time"), s.latest_result(&step).map(|(r, _)| r.kind())) {
         (None, _) | (Some(Value::Null), _) => None,
         (Some(v), Some(Kind::Static(_))) => Some(v.as_f64().ok_or_else(|| EngineError::param("time", ProblemKind::NotANumber))?),
+        (Some(_), Some(Kind::Harmonic(_))) => {
+            return Err(EngineError::invalid("time", "a harmonic step's frames are its frequencies: pick one by `frame` (from 0)"));
+        }
         (Some(v), _) => Some(
             crate::units::read(v, crate::results::Quantity::Time, s.input_units())
                 .ok_or_else(|| EngineError::param("time", ProblemKind::NotANumber))?
@@ -649,6 +661,16 @@ fn reactions(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let frame_index: Option<usize> = opt(p, "frame")?;
     let Some((result, current)) = s.latest_result(&step) else { return Err(EngineError::Params(solved_list(s))) };
+    if let Some(grid) = result.grid() {
+        if frame_index.is_some() {
+            return Err(EngineError::invalid("frame", "is for nonlinear static steps"));
+        }
+        if p.get("about").is_some() {
+            return Err(EngineError::invalid("about", "is for results solved on a mesh: a grid solve keeps no moment"));
+        }
+        let sets = reaction_sets(s, &step, p)?;
+        return grid_reactions(s, &step, grid, &sets, current);
+    }
     let Kind::Static(r) = result.kind() else {
         return Err(EngineError::Params(format!(
             "step `{step}` is not a static step: reactions are kept for static steps (explicit steps keep the constraint force history, solve.history)"
@@ -682,6 +704,53 @@ fn reactions(s: &mut Session, p: &Value) -> Result<Value> {
         _ => out["applied"] = json!(r.applied_total),
     }
     Ok(out)
+}
+
+/// [`reactions`] of a grid solve, which keeps the force of every supported face and no
+/// moment: the force summed over the faces of each set, and over every supported face.
+fn grid_reactions(s: &Session, step: &str, grid: &crate::results::GridResult, sets: &[String], current: bool) -> Result<Value> {
+    let mut per_set = Vec::with_capacity(sets.len());
+    for name in sets {
+        let set = s.model.set(name).ok_or_else(|| EngineError::Params(format!("no set `{name}`")))?;
+        let mesh = !(set.nodes.is_empty() && set.elements.is_empty() && set.faces.is_empty() && set.edges.is_empty());
+        let other = set.geometry.iter().any(|g| g.body != grid.body || g.entity.dimension() < 2);
+        if mesh || other {
+            return Err(EngineError::Params(format!(
+                "step `{step}` was solved on a grid, which keeps the reactions of faces of body `{}`: set `{name}` has {}",
+                grid.body,
+                if mesh { "nodes or elements of a mesh" } else { "edges, vertices or another body" }
+            )));
+        }
+        // The body itself (the only one the set may name) has every face.
+        let named = |r: &&crate::results::FaceReaction| {
+            fieldcraft_model::GeometryRef::face(grid.body.as_str(), r.face.as_str())
+                .is_ok_and(|face| set.geometry.iter().any(|g| g.entity == fieldcraft_model::Entity::Body || g.selects(&face)))
+        };
+        let mut row = face_sum(grid.reactions.iter().filter(named));
+        row["set"] = json!(name);
+        per_set.push(row);
+    }
+    let total = face_sum(grid.reactions.iter());
+    Ok(json!({
+        "step": step,
+        "stale": !current,
+        "sets": per_set,
+        "total": total,
+        "applied": grid.result.applied_total,
+        "note": "solved on a grid: the force of each supported face is kept, not where on the face it acts, so no moment is summed",
+    }))
+}
+
+/// The force of the faces `picked` in all, how many they are, and no moment.
+fn face_sum<'a>(picked: impl Iterator<Item = &'a crate::results::FaceReaction>) -> Value {
+    let (mut force, mut faces) = ([0.0; 3], 0usize);
+    for reaction in picked {
+        for (total, f) in force.iter_mut().zip(reaction.force) {
+            *total += f;
+        }
+        faces += 1;
+    }
+    json!({"faces": faces, "force": force, "moment": Value::Null})
 }
 
 /// Frame `k` of a nonlinear static step.
@@ -762,7 +831,7 @@ enum State {
 
 fn export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
     use fieldcraft_io::vtk::{self, Encoding};
-    let step = step_for(s, p, Want::Any)?;
+    let step = step_for(s, p, Want::Mesh("results.export.vtu"))?;
     let mode: Option<usize> = opt(p, "mode")?;
     let last_only = match opt::<String>(p, "frames")?.as_deref() {
         None | Some("all") => false,
@@ -796,6 +865,8 @@ fn export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
     let states: Vec<State> = match r.kind() {
         Kind::Fluid(_) => return Err(EngineError::Params("fluid results are per cell; not supported yet".into())),
         Kind::Cavity(_) => return Err(EngineError::Params("cavity results are not written to VTU files yet".into())),
+        Kind::Harmonic(_) => return Err(EngineError::Params("harmonic results are not written to VTU files yet".into())),
+        Kind::Magnetostatic(_) => return Err(EngineError::Params("magnetostatic results are not written to VTU files yet".into())),
         Kind::Static(st) => match &st.nonlinear {
             Some(h) if !h.frames.is_empty() => frames(h.frames.len(), "frames")?,
             _ => vec![State::Final],
@@ -1199,7 +1270,11 @@ fn probe_table(r: &Value, position: &dyn Fn(u32) -> Option<[f64; 3]>, display: &
             if let Some(name) = e.get("reference_point").and_then(Value::as_str) {
                 row.push(("reference_point".into(), Cell::Text(name.to_string())));
             }
-            let xyz = label.and_then(position);
+            // A grid solve's point is on a face of the body, where the reply says, not a mesh node.
+            if let Some(face) = e.get("face").and_then(Value::as_str) {
+                row.push(("face".into(), Cell::Text(face.to_string())));
+            }
+            let xyz = label.and_then(position).or_else(|| e.get("xyz").and_then(super::xyz_value));
             for (k, axis) in ["x", "y", "z"].iter().enumerate() {
                 row.push((titled(axis, Some(&length)), xyz.and_then(|p| p.get(k).copied()).map_or(Cell::Empty, Cell::Number)));
             }
@@ -1222,6 +1297,8 @@ fn reactions_table(r: &Value, display: &fieldcraft_model::DisplaySystem) -> Tabl
     let row = |name: &str, e: &Value| {
         let mut row = vec![("set".to_string(), Cell::Text(name.to_string()))];
         row.push(("nodes".into(), e.get("nodes").and_then(Value::as_f64).map_or(Cell::Empty, Cell::Number)));
+        // A grid solve's reactions are per supported face.
+        row.push(("faces".into(), e.get("faces").and_then(Value::as_f64).map_or(Cell::Empty, Cell::Number)));
         for (key, names, unit) in [("force", ["fx", "fy", "fz"], &force), ("moment", ["mx", "my", "mz"], &moment)] {
             let v = e.get(key).and_then(Value::as_array);
             for (k, n) in names.iter().enumerate() {

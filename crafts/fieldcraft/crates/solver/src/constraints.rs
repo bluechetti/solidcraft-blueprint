@@ -25,7 +25,9 @@
 //!   of flexible bodies for efficient modeling of body flexibility in multibody dynamics*, Multibody
 //!   Syst. Dyn. 24(2):219–234, 2010, on interpolation constraints). Nodes on one line cannot carry a
 //!   rotation about that line: that is an error when rotations are coupled, and their mean motion is
-//!   used otherwise. A set with faces and nodes off them is refused: the surface does not reach them.
+//!   used otherwise. Whether a set is a line (or a point) is the one test `remote_load` takes for the
+//!   moments it carries, `fieldcraft_model::linalg::spread_rank` on the scatter of the weights: the
+//!   other two principal spreads at most 1e-8 of the largest. A set with faces and nodes off them is refused: the surface does not reach them.
 //!
 //! **Elimination** (master–slave by transformation, Cook et al. 2002 §9.2; C. A. Felippa,
 //! *Introduction to Finite Element Methods*, ch. 8, University of Colorado lecture notes): every
@@ -54,6 +56,15 @@
 //! a nonlinear step's load factor, and are zero in frequency and buckling steps, like prescribed
 //! values. Rows with no value leave every result as it was, bit for bit.
 //!
+//! **Inclined planes' reactions.** The row k of an inclined symmetry plane, Σ cⱼ uⱼ = 0, is taken
+//! as Σ cⱼ uⱼ = s_k with s_k a value of its own held at zero, carried through the elimination like
+//! a prescribed one, so u = T_f q + T_p u_p + T_s s + u_c. The plane's reaction is then its row's
+//! multiplier alone, λ_k = (T_sᵀ (K u − f))_k, reported where it acts, λ_k cⱼ on the row's degrees
+//! of freedom: seen through the couplings and ties, it leaves out the forces they carry between
+//! free degrees of freedom (a node coupled to a reference point that nothing holds), and by
+//! virtual work the reactions still balance the loads. Without them, λ_k cⱼ is the row's share of
+//! K u − f, which vanishes along the plane.
+//!
 //! **Memory.** A held distributing coupling point makes one coupled node depend on all the others,
 //! a dense (3N)² block in the reduced matrix; its size is estimated from the rows and refused
 //! against the factorization's memory budget before anything is built, and every other reduction
@@ -63,8 +74,10 @@ use std::collections::BTreeMap;
 
 use fieldcraft_fem::dense::inverse3;
 use fieldcraft_fem::{DofKind, DofLayout, DofSet};
-use fieldcraft_model::nodal::integrate_face;
-use fieldcraft_model::{BoundaryCondition, CouplingKind, Model, Resolved, ResolvedSet, Step};
+use fieldcraft_model::connector::axis_zero;
+use fieldcraft_model::linalg::{Rank, spread_rank};
+use fieldcraft_model::nodal::surface_fit as model_surface_fit;
+use fieldcraft_model::{BoundaryCondition, ConnectorKind, CouplingKind, Model, Resolved, ResolvedSet, Step};
 
 use crate::sparse::Csr;
 use crate::system::Mesh;
@@ -95,6 +108,10 @@ pub enum Source {
     /// A frictionless or cylindrical support: d · u = value along a direction of its own at a
     /// node ([`support_rows`]).
     Support,
+    /// A mechanical connector kinematic constraint ([`connector_rows`]).
+    Connector {
+        grounded: bool,
+    },
 }
 
 impl Source {
@@ -103,6 +120,7 @@ impl Source {
             Source::Coupling => "coupling",
             Source::Symmetry | Source::Support => "boundary condition",
             Source::Tie => "tie",
+            Source::Connector { .. } => "connector",
         }
     }
 }
@@ -151,6 +169,8 @@ struct Fit {
     lever: Vec<[f64; 3]>,
     /// J, the inertia of the fit about the centroid.
     inertia: [[f64; 3]; 3],
+    /// S = ∫ r rᵀ dA (or Σ r rᵀ on node-only sets), strictly positive semidefinite.
+    scatter: [[f64; 3]; 3],
 }
 
 /// The fit of a set of nodes, each a point with equal weight: u_c = Σ uᵢ / N, pᵢ = rᵢ.
@@ -164,20 +184,21 @@ fn points_fit(xs: &[[f64; 3]]) -> Fit {
     }
     let lever: Vec<[f64; 3]> = xs.iter().map(|x| sub(*x, centroid)).collect();
     let mut inertia = [[0.0; 3]; 3];
+    let mut scatter = [[0.0; 3]; 3];
     for r in &lever {
         let rr = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
         for a in 0..3 {
             for b in 0..3 {
                 inertia[a][b] += if a == b { rr } else { 0.0 } - r[a] * r[b];
+                scatter[a][b] += r[a] * r[b];
             }
         }
     }
-    Fit { centroid, share: vec![1.0 / count; xs.len()], lever, inertia }
+    Fit { centroid, share: vec![1.0 / count; xs.len()], lever, inertia, scatter }
 }
 
-/// The fit of a set with element faces: the weights are the consistent ones, sᵢ = ∫ Nᵢ dA / A and
-/// pᵢ = ∫ Nᵢ r dA, with J = ∫ (|r|² I − r rᵀ) dA over the faces. Two passes over the faces, so the
-/// centroid is known before the inertia is summed (no large terms cancel far from the origin).
+/// The fit of a set with element faces, delegating consistent integration to
+/// [`fieldcraft_model::nodal::surface_fit`].
 fn surface_fit(
     name: &str,
     set_name: &str,
@@ -202,76 +223,16 @@ fn surface_fit(
         }
         patches.push((idx, xs));
     }
-    // Pass 1: the area, the centroid, and ∫ Nᵢ dA and ∫ Nᵢ x dA per set node.
-    let mut area = 0.0;
-    let mut first = [0.0; 3];
-    let mut s = vec![0.0; nodes.len()];
-    let mut q = vec![[0.0; 3]; nodes.len()];
-    for (idx, xs) in &patches {
-        integrate_face(xs, |shape, nda| {
-            let da = (nda[0] * nda[0] + nda[1] * nda[1] + nda[2] * nda[2]).sqrt();
-            let xh = interpolate(shape, xs);
-            area += da;
-            for k in 0..3 {
-                first[k] += xh[k] * da;
-            }
-            for (&i, &ni) in idx.iter().zip(shape.iter()) {
-                // `i` came from `position`, whose values are positions in `nodes`: in range.
-                if let Some(si) = s.get_mut(i) {
-                    *si += ni * da;
-                }
-                if let Some(qi) = q.get_mut(i) {
-                    for k in 0..3 {
-                        qi[k] += ni * xh[k] * da;
-                    }
-                }
-            }
-        })?;
-    }
-    if !(area > 0.0 && area.is_finite()) {
+    let Some(fit) = model_surface_fit(&patches, nodes.len())? else {
         return Err(Error::Invalid(format!("coupling `{name}`: the faces of set `{set_name}` have no area")));
-    }
-    let centroid = first.map(|v| v / area);
-    // Pass 2: the inertia about the centroid, and which set nodes the faces reach.
-    let mut inertia = [[0.0; 3]; 3];
-    let mut reached = vec![false; nodes.len()];
-    for (idx, xs) in &patches {
-        integrate_face(xs, |shape, nda| {
-            let da = (nda[0] * nda[0] + nda[1] * nda[1] + nda[2] * nda[2]).sqrt();
-            let r = sub(interpolate(shape, xs), centroid);
-            let rr = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
-            for a in 0..3 {
-                for b in 0..3 {
-                    inertia[a][b] += da * (if a == b { rr } else { 0.0 } - r[a] * r[b]);
-                }
-            }
-            for &i in idx {
-                if let Some(seen) = reached.get_mut(i) {
-                    *seen = true;
-                }
-            }
-        })?;
-    }
+    };
     // A set node no face reaches would carry no motion of the surface: refuse it, naming it.
-    if let Some((label, _)) = set.nodes.iter().zip(&reached).find(|(_, seen)| !**seen) {
+    if let Some((label, _)) = set.nodes.iter().zip(&fit.reached).find(|(_, seen)| !**seen) {
         return Err(Error::Invalid(format!(
             "coupling `{name}`: node {label} of set `{set_name}` is on none of the set's element faces, so the coupling's surface does not reach it (a set with element faces, such as a body's, couples through its faces); couple a set of the faces only, or of nodes only"
         )));
     }
-    let share = s.iter().map(|si| si / area).collect();
-    let lever = q.iter().zip(&s).map(|(qi, si)| [0, 1, 2].map(|k| qi[k] - centroid[k] * si)).collect();
-    Ok(Fit { centroid, share, lever, inertia })
-}
-
-/// The value of an interpolated field at a point with shape values `shape` over `xs`: Σ Nⱼ xⱼ.
-fn interpolate(shape: &[f64], xs: &[[f64; 3]]) -> [f64; 3] {
-    let mut x = [0.0; 3];
-    for (nj, xj) in shape.iter().zip(xs) {
-        for k in 0..3 {
-            x[k] += nj * xj[k];
-        }
-    }
-    x
+    Ok(Fit { centroid: fit.centroid, share: fit.share, lever: fit.lever, inertia: fit.inertia, scatter: fit.scatter })
 }
 
 /// The constraint rows of every coupling: couplings by name, nodes by label, directions in order.
@@ -336,9 +297,11 @@ pub fn coupling_rows<'m>(model: &'m Model, resolved: &Resolved, mesh: &Mesh) -> 
                 } else {
                     surface_fit(name, &c.set, set, model, mesh, &nodes, &xyz)?
                 };
+                // Rotations need J invertible: the set must span a plane or a volume, by the test
+                // `remote_load` takes for its moments (`spread_rank`, on S = ∫ r rᵀ dA).
                 let j = fit.inertia;
-                let trace = j[0][0] + j[1][1] + j[2][2];
-                let inverse = inverse3(&j).filter(|(_, det)| *det > 1e-10 * trace.powi(3) / 27.0).map(|(inv, _)| inv);
+                let spans = spread_rank(&fit.scatter).is_some_and(|s| s.rank == Rank::Spread);
+                let inverse = if spans { inverse3(&j).map(|(inv, _)| inv) } else { None };
                 if inverse.is_none() && coupled(3..6).next().is_some() {
                     return Err(Error::Invalid(format!(
                         "coupling `{name}`: the nodes of set `{}` lie on one line (or at one point), so a distributing coupling cannot carry rotations through them; couple translations only or use a kinematic coupling",
@@ -373,7 +336,151 @@ pub fn coupling_rows<'m>(model: &'m Model, resolved: &Resolved, mesh: &Mesh) -> 
     Ok(rows)
 }
 
-/// The constraint rows of a step's symmetry conditions on inclined planes (those on a plane
+/// Whether a lever-arm component (a length, `r × e`) is zero by rounding relative to `|r|`.
+pub(crate) fn lever_zero(component: f64, r: [f64; 3]) -> bool {
+    component.abs() <= fieldcraft_model::connector::UNIT_ROUNDING * (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt()
+}
+
+/// Linear constraint rows of every resolved mechanical connector ([`Resolved::connectors`]):
+/// for each locked local degree of freedom in `[u1, u2, u3, ur1, ur2, ur3]`, the relative motion
+/// `eᵢ · (u_b − u_a − θ × r) = 0` or `eᵢ · (θ_b − θ_a) = 0` (with `r = x_b − x_a` and `θ = θ_a`,
+/// placing the joint pivot at `second` while `first` carries the rigid arm `r`: rigid-body offset
+/// kinematics and local-triad joint constraints as treated in Shabana, *Computational Dynamics*, and
+/// Géradin & Cardona, *Flexible Multibody Dynamics* (cited at book level);
+/// or `eᵢ · u_a = 0` when grounded).
+pub fn connector_rows<'m>(model: &Model, resolved: &'m Resolved, mesh: &Mesh) -> Result<Vec<Row<'m>>> {
+    let mut rows = Vec::new();
+    let planar = mesh.theory.is_some();
+    let dof = |label: u32, dir: usize| -> Option<usize> {
+        let kind = DofKind::from_direction(dir)?;
+        let slot = mesh.layout.slot(label)?;
+        mesh.layout.kinds(slot).contains(kind).then(|| mesh.layout.dof(slot, kind)).flatten()
+    };
+    let best_pivot = |terms: &[(usize, f64)]| -> Option<usize> {
+        terms
+            .iter()
+            .fold(None, |best: Option<(usize, f64)>, &t| match best {
+                Some(b) if b.1.abs() >= t.1.abs() => Some(b),
+                _ => Some(t),
+            })
+            .map(|(d, _)| d)
+    };
+    for c in &resolved.connectors {
+        let locked = c.kind.locked_dofs();
+        if !locked.iter().any(|&l| l) {
+            continue;
+        }
+        let xa = model.label_xyz(c.first).ok_or_else(|| Error::Internal(format!("connector `{}`: node {} has no coordinates", c.name, c.first)))?;
+        let xb = match c.second {
+            Some(b) => Some(model.label_xyz(b).ok_or_else(|| Error::Internal(format!("connector `{}`: node {b} has no coordinates", c.name)))?),
+            None => None,
+        };
+        let source = Source::Connector { grounded: c.second.is_none() };
+        // Translations along locked local axes (0..3).
+        for (i, &is_locked) in locked[..3].iter().enumerate() {
+            if !is_locked {
+                continue;
+            }
+            let e = c.frame[i];
+            if planar && !mesh.twist && axis_zero(e[0]) && axis_zero(e[1]) {
+                continue;
+            }
+            let mut terms = Vec::with_capacity(9);
+            let mut b_terms = Vec::with_capacity(3);
+            if let (Some(b), Some(xb)) = (c.second, xb) {
+                let r = sub(xb, xa);
+                for (k, &ek) in e.iter().enumerate() {
+                    if axis_zero(ek) || (planar && k == 2 && !mesh.twist) {
+                        continue;
+                    }
+                    let db = dof(b, k).ok_or_else(|| Error::Invalid(format!("connector `{}`: node {b} lacks translation {k}", c.name)))?;
+                    let da =
+                        dof(c.first, k).ok_or_else(|| Error::Invalid(format!("connector `{}`: node {} lacks translation {k}", c.name, c.first)))?;
+                    b_terms.push((db, ek));
+                    terms.push((db, ek));
+                    terms.push((da, -ek));
+                }
+                let rot_node = match c.kind {
+                    ConnectorKind::Rigid
+                    | ConnectorKind::Hinge
+                    | ConnectorKind::Slider
+                    | ConnectorKind::Cylindrical
+                    | ConnectorKind::Planar
+                    | ConnectorKind::Spherical => Some(c.first),
+                    ConnectorKind::Bushing => None,
+                };
+                if let Some(rn) = rot_node {
+                    // −eᵢ · (θ × r) = −(r × eᵢ) · θ.
+                    let lever = [r[1] * e[2] - r[2] * e[1], r[2] * e[0] - r[0] * e[2], r[0] * e[1] - r[1] * e[0]];
+                    for (k, &lv) in lever.iter().enumerate() {
+                        if lever_zero(lv, r) || (planar && k != 2) {
+                            continue;
+                        }
+                        if let Some(dr) = dof(rn, 3 + k) {
+                            terms.push((dr, -lv));
+                        }
+                    }
+                }
+                if let Some(pivot) = best_pivot(&b_terms).or_else(|| best_pivot(&terms)) {
+                    rows.push(Row { terms, pivot, value: 0.0, coupling: &c.name, source });
+                }
+            } else {
+                for (k, &ek) in e.iter().enumerate() {
+                    if axis_zero(ek) || (planar && k == 2 && !mesh.twist) {
+                        continue;
+                    }
+                    let da =
+                        dof(c.first, k).ok_or_else(|| Error::Invalid(format!("connector `{}`: node {} lacks translation {k}", c.name, c.first)))?;
+                    terms.push((da, ek));
+                }
+                if let Some(pivot) = best_pivot(&terms) {
+                    rows.push(Row { terms, pivot, value: 0.0, coupling: &c.name, source });
+                }
+            }
+        }
+        // Rotations about locked local axes (3..6).
+        for (i, &is_locked) in locked[3..].iter().enumerate() {
+            if !is_locked {
+                continue;
+            }
+            let e = c.frame[i];
+            if planar && axis_zero(e[2]) {
+                continue;
+            }
+            let mut terms = Vec::with_capacity(6);
+            let mut b_terms = Vec::with_capacity(3);
+            if let Some(b) = c.second {
+                for (k, &ek) in e.iter().enumerate() {
+                    if axis_zero(ek) || (planar && k != 2) {
+                        continue;
+                    }
+                    let db = dof(b, 3 + k).ok_or_else(|| Error::Invalid(format!("connector `{}`: node {b} lacks rotation {k}", c.name)))?;
+                    let da =
+                        dof(c.first, 3 + k).ok_or_else(|| Error::Invalid(format!("connector `{}`: node {} lacks rotation {k}", c.name, c.first)))?;
+                    b_terms.push((db, ek));
+                    terms.push((db, ek));
+                    terms.push((da, -ek));
+                }
+                if let Some(pivot) = best_pivot(&b_terms).or_else(|| best_pivot(&terms)) {
+                    rows.push(Row { terms, pivot, value: 0.0, coupling: &c.name, source });
+                }
+            } else {
+                for (k, &ek) in e.iter().enumerate() {
+                    if axis_zero(ek) || (planar && k != 2) {
+                        continue;
+                    }
+                    let da =
+                        dof(c.first, 3 + k).ok_or_else(|| Error::Invalid(format!("connector `{}`: node {} lacks rotation {k}", c.name, c.first)))?;
+                    terms.push((da, ek));
+                }
+                if let Some(pivot) = best_pivot(&terms) {
+                    rows.push(Row { terms, pivot, value: 0.0, coupling: &c.name, source });
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
 /// normal to an axis hold global degrees of freedom and are prescribed values instead), in the
 /// step's order, nodes by label. At every target node the translation along the unit normal n
 /// is zero, n · u = 0, eliminating the translation of the largest |nₖ|; at a node with
@@ -533,8 +640,38 @@ impl Terms {
         self.ptr.push(self.idx.len());
     }
 
+    /// Replace the rows listed in `rows` (ascending, distinct row numbers) with their new terms,
+    /// copying every other row unchanged.
+    fn replace_rows(&mut self, rows: &[(usize, Vec<(usize, f64)>)]) {
+        let n = self.ptr.len().saturating_sub(1);
+        let mut ptr = Vec::with_capacity(self.ptr.len());
+        let mut idx = Vec::with_capacity(self.idx.len());
+        let mut val = Vec::with_capacity(self.val.len());
+        ptr.push(0);
+        let mut next = 0;
+        for r in 0..n {
+            if let Some((_, terms)) = rows.get(next).filter(|(row, _)| *row == r) {
+                idx.extend(terms.iter().map(|t| t.0));
+                val.extend(terms.iter().map(|t| t.1));
+                next += 1;
+            } else {
+                for (i, v) in self.row(r) {
+                    idx.push(i);
+                    val.push(v);
+                }
+            }
+            ptr.push(idx.len());
+        }
+        *self = Terms { ptr, idx, val };
+    }
+
     /// The transpose, with `n` rows.
     fn transpose(&self, n: usize) -> Terms {
+        self.transpose_with_map(n).0
+    }
+
+    /// The transpose with `n` rows, and for each entry of `self` its position in the transpose.
+    fn transpose_with_map(&self, n: usize) -> (Terms, Vec<usize>) {
         let rows = self.ptr.len().saturating_sub(1);
         let mut count = vec![0usize; n + 1];
         for i in &self.idx {
@@ -548,6 +685,8 @@ impl Terms {
         let mut next = count.clone();
         let mut idx = vec![0; self.idx.len()];
         let mut val = vec![0.0; self.idx.len()];
+        let mut map = vec![0; self.idx.len()];
+        let mut entry = 0;
         for r in 0..rows {
             for (i, v) in self.row(r) {
                 if let Some(slot) = next.get_mut(i)
@@ -555,11 +694,15 @@ impl Terms {
                 {
                     *x = r;
                     *y = v;
+                    if let Some(m) = map.get_mut(entry) {
+                        *m = *slot;
+                    }
                     *slot += 1;
                 }
+                entry += 1;
             }
         }
-        Terms { ptr: count, idx, val }
+        (Terms { ptr: count, idx, val }, map)
     }
 }
 
@@ -636,6 +779,10 @@ pub struct Reduction {
     fixed: Terms,
     /// T_p u_p, the motion of the prescribed values alone.
     prescribed_motion: Vec<f64>,
+    /// The prescribed values passed to `new` (or `set_values`), per degree of freedom (0 where free).
+    prescribed_values: Vec<f64>,
+    /// The fixed pattern of the finite-rotation coupling rows, once installed.
+    kinematic: Option<Kinematic>,
     /// The constant part of `prescribed_motion`, per degree of freedom: the constant a dependent
     /// one carries from the rows' values (zero where none), which `set_values` keeps.
     constant_motion: Vec<f64>,
@@ -643,11 +790,19 @@ pub struct Reduction {
     dropped: Vec<Dropped>,
     /// Whether any degree of freedom depends on others (T is not a plain selection).
     has_dependents: bool,
-    /// The degrees of freedom an inclined symmetry plane or a frictionless or cylindrical support
-    /// supports (those of its rows that are not prescribed, and those it holds entirely through
-    /// couplings and ties): their share of K u − f is the support's reaction on them, n λ, and is
-    /// reported where it acts rather than carried to prescribed degrees of freedom.
+    /// The degrees of freedom a frictionless or cylindrical support supports (those of its rows
+    /// that are not prescribed, and those it holds entirely through couplings and ties): their
+    /// share of K u − f is the support's reaction on them and is reported where it acts rather than
+    /// carried to prescribed degrees of freedom.
     supports: Vec<bool>,
+    /// T_s: per degree of freedom, (inclined plane row, coefficient), how it moves with each
+    /// plane row's own value s_k (see the module documentation).
+    supported: Terms,
+    /// The terms cⱼ of each inclined plane row, where its reaction λ_k cⱼ acts.
+    support_rows: Vec<Vec<(usize, f64)>>,
+    /// Linear reaction transfer from degrees of freedom held through a grounded connector (and
+    /// same-branch symmetry/support rows) back to the grounded/support endpoint degrees of freedom.
+    transfer: Terms,
     budget: Budget,
 }
 
@@ -680,7 +835,7 @@ fn reserved<T>(n: usize) -> Result<Vec<T>> {
     Ok(v)
 }
 
-fn gigabytes(bytes: usize) -> String {
+pub(crate) fn gigabytes(bytes: usize) -> String {
     format!("{:.2} GB", bytes as f64 / GIGABYTE)
 }
 
@@ -744,17 +899,26 @@ impl Reduction {
         // Dependent expressions in free and prescribed degrees of freedom, and for each free
         // degree of freedom the expressions that use it (possibly listed twice).
         let mut exprs: Vec<Vec<(usize, f64)>> = Vec::new();
+        // Reaction-transfer expressions keeping support/grounded pivots as leaves so reactions at
+        // free endpoints held through grounded connectors transfer back to the grounded endpoint.
+        let mut react_exprs: Vec<Vec<(usize, f64)>> = Vec::new();
         // The constant of each expression: a dependent degree of freedom is Σ eⱼ uⱼ + its constant,
         // zero but where a row has a value (a cylindrical support's non-zero component).
         let mut constants: Vec<f64> = Vec::new();
         // The row each expression came from (for messages).
         let mut made_by: Vec<(Source, &str)> = Vec::new();
         let mut users: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        // Whether each expression is held by a support: made by a symmetry or support row, or by a
-        // row (a coupling, a tie) that substituted such an expression, or since given one in place
-        // of its pivot. Whatever the rows' order, a degree of freedom a support holds through a
-        // chain of couplings ends up flagged (see `supports` below).
+        // Whether each expression is held by a frictionless or cylindrical support: made by a
+        // support row, or by a row (a coupling, a tie) that substituted such an expression, or
+        // since given one in place of its pivot. Whatever the rows' order, a degree of freedom a
+        // support holds through a chain of couplings ends up flagged (see `supports` below).
         let mut held_by_support: Vec<bool> = Vec::new();
+        // The terms of each inclined plane row; its own value s_k is the term n + k of the
+        // expressions (an index no degree of freedom has, never free, never prescribed, so it
+        // changes neither T_f nor T_p).
+        let mut support_rows: Vec<Vec<(usize, f64)>> = Vec::new();
+        let mut react_users: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut held_by_grounded: Vec<bool> = Vec::new();
         for row in rows {
             let scale = row.terms.iter().fold(0.0f64, |m, t| m.max(t.1.abs()));
             if !(scale > 0.0 && scale.is_finite() && row.value.is_finite()) {
@@ -762,21 +926,39 @@ impl Reduction {
             }
             // The row in current free and prescribed degrees of freedom, and its right-hand side
             // less the constants of the dependent ones it names.
+            let is_support_source = matches!(row.source, Source::Support | Source::Connector { grounded: true });
+            // A plane's own reaction is its multiplier (T_s); the transfer treats its pivot as a leaf.
+            let react_leaf = is_support_source || row.source == Source::Symmetry;
             let mut expanded = Vec::with_capacity(row.terms.len());
+            let mut react_expanded = if react_leaf { Vec::new() } else { Vec::with_capacity(row.terms.len()) };
             let mut rhs = row.value;
-            let mut by_support = matches!(row.source, Source::Symmetry | Source::Support);
+            let mut by_support = is_support_source;
+            let mut by_grounded = matches!(row.source, Source::Connector { grounded: true });
             for &(dof, c) in &row.terms {
                 match state.get(dof).copied() {
-                    Some(State::Free | State::Fixed) => expanded.push((dof, c)),
+                    Some(State::Free | State::Fixed) => {
+                        expanded.push((dof, c));
+                        if !react_leaf {
+                            react_expanded.push((dof, c));
+                        }
+                    }
                     Some(State::Dependent(e)) => {
                         expanded.extend(exprs.get(e).into_iter().flatten().map(|t| (t.0, c * t.1)));
+                        if !react_leaf {
+                            react_expanded.extend(react_exprs.get(e).into_iter().flatten().map(|t| (t.0, c * t.1)));
+                        }
                         rhs -= c * constants.get(e).copied().unwrap_or(0.0);
                         by_support |= held_by_support.get(e).copied().unwrap_or(false);
+                        by_grounded |= held_by_grounded.get(e).copied().unwrap_or(false);
                     }
                     Some(State::Inactive) | None => return Err(Error::Internal("a constraint on a missing degree of freedom".into())),
                 }
             }
-            let gross: f64 = expanded.iter().map(|t| t.1.abs()).sum();
+            let gross: f64 = expanded.iter().filter(|t| t.0 < n).map(|t| t.1.abs()).sum();
+            if row.source == Source::Symmetry {
+                expanded.push((n + support_rows.len(), -1.0));
+                support_rows.push(row.terms.clone());
+            }
             let terms = combine(expanded);
             let candidate = |t: &&(usize, f64)| state.get(t.0) == Some(&State::Free) && t.1.abs() > NEGLIGIBLE * scale;
             let intended = terms.iter().filter(candidate).find(|t| t.0 == row.pivot);
@@ -848,8 +1030,15 @@ impl Reduction {
                 continue;
             };
             let expr: Vec<(usize, f64)> = terms.iter().filter(|t| t.0 != pivot).map(|t| (t.0, -t.1 / cp)).collect();
+            let react_expr: Vec<(usize, f64)> = if react_leaf {
+                vec![(pivot, 1.0)]
+            } else {
+                let react_terms = combine(react_expanded);
+                react_terms.iter().filter(|t| t.0 != pivot).map(|t| (t.0, -t.1 / cp)).collect()
+            };
             let constant = rhs / cp;
             let free_terms: Vec<usize> = expr.iter().filter(|t| state.get(t.0) == Some(&State::Free)).map(|t| t.0).collect();
+            let react_free_terms: Vec<usize> = react_expr.iter().filter(|t| state.get(t.0) == Some(&State::Free)).map(|t| t.0).collect();
             // Substitute the pivot in the expressions that use it.
             if let Some(mut using) = users.remove(&pivot) {
                 using.sort_unstable();
@@ -873,13 +1062,35 @@ impl Reduction {
                     }
                 }
             }
+            if let Some(mut using) = react_users.remove(&pivot) {
+                using.sort_unstable();
+                using.dedup();
+                for u in using {
+                    let Some(e) = react_exprs.get_mut(u) else { continue };
+                    let Ok(at) = e.binary_search_by_key(&pivot, |t| t.0) else { continue };
+                    let a = e.remove(at).1;
+                    let merged = combine(e.drain(..).chain(react_expr.iter().map(|t| (t.0, a * t.1))).collect());
+                    *e = merged;
+                    if by_grounded && let Some(g) = held_by_grounded.get_mut(u) {
+                        *g = true;
+                    }
+                    for &dof in &react_free_terms {
+                        react_users.entry(dof).or_default().push(u);
+                    }
+                }
+            }
             let index = exprs.len();
             for &dof in &free_terms {
                 users.entry(dof).or_default().push(index);
             }
+            for &dof in &react_free_terms {
+                react_users.entry(dof).or_default().push(index);
+            }
             exprs.push(expr);
+            react_exprs.push(react_expr);
             constants.push(constant);
             held_by_support.push(by_support);
+            held_by_grounded.push(by_grounded);
             made_by.push((row.source, row.coupling));
             if let Some(s) = state.get_mut(pivot) {
                 *s = State::Dependent(index);
@@ -901,16 +1112,18 @@ impl Reduction {
         if state.iter().enumerate().any(|(d, s)| *s == State::Free && eq.get(d) == Some(&usize::MAX)) {
             return Err(Error::Internal("the node order misses a degree of freedom".into()));
         }
-        let (mut free, mut fixed) = (Terms::default(), Terms::default());
+        let (mut free, mut fixed, mut supported) = (Terms::default(), Terms::default(), Terms::default());
         for dof in 0..n {
             match state.get(dof).copied().unwrap_or(State::Inactive) {
                 State::Free => {
                     free.push_row(std::iter::once((eq.get(dof).copied().unwrap_or(0), 1.0)));
                     fixed.push_row(std::iter::empty());
+                    supported.push_row(std::iter::empty());
                 }
                 State::Fixed => {
                     free.push_row(std::iter::empty());
                     fixed.push_row(std::iter::once((dof, 1.0)));
+                    supported.push_row(std::iter::empty());
                 }
                 State::Dependent(e) => {
                     let expr = exprs.get(e).map(Vec::as_slice).unwrap_or_default();
@@ -918,10 +1131,12 @@ impl Reduction {
                     let on = |want: State| expr.iter().filter(move |t| state.get(t.0) == Some(&want));
                     free.push_row(on(State::Free).map(|t| (eq.get(t.0).copied().unwrap_or(0), t.1)));
                     fixed.push_row(on(State::Fixed).copied());
+                    supported.push_row(expr.iter().filter(|t| t.0 >= n).map(|t| (t.0 - n, t.1)));
                 }
                 State::Inactive => {
                     free.push_row(std::iter::empty());
                     fixed.push_row(std::iter::empty());
+                    supported.push_row(std::iter::empty());
                 }
             }
         }
@@ -941,26 +1156,53 @@ impl Reduction {
             })
             .collect();
         let columns = free.transpose(eq_dof.len());
-        // The degrees of freedom whose out-of-balance force is itself a support's reaction: those
-        // its rows name (on an inclined plane some of them stay free, and only their sum is the
-        // plane's n λ), and those a support holds entirely through the couplings and ties that
-        // reach it: dependent, held, and with neither a free nor a prescribed degree of freedom
-        // left in their expression. These have no T_p to carry their out-of-balance force to a
-        // prescribed degree of freedom, so without them it is lost: the load on a reference point
-        // coupled to a supported face (the point has no stiffness: g is the load), or the element
-        // forces at another node coupled to that point. A held degree of freedom that keeps a
-        // prescribed one in its expression still reports through T_p, where it did.
+        // The degrees of freedom whose out-of-balance force is itself a frictionless or cylindrical
+        // support's reaction: those its rows name, and those it holds entirely through the
+        // couplings and ties that reach it: dependent, held, and with neither a free nor a
+        // prescribed degree of freedom left in their expression. These have no T_p to carry their
+        // out-of-balance force to a prescribed degree of freedom, so without them it is lost: the
+        // load on a reference point coupled to a supported face (the point has no stiffness: g is
+        // the load), or the element forces at another node coupled to that point. A held degree of
+        // freedom that keeps a prescribed one in its expression still reports through T_p, where it
+        // did.
         let mut supports = vec![false; n];
-        let named = rows.iter().filter(|r| matches!(r.source, Source::Symmetry | Source::Support)).flat_map(|r| r.terms.iter().map(|t| t.0));
-        let through = (0..n).filter(|d| match state.get(*d) {
-            Some(State::Dependent(e)) => held_by_support.get(*e).copied().unwrap_or(false) && exprs.get(*e).is_some_and(Vec::is_empty),
-            _ => false,
-        });
-        for dof in named.chain(through) {
+        let named = rows
+            .iter()
+            .filter(|r| matches!(r.source, Source::Support | Source::Connector { grounded: true }))
+            .flat_map(|r| r.terms.iter().map(|t| t.0));
+        for dof in named {
             if state.get(dof) != Some(&State::Fixed)
                 && let Some(x) = supports.get_mut(dof)
             {
                 *x = true;
+            }
+        }
+        let mut transfer = Terms::default();
+        for dof in 0..n {
+            if supports.get(dof).copied().unwrap_or(false) {
+                transfer.push_row(std::iter::empty());
+                continue;
+            }
+            match state.get(dof).copied() {
+                Some(State::Dependent(e))
+                    if !held_by_grounded.get(e).copied().unwrap_or(false)
+                        && held_by_support.get(e).copied().unwrap_or(false)
+                        && exprs.get(e).is_some_and(Vec::is_empty)
+                        && !matches!(made_by.get(e), Some((Source::Connector { grounded: false }, _))) =>
+                {
+                    if state.get(dof) != Some(&State::Fixed)
+                        && let Some(x) = supports.get_mut(dof)
+                    {
+                        *x = true;
+                    }
+                    transfer.push_row(std::iter::empty());
+                }
+                Some(State::Dependent(e)) => {
+                    let supports_ref = &supports;
+                    let terms = react_exprs.get(e).map(Vec::as_slice).unwrap_or_default();
+                    transfer.push_row(terms.iter().copied().filter(|(t, _)| supports_ref.get(*t).copied().unwrap_or(false)));
+                }
+                _ => transfer.push_row(std::iter::empty()),
             }
         }
         Ok(Reduction {
@@ -970,10 +1212,15 @@ impl Reduction {
             columns,
             fixed,
             prescribed_motion,
+            prescribed_values: values,
+            kinematic: None,
             constant_motion,
             dropped,
             has_dependents: !exprs.is_empty(),
             supports,
+            supported,
+            support_rows,
+            transfer,
             budget,
         })
     }
@@ -1154,6 +1401,9 @@ impl Reduction {
                 _ => held,
             };
         }
+        for (p, v) in self.prescribed_values.iter_mut().zip(values) {
+            *p = *v;
+        }
         if let Some(row) = self.dropped.iter().find(|r| r.broken_by(|d| values.get(d).copied().unwrap_or(0.0))) {
             return Err(Error::Invalid(format!(
                 "{} `{}` contradicts the prescribed values (the values just set hold its nodes in a way it cannot follow, for instance two tied nodes given different values)",
@@ -1176,17 +1426,30 @@ impl Reduction {
 
     /// T_pᵀ g for a vector g over every degree of freedom (the reactions of the out-of-balance
     /// forces g = f_int − f_ext), zero where nothing is prescribed; at the degrees of freedom a
-    /// symmetry plane or a frictionless or cylindrical support holds (and those it holds entirely
-    /// through couplings: a reference point coupled to its nodes, the other nodes coupled to that
-    /// point), g itself.
+    /// frictionless or cylindrical support holds (and those it holds entirely through couplings: a
+    /// reference point coupled to its nodes, the other nodes coupled to that point), g itself; and
+    /// each inclined symmetry plane row's multiplier λ_k = (T_sᵀ g)_k where the row acts, λ_k cⱼ
+    /// on its degrees of freedom (the module documentation): the plane's own reaction, not the
+    /// forces couplings and ties carry past it.
     pub fn reactions_of(&self, g: &[f64]) -> Vec<f64> {
         let mut out = vec![0.0; self.prescribed_motion.len()];
+        let mut multipliers = vec![0.0; self.support_rows.len()];
         for (dof, v) in g.iter().enumerate() {
+            for (k, c) in self.supported.row(dof) {
+                if let Some(x) = multipliers.get_mut(k) {
+                    *x += c * v;
+                }
+            }
             if self.supports.get(dof).copied().unwrap_or(false) {
                 if let Some(x) = out.get_mut(dof) {
                     *x += v;
                 }
                 continue;
+            }
+            for (t, c) in self.transfer.row(dof) {
+                if let Some(x) = out.get_mut(t) {
+                    *x += c * v;
+                }
             }
             for (p, c) in self.fixed.row(dof) {
                 if let Some(x) = out.get_mut(p) {
@@ -1194,18 +1457,34 @@ impl Reduction {
                 }
             }
         }
+        // Only scatter symmetry-row multipliers onto degrees of freedom not already accounted for
+        // by a directional support; where a directional support holds the same degree of freedom,
+        // its compensating residual g_d − Σ λ_k c_{k,d} sums with the plane's share back to g_d.
+        for (terms, lambda) in self.support_rows.iter().zip(&multipliers).filter(|(_, l)| **l != 0.0) {
+            for &(dof, c) in terms {
+                if !self.supports.get(dof).copied().unwrap_or(false)
+                    && let Some(x) = out.get_mut(dof)
+                {
+                    *x += c * lambda;
+                }
+            }
+        }
         out
     }
 
-    /// The reactions at the prescribed degrees of freedom, T_pᵀ (K u − f), and at those an
-    /// inclined symmetry plane supports ([`Reduction::reactions_of`]), over every degree of
-    /// freedom (zero elsewhere).
+    /// The reactions at the prescribed degrees of freedom, T_pᵀ (K u − f), at those a frictionless
+    /// or cylindrical support holds, and at those an inclined symmetry plane supports, its rows'
+    /// multipliers ([`Reduction::reactions_of`]), over every degree of freedom (zero elsewhere).
     pub fn reactions(&self, k: &Csr, u: &[f64], f: &[f64]) -> Vec<f64> {
         let residual: Vec<f64> = f
             .iter()
             .enumerate()
             .map(|(dof, fv)| {
-                if self.fixed.is_empty_row(dof) && !self.supports.get(dof).copied().unwrap_or(false) {
+                if self.fixed.is_empty_row(dof)
+                    && self.supported.is_empty_row(dof)
+                    && self.transfer.is_empty_row(dof)
+                    && !self.supports.get(dof).copied().unwrap_or(false)
+                {
                     return 0.0;
                 }
                 let (cols, vals) = k.row(dof);
@@ -1215,6 +1494,138 @@ impl Reduction {
             .collect();
         self.reactions_of(&residual)
     }
+
+    /// The `(equation, coefficient)` terms of `T_f` for degree of freedom `dof`.
+    pub fn free_row(&self, dof: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.free.row(dof)
+    }
+
+    /// The inner product of row `dof` of `T_f` with `q`.
+    pub fn free_dot(&self, dof: usize, q: &[f64]) -> f64 {
+        self.free.row(dof).map(|(e, c)| c * q.get(e).copied().unwrap_or(0.0)).sum()
+    }
+
+    /// The effective prescribed motion `(T_p u_p + constant_motion)[dof]` (zero when free or inactive).
+    pub fn prescribed_motion(&self, dof: usize) -> f64 {
+        self.prescribed_motion.get(dof).copied().unwrap_or(0.0)
+    }
+
+    /// Maximum memory budget in bytes from `Limits::max_factor_entries`.
+    pub fn max_bytes(&self) -> usize {
+        self.budget.max_bytes
+    }
+
+    /// Whether the finite-rotation coupling rows are installed.
+    pub fn kinematic_installed(&self) -> bool {
+        self.kinematic.is_some()
+    }
+
+    /// Give the rows of the coupled nodes `(node_dofs [ux, uy, uz], rp_dofs [ux, uy, uz, rx, ry, rz])`
+    /// the fixed pattern of a finite-rotation coupling (`row(u_k) + r_b row(θ_a) − r_a row(θ_b)`, all
+    /// three terms present whatever `r`), so that `update_kinematic_arms` only rewrites values. The
+    /// reference points' own rows must not be coupled nodes' rows. Call once; values are zero until the
+    /// first `update_kinematic_arms`.
+    pub fn install_kinematic_couplings(&mut self, couplings: &[([usize; 3], [usize; 6])]) {
+        let mut kin = Kinematic::default();
+        let mut free_rows: Vec<(usize, Vec<(usize, f64)>)> = Vec::new();
+        let mut fixed_rows: Vec<(usize, Vec<(usize, f64)>)> = Vec::new();
+        for &(node_dofs, rp) in couplings {
+            for (k, &dof) in node_dofs.iter().enumerate() {
+                let (a, b) = ((k + 1) % 3, (k + 2) % 3);
+                let sources = [rp[k], rp[3 + a], rp[3 + b]];
+                let (free_cols, free_src) = union_rows(&self.free, sources);
+                let (fixed_cols, fixed_src) = union_rows(&self.fixed, sources);
+                let free_start = kin.free_src.len();
+                kin.free_src.extend(free_src);
+                let fixed_start = kin.fixed_src.len();
+                kin.fixed_src.extend(fixed_src);
+                kin.rows.push(KinRow { dof, k, free: free_start..kin.free_src.len(), fixed: fixed_start..kin.fixed_src.len() });
+                free_rows.push((dof, free_cols.into_iter().map(|c| (c, 0.0)).collect()));
+                fixed_rows.push((dof, fixed_cols.into_iter().map(|c| (c, 0.0)).collect()));
+            }
+        }
+        free_rows.sort_by_key(|r| r.0);
+        fixed_rows.sort_by_key(|r| r.0);
+        self.free.replace_rows(&free_rows);
+        self.fixed.replace_rows(&fixed_rows);
+        let (columns, map) = self.free.transpose_with_map(self.neq());
+        self.columns = columns;
+        for row in &kin.rows {
+            let start = self.free.ptr.get(row.dof).copied().unwrap_or(0);
+            kin.free_pos.extend((0..row.free.len()).map(|i| map.get(start + i).copied().unwrap_or(0)));
+        }
+        self.kinematic = Some(kin);
+    }
+
+    /// Set the spatial lever arms `r_s = Q (X_s − X_r)` of the installed couplings, one per coupled
+    /// node in the order given to `install_kinematic_couplings`, writing `T_f`, `T_p` (and its
+    /// transpose) and the prescribed motion of the coupled rows in place.
+    pub fn update_kinematic_arms(&mut self, arms: impl Iterator<Item = [f64; 3]>) {
+        let Some(kin) = self.kinematic.take() else { return };
+        for (node, r) in arms.enumerate() {
+            for row in kin.rows.iter().skip(3 * node).take(3) {
+                let (a, b) = ((row.k + 1) % 3, (row.k + 2) % 3);
+                let blend = |s: &[f64; 3]| s[0] + r[b] * s[1] - r[a] * s[2];
+                let free_start = self.free.ptr.get(row.dof).copied().unwrap_or(0);
+                let free_src = kin.free_src.get(row.free.clone()).unwrap_or_default();
+                let free_pos = kin.free_pos.get(row.free.clone()).unwrap_or_default();
+                for (i, (src, &pos)) in free_src.iter().zip(free_pos).enumerate() {
+                    let v = blend(src);
+                    if let Some(x) = self.free.val.get_mut(free_start + i) {
+                        *x = v;
+                    }
+                    if let Some(x) = self.columns.val.get_mut(pos) {
+                        *x = v;
+                    }
+                }
+                let fixed_start = self.fixed.ptr.get(row.dof).copied().unwrap_or(0);
+                let mut motion = 0.0;
+                for (i, src) in kin.fixed_src.get(row.fixed.clone()).unwrap_or_default().iter().enumerate() {
+                    let v = blend(src);
+                    if let Some(x) = self.fixed.val.get_mut(fixed_start + i) {
+                        *x = v;
+                    }
+                    let held = self.fixed.idx.get(fixed_start + i).and_then(|p| self.prescribed_values.get(*p)).copied().unwrap_or(0.0);
+                    motion += v * held;
+                }
+                if let Some(m) = self.prescribed_motion.get_mut(row.dof) {
+                    *m = motion;
+                }
+            }
+        }
+        self.kinematic = Some(kin);
+    }
+}
+
+/// One coupled degree of freedom of the finite-rotation coupling pattern.
+#[derive(Debug, Clone)]
+struct KinRow {
+    dof: usize,
+    /// The translation direction (0..3) of `dof`.
+    k: usize,
+    /// Its entries in `Kinematic::free_src` / `free_pos`, and in `fixed_src`.
+    free: std::ops::Range<usize>,
+    fixed: std::ops::Range<usize>,
+}
+
+/// The fixed pattern of the coupled rows: per entry, the three source rows' values
+/// (`row(u_k)`, `row(θ_a)`, `row(θ_b)`) combine into `s₀ + r_b s₁ − r_a s₂`.
+#[derive(Debug, Clone, Default)]
+struct Kinematic {
+    rows: Vec<KinRow>,
+    free_src: Vec<[f64; 3]>,
+    /// Position of each free entry in the transpose `columns`.
+    free_pos: Vec<usize>,
+    fixed_src: Vec<[f64; 3]>,
+}
+
+/// The sorted union of the columns of three rows of `terms`, and each column's value in the three.
+fn union_rows(terms: &Terms, rows: [usize; 3]) -> (Vec<usize>, Vec<[f64; 3]>) {
+    let mut cols: Vec<usize> = rows.iter().flat_map(|&r| terms.row(r).map(|t| t.0)).collect();
+    cols.sort_unstable();
+    cols.dedup();
+    let values = cols.iter().map(|&c| rows.map(|r| terms.row(r).filter(|t| t.0 == c).map(|t| t.1).sum::<f64>())).collect();
+    (cols, values)
 }
 
 #[cfg(test)]
@@ -1261,6 +1672,43 @@ mod tests {
         let rows = [tie(vec![(0, 1.0), (2, -0.5), (3, -0.5)], 0), tie(vec![(1, 1.0), (0, -1.0), (2, 0.5), (3, 0.5 - 1e-7)], 1)];
         let e = reduce(&rows, &[1, 2], 1.0).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("contradicts"), "{e}");
+    }
+
+    /// Node A (dofs 0–2) on the inclined plane normal to n = (1, 1, 0)/√2, its x coupled to a point
+    /// P (dof 3, node B's x here) that nothing holds, u₀ = u₃; the plane makes u₁ = −u₀ = −u₃. With
+    /// +1 along x on A and −1 on P, at rest g = K u − f = (−1, 0, 0, 1, 0, 0): the free unknown u₃
+    /// balances (g₀ − g₁ + g₃ = 0) and nothing pushes on the plane, λ = 0 by hand, so no reaction at
+    /// all; before, A's whole residual, (−1, 0, 0), was the plane's. With F = (1, 1, 0) on A,
+    /// g = (−1, −1, 0, 0, 0, 0): the plane carries −F, λ = −√2 and λ n = (−1, −1, 0). The plane
+    /// alone (no coupling): g = (−½, −½, 0, …) is its reaction, as before. In either order of the
+    /// rows.
+    #[test]
+    fn an_inclined_plane_s_reaction_leaves_out_what_a_coupling_carries_past_it() {
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let plane = Row { terms: vec![(0, c), (1, c)], pivot: 0, value: 0.0, coupling: "slide", source: Source::Symmetry };
+        let grip = Row { terms: vec![(0, 1.0), (3, -1.0)], pivot: 0, value: 0.0, coupling: "grip", source: Source::Coupling };
+        let close = |r: &[f64], want: [f64; 6]| r.len() == 6 && r.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12);
+        for rows in [[plane.clone(), grip.clone()], [grip.clone(), plane.clone()]] {
+            let r = reduce(&rows, &[], 0.0).unwrap();
+            assert_eq!(r.neq(), 4, "dofs 2, 3, 4, 5 free");
+            assert_eq!(r.reactions_of(&[-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), vec![0.0; 6]);
+            let pushed = r.reactions_of(&[-1.0, -1.0, 0.0, 0.0, 0.0, 0.0]);
+            assert!(close(&pushed, [-1.0, -1.0, 0.0, 0.0, 0.0, 0.0]), "{pushed:?}");
+        }
+        let r = reduce(std::slice::from_ref(&plane), &[], 0.0).unwrap();
+        assert_eq!(r.neq(), 5, "dofs 1 to 5 free");
+        let alone = r.reactions_of(&[-0.5, -0.5, 0.0, 0.0, 0.0, 0.0]);
+        assert!(close(&alone, [-0.5, -0.5, 0.0, 0.0, 0.0, 0.0]), "{alone:?}");
+        // Overlapping directional support u_0 = 0 and inclined symmetry c u_0 + c u_1 = 0: with
+        // g = [0, -1, 0, ...], the plane takes (-1, -1) and the directional support supplies (+1, 0),
+        // combining to (0, -1) in either row order (and likewise when support eliminates the plane's pivot).
+        let wall = Row { terms: vec![(0, 1.0)], pivot: 0, value: 0.0, coupling: "wall", source: Source::Support };
+        for rows in [[wall.clone(), plane.clone()], [plane, wall]] {
+            let r = reduce(&rows, &[], 0.0).unwrap();
+            assert_eq!(r.neq(), 4, "dofs 2, 3, 4, 5 free");
+            let both = r.reactions_of(&[0.0, -1.0, 0.0, 0.0, 0.0, 0.0]);
+            assert!(close(&both, [0.0, -1.0, 0.0, 0.0, 0.0, 0.0]), "{both:?}");
+        }
     }
 
     fn support(terms: Vec<(usize, f64)>, pivot: usize, value: f64) -> Row<'static> {
@@ -1453,6 +1901,125 @@ mod tests {
             if let Err(e) = result {
                 assert!(e.to_string().contains("boundary condition `bore` contradicts the prescribed values"), "t = {t}: {e}");
             }
+        }
+    }
+
+    #[test]
+    fn grounded_connector_transfers_reactions_through_rigid_link_to_grounded_endpoint() {
+        let mut b = DofLayout::builder();
+        b.point(1, DofSet::STRUCTURAL); // A: dofs 0..6
+        b.point(2, DofSet::STRUCTURAL); // B: dofs 6..12
+        let layout = b.build();
+        let budget = Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 };
+
+        // A at [0, 0, 0] grounded; B at [1, 0, 0] rigid-linked to A (u_B,y - u_A,y - 1.0 * θ_A,z = 0).
+        let ground_rows: Vec<Row<'static>> = (0..6)
+            .map(|d| Row { terms: vec![(d, 1.0)], pivot: d, value: 0.0, coupling: "ground_a", source: Source::Connector { grounded: true } })
+            .collect();
+        let mut link_rows = vec![
+            Row { terms: vec![(6, 1.0), (0, -1.0)], pivot: 6, value: 0.0, coupling: "link_ab", source: Source::Connector { grounded: false } },
+            Row {
+                terms: vec![(7, 1.0), (1, -1.0), (5, -1.0)],
+                pivot: 7,
+                value: 0.0,
+                coupling: "link_ab",
+                source: Source::Connector { grounded: false },
+            },
+            Row {
+                terms: vec![(8, 1.0), (2, -1.0), (4, 1.0)],
+                pivot: 8,
+                value: 0.0,
+                coupling: "link_ab",
+                source: Source::Connector { grounded: false },
+            },
+        ];
+        for d in 3..6 {
+            link_rows.push(Row {
+                terms: vec![(6 + d, 1.0), (d, -1.0)],
+                pivot: 6 + d,
+                value: 0.0,
+                coupling: "link_ab",
+                source: Source::Connector { grounded: false },
+            });
+        }
+
+        let mut g = vec![0.0; layout.dofs()];
+        g[7] = -10.0; // +10 N Y load at B => g = Ku - f = -10 at B_uy
+
+        for (order_name, rows) in [
+            ("ground first", ground_rows.iter().cloned().chain(link_rows.iter().cloned()).collect::<Vec<_>>()),
+            ("link first", link_rows.iter().cloned().chain(ground_rows.iter().cloned()).collect::<Vec<_>>()),
+        ] {
+            let r = Reduction::new(&layout, 0..layout.dofs(), &[], &rows, |active| Ok(vec![None; active.len()]), budget).unwrap();
+            let reactions = r.reactions_of(&g);
+            assert_eq!(reactions[1], -10.0, "{order_name}: R_y at A");
+            assert_eq!(reactions[5], -10.0, "{order_name}: M_z at A");
+            assert_eq!(&reactions[6..12], &[0.0; 6], "{order_name}: free endpoint B must report zero reaction");
+        }
+
+        // Same-branch Symmetry on u_A,x + grounded connector on θ_A,z: u_B,x = u_A,x - 1.0 * θ_A,z (1 m Y offset),
+        // with +10 N X load at B (g[6] = -10) -> R_x(A) = -10 and M_z(A) = +10, zero at B.
+        let mixed_rows = [
+            Row { terms: vec![(0, 1.0)], pivot: 0, value: 0.0, coupling: "sym_ax", source: Source::Symmetry },
+            Row { terms: vec![(5, 1.0)], pivot: 5, value: 0.0, coupling: "ground_rot", source: Source::Connector { grounded: true } },
+            Row {
+                terms: vec![(6, 1.0), (0, -1.0), (5, 1.0)],
+                pivot: 6,
+                value: 0.0,
+                coupling: "link_ab",
+                source: Source::Connector { grounded: false },
+            },
+        ];
+        let r_mix = Reduction::new(&layout, 0..layout.dofs(), &[], &mixed_rows, |active| Ok(vec![None; active.len()]), budget).unwrap();
+        let mut g_mix = vec![0.0; layout.dofs()];
+        g_mix[6] = -10.0;
+        let react_mix = r_mix.reactions_of(&g_mix);
+        assert_eq!(react_mix[0], -10.0);
+        assert_eq!(react_mix[5], 10.0);
+        assert_eq!(react_mix[6], 0.0);
+    }
+
+    #[test]
+    fn grounded_planar_connector_transfers_free_plane_normal_dof_residual_through_rigid_link() {
+        let mut b = DofLayout::builder();
+        b.point(1, DofSet::STRUCTURAL); // A: dofs 0..6
+        b.point(2, DofSet::STRUCTURAL); // B: dofs 6..12
+        let layout = b.build();
+        let budget = Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 };
+
+        // Grounded Planar connector at A with normal n = [1, 1, 0] / sqrt(2):
+        // u_Ax + u_Ay = 0 (eliminates u_Ax = 0, leaves u_Ay = 1 free), plus θ_Az = 0 and θ_Ax - θ_Ay = 0.
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let planar_rows = [
+            Row { terms: vec![(0, s), (1, s)], pivot: 0, value: 0.0, coupling: "plane_a", source: Source::Connector { grounded: true } },
+            Row { terms: vec![(5, 1.0)], pivot: 5, value: 0.0, coupling: "plane_a", source: Source::Connector { grounded: true } },
+            Row { terms: vec![(3, s), (4, -s)], pivot: 3, value: 0.0, coupling: "plane_a", source: Source::Connector { grounded: true } },
+        ];
+        // Coincident rigid link A -> B: B_i - A_i = 0 for i in 0..6.
+        let link_rows: Vec<Row<'static>> = (0..6)
+            .map(|d| Row {
+                terms: vec![(6 + d, 1.0), (d, -1.0)],
+                pivot: 6 + d,
+                value: 0.0,
+                coupling: "link_ab",
+                source: Source::Connector { grounded: false },
+            })
+            .collect();
+
+        // +10 N along n at B => g = -10 * [s, s, 0] at B_x (6) and B_y (7).
+        let mut g = vec![0.0; layout.dofs()];
+        g[6] = -10.0 * s;
+        g[7] = -10.0 * s;
+
+        for (order_name, rows) in [
+            ("ground first", planar_rows.iter().cloned().chain(link_rows.iter().cloned()).collect::<Vec<_>>()),
+            ("link first", link_rows.iter().cloned().chain(planar_rows.iter().cloned()).collect::<Vec<_>>()),
+        ] {
+            let r = Reduction::new(&layout, 0..layout.dofs(), &[], &rows, |active| Ok(vec![None; active.len()]), budget).unwrap();
+            let reactions = r.reactions_of(&g);
+            assert!((reactions[0] - (-10.0 * s)).abs() < 1e-12, "{order_name}: R_x at A = {}", reactions[0]);
+            assert!((reactions[1] - (-10.0 * s)).abs() < 1e-12, "{order_name}: R_y at A = {}", reactions[1]);
+            assert_eq!(&reactions[6..12], &[0.0; 6], "{order_name}: free endpoint B must report zero reaction");
         }
     }
 

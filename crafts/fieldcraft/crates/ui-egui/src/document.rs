@@ -92,7 +92,10 @@ impl ModelApp {
             symbols: _,
             step_glyphs: _,
             // Window and host: theme, control channel, input, files, services, jobs.
-            styled: _,
+            shown_dark: _,
+            system_dark: _,
+            appearance: _,
+            pointer_held: _,
             synthetic: _,
             synthetic_mods: _,
             synthetic_drops: _,
@@ -128,8 +131,12 @@ impl ModelApp {
             integrated_titlebar: _,
             embedded: _,
             palette_text: _,
+            // A click on the ribbon's search field, opened next frame whatever the document.
+            search_opening: _,
             tree_open,
             timeline_open,
+            last_timeline_roll,
+            timeline_menu,
             selected,
             selected_seed,
             selected_mesh,
@@ -187,6 +194,8 @@ impl ModelApp {
         }
         *tree_open = TREE_OPEN.into_iter().map(str::to_string).collect();
         timeline_open.clear();
+        *last_timeline_roll = None;
+        *timeline_menu = None;
         *timeline = None;
         *mesh_rows = Default::default();
         *selected = None;
@@ -224,6 +233,7 @@ impl UiState {
             status_bar: _,
             nav_preset: _,
             reverse_zoom: _,
+            navigation: _,
             workspace: _,
             tab: _,
             // The command search is the window's.
@@ -256,11 +266,18 @@ impl Viewport {
             overlays: _,
             recheck: _,
             // A drag in progress keeps its gesture; what it turns about goes.
-            drag: _,
-            orbit_pivot,
+            drag,
+            gesture_pivot,
+            scroll_orbiting,
+            marker,
             menu_target,
         } = self;
-        *orbit_pivot = None;
+        if let Some(d) = drag {
+            d.pivot = None;
+        }
+        *gesture_pivot = None;
+        *scroll_orbiting = false;
+        *marker = None;
         *menu_target = None;
     }
 }

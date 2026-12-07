@@ -225,7 +225,10 @@ source-confirmed inference in that case; otherwise it preserves the final shape
 and reference sketches instead of rebuilding extra regions. A later fillet may
 therefore be reported behind the earlier unresolved profile.
 
-A trimmed profile region, including a revolve's, is selected by a point inside its boundary. When a
+A trimmed profile region, including a revolve's, is selected by a point inside its boundary. A
+region whose boundary is pinched where a hole touches it from inside, such as a circle tangent to a
+side of the square it lies in, is selected the same way when the target is SolidCraft 0.54 or
+newer; older targets pick the hole too, so they keep the refusal. When a
 native profile selection can't be resolved, Dutchman tries the selected curves and then the whole
 sketch, and keeps the feature only when SolidCraft's body check confirms it; the loss
 `history/profile-region-inferred` says so. Otherwise the feature stays blocked with its reason.
@@ -399,7 +402,9 @@ For anything else, don't try workarounds such as renaming the file. Tell the use
   refusal; do not invite the user to make IGES test files.
 - **SolidWorks assemblies (`.sldasm`)** convert placed parts and sub-assemblies. Keep part
   files beside the assembly, or use `project` / `search` (`--project` / `--search`). Missing
-  and unreadable occurrences are left out and reported. Resolved configuration body memberships
+  and unreadable occurrences are left out and reported. If none can be read, the stop message
+  names up to three distinct part files to find, with `...` when more are missing.
+  Resolved configuration body memberships
   select each occurrence’s geometry as separate components. Alternate states omit history with
   an explanatory note until configuration overrides are supported by the writer. Unavailable referenced configurations
   fall back to the saved active configuration with a Degraded loss per occurrence, naming
@@ -468,8 +473,8 @@ imply separate Thread support.
 
 Separate modeled Thread features keep their helical shape in the imported final geometry
 and stop editable history. When reached in the timeline, a Degraded `history/modeled-thread-retained` loss
-preserves the designation when available and explains that CADIR does not resolve hand, tolerance class or the exact
-groove profile. SolidCraft 0.45's modeled option does not recover those missing facts.
+preserves the designation when available and explains that an exact groove profile with tolerance allowances cannot be reproduced by
+the target modeled thread. Resolved hand, class and diameters alone do not establish an exact mapping.
 The designation remains in the report; no cosmetic face selection is guessed on the
 threaded final body. See [thread history](../../docs/history.md).
 
@@ -540,7 +545,7 @@ A bend without its mapped attached plate remains blocked.
   0.18.2. The default is the found CLI's version capped at the default, else the default
   (currently 0.52, because 0.53's evaluation is slow), even with CLI `--no-verify` or MCP `verify: false`.
   Dutchman targets the current SolidCraft with a rolling 14-day window (currently
-  0.43–0.54); older targets get simplified features with a named reason.
+  0.43–0.57); older targets get simplified features with a named reason.
 - `preset: "fast"` when the user wants only the shape. `history: false` (also
   `import_only: true`) removes history while keeping the preset's reference sketches and
   joints. Leave `verify` at its default.
@@ -867,8 +872,9 @@ why; body-seeded composite mirrors and unresolved planes remain unsupported.
 
 Body mirror patterns and join/cut/intersect body combines (optionally keeping the tool
 bodies) can keep editable history; their bodies must be named by earlier mapped features.
-Shells and drafts are refused, since their faces are known only on the final body, where
-the feature has already removed or tilted them; they wait on input face geometry.
+Shells and fixed-plane drafts keep editable history when their faces are faces of the
+feature's own input topology. Faces known only on the final body, where the feature has
+already removed or tilted them, are refused. Drafts need SolidCraft 0.46.1 or newer.
 Replacing a source shape with its mirror is not supported yet: SolidCraft's mirror keeps
 the original. Cosmetic threads lack a resolved standard and pitch in CADIR, so assigning
 SolidCraft's ISO metric designation would invent thread data; these stop the editable prefix.
@@ -1348,6 +1354,18 @@ usual refusal. The Degraded loss `history/body-fallback-imported` explains the
 absent input. Recover the original external design to recover the editable recipe.
 Cuts and joins cannot use this fallback.
 
+A new-body extrude that ends on a curved face Dutchman cannot rebuild for the target (a
+surface kind other than a cylinder, cone, sphere or torus, a target older than SolidCraft
+0.52, or a face it cannot pin down) is also written as its stored result: the source's
+history body for that feature, or its final body when no later feature changes it. The
+Degraded loss `history/curved-end-imported` keeps the refusal reason, and later features
+continue. Joins, cuts and extrudes with no stored result still stop there.
+
+A loft section reported as a native profile with no resolved boundary or point
+cannot supply an editable section. Keep the reported loss; do not infer a face or
+point from the final body or interpret its native identifier. Resolved terminal
+points and historical planar face boundaries have exact sketch representations.
+
 Each history row in `dutchman.convert/1` and `dutchman.inspect/1` now includes
 `output_ids` and `output_match`, linking it to features in the saved design. A split
 can have several ids; dropped or merged rows have none. Inspection returns empty ids
@@ -1466,7 +1484,7 @@ file. Markdown totals beneath the heading keep all four outcome categories,
 including zeros; CSV contains only the header and one row per file. These local
 summaries contain names and paths; review before sharing.
 
-For circuit boards, `--board-bodies standard|file` (MCP `board_bodies`) selects board models (`file`, default), filling only missing models with stand-ins per part, or Dutchman packages (`standard`). The app offers Part bodies under Advanced › Circuit boards. Check the report for a fallback note with older modules.
+For circuit boards, `--board-bodies standard|file|none` (MCP `board_bodies`) selects board models (`file`, default), filling only missing models with stand-ins per part, or Dutchman packages (`standard`). The app offers Part bodies under Advanced › Circuit boards. Check the report for a fallback note with older modules.
 
 Circuit board mask and variants: `--board-mask conformal|flat` (MCP `board_mask`) selects a solder mask that follows copper (default), or a flat sheet. Advanced › Circuit boards offers Solder mask when the module advertises it. Older modules use their default if the option is rejected.
 
@@ -1501,3 +1519,23 @@ An `assembly_step_note` is a non-fatal optional export/save note.
 On desktop result cards, **Save STEP** saves the captured attachment without API
 calls and confirms replacement in the save dialog. The desktop also keeps a
 matching STEP beside fetched bundles, preserving any existing STEP file.
+
+Review final SolidCraft opening losses even when every timeline feature succeeds.
+Warnings that imported geometry was omitted or a solid became surfaces appear as geometry
+losses at the `solidcraft` stage. A partial history can also import STEP that cadmpeg already
+reported as incomplete: a clean native decode does not establish a lossless STEP write.
+
+Alibre `.AD_PRT` and `.AD_SMP` conversion keeps embedded STEP geometry and
+reports `alibre/history.not-supported` for feature history, sketches and parameters.
+If no usable geometry can be read, export STEP from Alibre Design and convert that
+file instead. See `docs/alibre.md`.
+
+For circuit boards, we also offer `none` (app: **None (placed parts only)**) for part bodies when the installed electronics module advertises `bodies.values` containing `none` in `info --json`. This places components without 3D bodies or missing-model notes. We keep `file` as the default. Older modules receive no `--bodies none` flag; the report explains an unsupported selection. Saved settings and worker commands retain the selected mode.
+
+For board artwork, use `dutchman layers BOARD` to list the source layers, then
+repeat `--layer "SOURCE=ROLE"` on conversion. MCP accepts `layers` as an array
+of `{"source":"Mechanical 10","role":"silkscreen-top"}` objects. Sources may
+also name a purpose, for example `purpose:CourtyardTop`. We retain mappings in
+link records for sync. The desktop offers **Layers…** under **Advanced ›
+Circuit boards**. Older electronics modules require an update; Gerber and
+tscircuit do not support this mapping yet.

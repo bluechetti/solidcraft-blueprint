@@ -51,7 +51,7 @@ pub const NODE_REMOVE: CommandSpec = CommandSpec {
 pub const ELEMENT_ADD: CommandSpec = CommandSpec {
     id: "mesh.element.add",
     label: "Add Element",
-    params: r#"{"label": 1, "kind": "rod2|beam2|beam3|tri3|tri6|quad4|quad8|tet4|tet10|wedge6|pyramid5|hex8|hex20", "nodes": [labels]} — adds or replaces"#,
+    params: r#"{"label": 1, "kind": "rod2|beam2|beam3|tri3|tri6|quad4|quad8|tet4|tet10|wedge6|pyramid5|pyramid13|hex8|hex20", "nodes": [labels]} — adds or replaces"#,
     form: Some(super::forms::ELEMENT_ADD),
     kind: CommandKind::Model,
     requires: &[Requirement::Nodes],
@@ -252,7 +252,7 @@ pub fn analytic_surfaces(shape: &fieldcraft_geometry::Shape) -> Vec<Option<Analy
     shape.projection_surfaces().unwrap_or_default().into_iter().map(|f| f.map(analytic_surface)).collect()
 }
 
-fn analytic_surface(f: fieldcraft_geometry::FaceSurface) -> AnalyticSurface {
+pub(crate) fn analytic_surface(f: fieldcraft_geometry::FaceSurface) -> AnalyticSurface {
     use fieldcraft_geometry::FaceSurface as F;
     match f {
         F::Plane { normal, point } => AnalyticSurface::Plane { normal, point },
@@ -324,6 +324,7 @@ pub(super) fn mesh_body(
         // The mesh depends on the geometry only, not on the order the kernel lists it in.
         let soup = CanonicalSoup::new(&input.mesh.positions, &input.mesh.triangles, &input.mesh.tri_face)?;
         let surface = BoundarySurface::new(&soup.positions, &soup.triangles, &soup.tri_face, &surface_options(p, &input.mesh)?)
+            .map_err(|e| super::hex::surface_body(&input, e, !several))
             .map_err(tet_boundary_error)?
             .smooth_inside(&smooth_faces(&soup.analytic(&analytic)));
         fieldcraft_model::progress::stage(&format!("{}: Delaunay", input.name), None, "");
@@ -1903,6 +1904,7 @@ mod tests {
                 diagonal: 3f64.sqrt(),
                 seeds: Vec::new(),
                 pieces: Vec::new(),
+                sheet: 0,
             };
             let error = super::mesh_body(None, &params, input, &CdtOptions::default(), &options, quality, false)
                 .err()

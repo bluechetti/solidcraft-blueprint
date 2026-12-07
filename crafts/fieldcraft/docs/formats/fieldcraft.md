@@ -1,4 +1,4 @@
-# The `.fieldcraft` file (format `fieldcraft/5`)
+# The `.fieldcraft` file (format `fieldcraft/6`)
 
 A `.fieldcraft` file holds one model: its definition, its mesh, the geometry it is built on, the
 commands that built it and, unless a save leaves them out, its solved results. It is written and read by `fieldcraft-io` (`write`, `read`; bytes in,
@@ -12,7 +12,7 @@ uncompressed (so any unzip tool reads them: `unzip -p bracket.fieldcraft model.j
 
 | Part | Content |
 |---|---|
-| `fieldcraft.json` | Manifest: `format` (`"fieldcraft/5"`, [Versions](#versions-and-migration)), `generator` (`"FieldCraft 0.7.0"`), `geometry`, `view` (left out when empty), `run` (left out when empty), and `parts`: the byte size and SHA-256 of each other part. |
+| `fieldcraft.json` | Manifest: `format` (`"fieldcraft/6"`, [Versions](#versions-and-migration)), `generator` (`"FieldCraft 0.7.0"`), `geometry`, `view` (left out when empty), `run` (left out when empty), and `parts`: the byte size and SHA-256 of each other part. |
 | `model.json` | The model definition, every quantity in SI (docs/units.md): its display units (`display_units`, left out when the model has none of its own), sets, materials, sections, reference points, couplings, boundary conditions, loads, named time amplitudes (`amplitudes`, with the `load_amplitudes` and `boundary_condition_amplitudes` maps that attach them by name; all left out when empty, so a model without amplitudes is unchanged), steps, datum planes, axes and points, and the partitions that cut the geometry (in order; applied again when the design is opened). Pretty-printed JSON with a fixed key order (maps sorted by name), so a change shows as a line diff. Its form is the model's own JSON form, which commands take as parameters. |
 | `mesh.bin` | Nodes, elements and geometry tags, binary (below). |
 | `journal.json` | The commands that built the model, `{"units": system, "commands": [{"command": id, "params": {...}}, ...]}`, one command per line, as they were typed: `units` names the display system their bare numbers are in (a number typed in another system carries its unit, `{"value", "unit"}`); a migrated journal also names `model_units`, the system its model-level numbers were in. It is a script `fieldcraft-cli run` replays (a plain list of commands is a script in the session's units). |
@@ -141,7 +141,7 @@ tagged nodes × { u32 node, u32 tag }
 ```
 
 Element kind codes: 1 rod2, 2 beam2, 3 tri3, 4 tri6, 5 quad4, 6 quad8, 7 tet4, 8 tet10, 9 wedge6,
-10 hex8, 11 hex20, 12 rod3, 13 pyramid5, 14 beam3. Node order is the model's (Abaqus/VTK). A tag indexes the entity list, which
+10 hex8, 11 hex20, 12 rod3, 13 pyramid5, 14 beam3, 15 pyramid13. Node order is the model's (Abaqus/VTK). A tag indexes the entity list, which
 lists each geometry entity once. Coordinates keep every bit (signed zero included).
 
 ## `results.bin`
@@ -151,12 +151,12 @@ results without solving again (`results.contour`, `results.frame`, `results.slic
 `results.streamlines`, `solve.probe` and the rest work at once). Little-endian:
 
 ```
-"MCRSLT08"                     magic (the results encoding's version is 08)
+"MCRSLT14"                     magic (the results encoding's version is 14)
 u32 steps
 steps × { u64 length, step name (UTF-8),
           32 bytes: SHA-256 of the definition it was solved from,
           u8 kind (0 static, 1 frequency or buckling, 2 heat transfer, 3 explicit dynamic, 4 fluid,
-                   5 cavity),
+                   5 cavity, 6 harmonic, 7 magnetostatic),
           u64 length, the result }                                     names ascending
 ```
 
@@ -164,17 +164,18 @@ Kind 1 holds a frequency step's result with a last field, `buckling`, that is em
 frequency step and holds what the eigenproblem found (negative load factors, shift) for a buckling
 step, whose modes' eigenvalues are load factors. In memory they are two result types, a frequency
 result and a buckling result: reading splits kind 1 by that field, so a file written before the
-buckling result had a type of its own opens its buckling steps as buckling results, and a file
-written now keeps the layout older versions read (the version in the magic did not change).
+buckling result had a type of its own opens its buckling steps as buckling results.
 
 The result is the solver's own, every number in SI and every bit kept: a static step's
 displacements, rotations, reactions, nodal, element and integration point stresses, shell and
 beam forces, reference points, contacts, and a nonlinear step's increments with a frame per
 converged increment (its displacements, reactions, nodal stresses and contact states); a
 frequency or buckling step's modes; a heat transfer step's temperature frames, fluxes and heat
-flows; an explicit step's field frames, histories, energies, contacts and
+flows; a harmonic step's node labels, reference points and a frame per frequency (its frequency,
+the real and imaginary parts of the displacements, of the rotations at nodes that have them and of
+the reference points' motions), with its statistics and warnings; a magnetostatic step's node labels, nodal magnetic potential and element flux density; an explicit step's field frames, histories, energies, contacts and
 eroded elements; a fluid step's lattice (origin, spacing and cells), its cell fields per frame
-(velocity, pressure, temperature, and a density where the result carries one), wall forces, heat and fan and porous zone histories, run
+(velocity, pressure, temperature, and a density where the result carries one), wall forces, heat and fan, porous zone and actuator disk histories, run
 statistics and steady-state monitors. It is written in a compact binary encoding
 (`fieldcraft_io::codec`): fixed-width numbers, a `u64` count before a list or text, one byte before
 an optional value and before each field of a structure, a `u32` before a variant. The encoding
@@ -187,9 +188,18 @@ model's material is edited later. Version 04 adds these fields; earlier results 
 without results and keep the model definition. Version 06 adds a fluid frame's per-cell density
 (results read from a compressible solver; empty otherwise). Version 07 adds the three-node beam
 (element kind beam3, after hex20) and gives a beam's section forces the axes at each of its two ends. Version 08 gives each nonlinear frame the reference points' motion and reaction (generalized
-plane strain sections).
+plane strain sections). Version 09 marks a fluid zone history as an actuator disk (a flag after the fan's).
 A file with an earlier results encoding
 opens without its results: solve again.
+
+Version 10 adds kind 6, a harmonic step's result, and version 11 kind 7, a magnetostatic step's
+result. Version 12 adds the pyramid13 element kind. Each of these three encodes the kinds before it
+as its predecessor does, so a version 11 part is read as a version 12 one: its results open,
+current or stale as usual, with no warning. Versions 10 and before open without their results. A
+version 11 reader opens a version 12 file's results part as it does any encoding it does not know,
+without its results, and a newer encoding's warning says it is newer; a model that holds a
+`harmonic` or `magnetostatic` step needs a reader that knows that step type, whatever its results
+encoding.
 
 The definition hash is the SHA-256 of what solving the step reads (the mesh, the definitions the
 step uses and the step itself, as their JSON) and of the hashes of the geometry files the model is
@@ -263,7 +273,8 @@ format.
 | `fieldcraft/2` | FieldCraft after 0.7.0 | versioning and migration; the parts hold the same as format 1 |
 | `fieldcraft/3` | FieldCraft after 0.7.0 | SI storage (#579): `model.json` in SI with `display_units` in place of `units`, `mesh.bin` `MCMESH02` (coordinates in metres), the journal with a header naming its units. Step 2 → 3 scales by the file's declared `units` (`unspecified` as mm-t-s-N-MPa) with its own frozen field map and MCMESH01 codec; the journal's numbers are kept as typed. Before its first release it also gained optional parts and fields, each absent in a file without it (so every format 3 file written before them reads as it did): `results.bin` (#644), saved views (#645) and renders (#646) in `view`, embedded geometry parts (#647), `run` in the manifest (#648), and shear-dependent fluid viscosity in a material's `fluid` (`power_law`, `carreau_yasuda`, `cross`, `cross_wlf`, #156). |
 | `fieldcraft/4` | FieldCraft after 0.8.1 | an imported mesh's optional `unit` (#1049): the length unit a unitless mesh file (STL, OBJ, PLY) was read in. A format 3 file has none, which means millimetres, so step 3 → 4 changes only the tag. Format 3 was released (0.8.0), so the field comes with a new format: FieldCraft 0.8 refuses a file that may carry it with its "update FieldCraft" message rather than an unknown-field error. |
-| `fieldcraft/5` | FieldCraft with VTU result import | Optional imported frames in `external.bin` and display settings in `external_view`. Format 4 projects open with no imported frames. Step 4 → 5 changes only the tag. All new saves use format 5. Older readers report the required format and ask the user to update. |
+| `fieldcraft/5` | FieldCraft with VTU result import | Optional imported frames in `external.bin` and display settings in `external_view`. Format 4 projects open with no imported frames. Step 4 → 5 changes only the tag. Before its first release it also gained three `Load` variants in `model.json` (#981): `hydrostatic_pressure`, `bearing_load` and `remote_load`, each absent in a file without it (so every format 5 file written before them reads as it did). |
+| `fieldcraft/6` | FieldCraft with assembly instances | Optional assembly `instances` metadata on `model.json` (`PartInstance` placements, parent hierarchy, mapped body names, visibility and suppression). Format 5 projects open with empty `instances`. Step 5 → 6 changes only the tag. All new saves use format 6. Older readers report the required format and ask the user to update. |
 
 The optional parts of format 3 were added before its first release. Earlier format 3
 projects open with the same content they had when saved.

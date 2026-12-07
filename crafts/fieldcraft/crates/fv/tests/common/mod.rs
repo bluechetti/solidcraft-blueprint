@@ -4,7 +4,7 @@
 
 use fieldcraft_fv::Limits;
 use fieldcraft_fv::mesh::{Mesh, Periodic};
-use fieldcraft_fv::step::Fluid;
+use fieldcraft_fv::step::{Fluid, Solver};
 use fieldcraft_mesh::block::{Block, block};
 use fieldcraft_model::ElementKind;
 
@@ -70,8 +70,9 @@ pub fn box_mesh(kind: ElementKind, size: [f64; 3], cells: [usize; 3], wrap: Wrap
 }
 
 /// Largest absolute value.
+/// The largest |v|; NaN when any v is NaN (`f64::max` would drop it and hide a failed run).
 pub fn max_abs(v: impl IntoIterator<Item = f64>) -> f64 {
-    v.into_iter().fold(0.0, |a, x| a.max(x.abs()))
+    v.into_iter().fold(0.0, |a, x| if a.is_nan() || x.is_nan() { f64::NAN } else { a.max(x.abs()) })
 }
 
 /// Observed order from errors at spacings h and h/2.
@@ -82,4 +83,18 @@ pub fn order(coarse: f64, fine: f64) -> f64 {
 /// Unit reference density, no body force, and the lattice collision's bulk viscosity ν_b = 2ν/3.
 pub fn fluid(sound_speed: f64, viscosity: f64) -> Fluid {
     Fluid { density: 1.0, sound_speed, viscosity, bulk_viscosity: 2.0 * viscosity / 3.0, body_force: [0.0; 3] }
+}
+
+/// The largest |ρ − 1| over each of `windows` consecutive windows of `steps` steps. Later windows are compared with
+/// each other: the first holds the initial modes' transient, later ones only what the scheme keeps or grows.
+pub fn window_peaks(s: &mut Solver, steps: usize, windows: usize) -> Vec<f64> {
+    let amplitude = |s: &Solver| max_abs(s.state().density.iter().map(|r| r - 1.0));
+    let mut peaks = vec![0.0f64; windows];
+    for (w, peak) in peaks.iter_mut().enumerate() {
+        for step in 0..steps {
+            s.step().unwrap_or_else(|e| panic!("step {} failed: {e}", w * steps + step + 1));
+            *peak = peak.max(amplitude(s));
+        }
+    }
+    peaks
 }

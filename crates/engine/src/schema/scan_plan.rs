@@ -34,6 +34,12 @@ pub struct ScanPlanParams {
     /// copy (the part as scanned) | none (not said).
     #[serde(default)]
     pub purpose: Option<String>,
+    /// The kind of model wanted, which Scan to CAD builds when it is not told: editable (features
+    /// to edit, whatever they hold of the scan) | exact (the closest copy: a wrap, unless the
+    /// features hold as much) | best (not said: the features where they hold the scan as the
+    /// plan asks, else whichever holds more).
+    #[serde(default)]
+    pub want: Option<String>,
     /// True takes the plan away (the tolerance stays). Alone.
     #[serde(default)]
     pub reset: Option<bool>,
@@ -77,10 +83,15 @@ pub struct ScanPlanResult {
     pub target: f64,
     /// The scan's tolerance in mm.
     pub tolerance: f64,
+    /// Where it comes from: kept | from_noise | default (see `scan.tolerance`).
+    pub tolerance_source: String,
     pub regions: Vec<ScanPlanRegionView>,
     /// What the model is for (replacement or copy), when said.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
+    /// The kind of model wanted (editable or exact), when said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub want: Option<String>,
     /// Whether this call changed the design.
     pub changed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -143,12 +154,16 @@ pub struct ScanVerdictParams {
     /// The model (a solid or surface body). Default: as Scan Deviation picks it.
     #[serde(default)]
     pub model: Option<String>,
+    /// Judge once at this tolerance (a length above 0) in place of the scan's. The scan's own is
+    /// not changed; the reply's `tolerance_source` is then `given` and `scan_tolerance` the scan's.
+    #[serde(default)]
+    pub tolerance: Option<LengthExpr>,
 }
 
 /// One reason the model is not done (or a note: no_plan, unseen).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ScanVerdictIssue {
-    /// out_of_tolerance | not_on_the_scan | region_open | feature_failed | rolled_back | no_plan | unseen.
+    /// out_of_tolerance | not_on_the_scan | region_open | feature_failed | rolled_back | no_plan | unseen | unchecked.
     pub code: String,
     pub detail: String,
 }
@@ -182,11 +197,22 @@ pub struct ScanVerdictResult {
     pub model: String,
     pub planned: bool,
     pub target: f64,
+    /// The tolerance judged at, in mm.
     pub tolerance: f64,
+    /// Where it comes from: kept (set for the scan) | from_noise (three times the scan's noise) |
+    /// default (0.1 mm) | given (to this call).
+    pub tolerance_source: String,
+    /// The scan's own tolerance in mm, when another was given to judge at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_tolerance: Option<f64>,
     /// The share of the scan's surface within the tolerance of the model.
     pub scan_within: f64,
     /// The share of the model's surface with the scan within the tolerance of it.
     pub model_within: f64,
+    /// The share of the model's surface past the scan's open rim, left out of `model_within`:
+    /// the scan cannot check it. Absent when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_unchecked: Option<f64>,
     pub issues: Vec<ScanVerdictIssue>,
     pub places: Vec<ScanVerdictPlace>,
     pub next: Vec<ScanVerdictStep>,
@@ -202,12 +228,12 @@ mod tests {
 
     #[test]
     fn scan_plan_commands_take_these_keys() {
-        assert_keys(input_schema_for::<ScanPlanParams>(), &["body", "process", "purpose", "reset", "scan", "target", "tolerance"]);
+        assert_keys(input_schema_for::<ScanPlanParams>(), &["body", "process", "purpose", "reset", "scan", "target", "tolerance", "want"]);
         assert_keys(
             input_schema_for::<ScanPlanRegionParams>(),
             &["at", "body", "feature", "hold", "hold_at", "name", "reason", "role", "scan", "selected", "state"],
         );
-        assert_keys(input_schema_for::<ScanVerdictParams>(), &["body", "model", "scan"]);
+        assert_keys(input_schema_for::<ScanVerdictParams>(), &["body", "model", "scan", "tolerance"]);
     }
 }
 

@@ -86,6 +86,7 @@ pub(super) fn download_with(
         if !allowed_url(&url) {
             return Err("The update download host is not allowed. Open the release page.".into());
         }
+        dutchman_core::activity::request(&url, "download an update");
         let response = match agent
             .get(&url)
             .set(
@@ -457,7 +458,7 @@ pub(super) fn restart(install: &Install) -> Result<(), String> {
         installed.join("dutchman-gui.exe").into_os_string(),
     ]);
     spec.detached = true;
-    spec.command().spawn().map(|_| ()).map_err(|e| {
+    dutchman_core::activity::launch(&mut spec.command(), super::RESTART).map_err(|e| {
         format!("Could not restart Dutchman: {e}. Close it and open the updated copy.")
     })
 }

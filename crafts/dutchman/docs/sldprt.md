@@ -81,6 +81,7 @@ SolidWorks set:
 | Extrudes | Most map. One whose start is offset from its sketch plane replays out of place, and one whose sketch forms no closed profile has nothing to extrude: both keep the original shape and say why. A profile that arrives unresolved reports "unresolved profiles are not mapped yet"; one with no earlier sketch reports "its feature profile has no earlier active resolved planar sketch mapping; this is not supported yet". | [#788](https://github.com/dutchman-cad/dutchman/issues/788) |
 | Revolves | "its revolve profile is not resolved" (or its axis). | [#787](https://github.com/dutchman-cad/dutchman/issues/787) |
 | Holes | "its face is not resolved". | [#868](https://github.com/dutchman-cad/dutchman/issues/868) |
+| Sketch blocks | A definition without a resolved sketch binding reports that cadmpeg must supply the block geometry. An instance without its definition or placement reports the missing field. Blocks with complete data remain not supported yet. | cadmpeg / Dutchman |
 | Patterns and mirrors | "it patterns nothing", or "cadmpeg does not decode what it repeats or how yet". | [#789](https://github.com/dutchman-cad/dutchman/issues/789) |
 | Fillets and chamfers | "its generated edge identity has no resolved source geometry, which is not supported yet"; variable fillets also need a proven chain direction (below). | [#869](https://github.com/dutchman-cad/dutchman/issues/869) |
 | Shells | "an unresolved face reference". | [#870](https://github.com/dutchman-cad/dutchman/issues/870) |
@@ -89,6 +90,13 @@ SolidWorks set:
 | Helices and spirals | A constant helix maps to a coil; "conical and spiral helical sweeps are not supported yet". | [#908](https://github.com/dutchman-cad/dutchman/issues/908) |
 | Sheet metal | Sheet-Metal, Corner Relief and Hem arrive untyped: "native is not mapped yet". | [#873](https://github.com/dutchman-cad/dutchman/issues/873) |
 | Other untyped features (for example `EquationDrivenCurve`) | "native is not mapped yet". | cadmpeg |
+
+A pattern can arrive with decoded directions and instance counts but no seed operands
+(the features or bodies to repeat). In that case, "it patterns nothing" means the CADIR
+seed list is empty; the message explicitly says that cadmpeg supplied no seed features or
+bodies. It does not establish that the source design repeats nothing. The decoder
+needs to resolve those operands before Dutchman can rebuild the pattern. Dutchman keeps the
+original shape and does not substitute the preceding feature as a seed.
 
 Each needs the decoder to supply the missing reference, profile or feature type first; Dutchman
 never selects a nearby sketch, infers contours from final faces, or picks edges and faces by
@@ -113,7 +121,9 @@ through the shared assembly file finder. Absolute Windows paths are matched by f
 case-insensitively, beside the assembly first, then through the project and `--search` folders.
 When none of the assembly's part files can be found or read, and the assembly holds no bodies
 of its own, conversion stops with "none of the assembly's parts could be found or read", naming
-the first part files it looked for. "Beside the assembly" also holds for a bare file name such as
+up to three distinct part file names it looked for, followed by `...` when more are missing.
+Repeated placements of one missing file use one name in that summary. "Beside the assembly"
+also holds for a bare file name such as
 `dutchman convert A01a.SLDASM` run in the assembly's own folder.
 See [finding part files](inventor.md#finding-the-part-files) for the shared search rules.
 
@@ -204,3 +214,27 @@ curve, or duplicate segment does not authorize adding a closing edge. If SolidCr
 no closed profile, or replay differs from the source's position, Dutchman retains the
 original geometry and reports that refusal. The sketch binding does not override these
 checks.
+
+On SolidCraft 0.52 and newer, a through-all cut can also follow a single earlier
+new-body extrude without a decoded body name, provided only sketches intervene.
+Multiple unnamed producers, intervening body operations, and stored result bodies
+that do not resolve to one body retain the named
+`history/through-all-body-unresolved` loss. A face-profile extrude starting from
+the same historical input face with zero offset uses its proven profile plane;
+the existing boundary and outward-normal replay checks still apply. Other
+face-profile object starts and ends retain `history/face-extrude-object`. Older
+targets retain both previous refusals and the original geometry.
+
+Through-next extrudes can use a planar face from the feature's stored input
+geometry on SolidCraft 0.52 or newer. The current search accepts 2 to 64 input
+faces with resolvable planar boundaries and a convex straight-edged end face.
+A conservative enclosure of the sketch's stored lines, arcs, circles, and ellipses
+must reach that face without meeting another input face earlier, including in the
+profile's interior. Ambiguous or overlapping bounds keep the original geometry.
+
+Replay must match every stored input face to a distinct face before the feature
+and account for all faces there. A separate replay must also match the stored
+source result before the feature is kept editable. Missing or incomplete input
+geometry, unsupported curve bounds, and unverified results keep the original
+geometry. Final geometry alone cannot identify the next face in an earlier
+feature's input.

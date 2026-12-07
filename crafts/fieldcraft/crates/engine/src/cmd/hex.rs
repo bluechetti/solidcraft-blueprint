@@ -23,10 +23,10 @@ pub const HEX_GENERATE: CommandSpec = CommandSpec {
 };
 
 /// Bodies at most a command meshes.
-const MAX_BODIES: usize = 1000;
+pub(super) const MAX_BODIES: usize = 1000;
 /// Smallest element size and chordal tolerance, relative to the bounding-box diagonal.
 const MIN_RELATIVE_SIZE: f64 = 1e-4;
-const MIN_RELATIVE_TOLERANCE: f64 = 1e-5;
+pub(super) const MIN_RELATIVE_TOLERANCE: f64 = 1e-5;
 /// Default element size and chordal tolerance, relative to the bounding-box diagonal.
 const DEFAULT_RELATIVE_SIZE: f64 = 1.0 / 25.0;
 pub(super) const DEFAULT_RELATIVE_TOLERANCE: f64 = 1e-3; // unit-factors: relative to the bounding-box diagonal
@@ -44,6 +44,10 @@ pub(super) struct Input {
     /// Per triangle of `mesh`, the B-rep face it lies on: its piece of a merged face (empty for
     /// a surface that is not a body's).
     pub(super) pieces: Vec<u32>,
+    /// For a surface body (B-rep edges that bound one face only, and no volume: a sheet, open by
+    /// design), its edges of one face; 0 for a solid. A closed face's seam also bounds one face,
+    /// so the volume tells a solid with seams from a sheet.
+    pub(super) sheet: usize,
 }
 
 /// The boundary surface a structured hex mesher takes for body `b`: its tessellation welded as
@@ -51,7 +55,7 @@ pub(super) struct Input {
 /// with one face, along which a closed face (a whole cylinder or torus) meets itself, bound it
 /// on both sides as the meshers need.
 pub(super) fn hex_surface(options: &SurfaceOptions, b: &Input) -> fieldcraft_mesh::Result<BoundarySurface> {
-    let surface = BoundarySurface::new(&b.mesh.positions, &b.mesh.triangles, &b.mesh.tri_face, options)?;
+    let surface = BoundarySurface::new(&b.mesh.positions, &b.mesh.triangles, &b.mesh.tri_face, options).map_err(|e| surface_body(b, e, false))?;
     surface.with_seams(&b.mesh.seams(), options.weld_distance.max(options.weld_tolerance * b.diagonal))
 }
 
@@ -93,7 +97,42 @@ pub(super) fn shape_input(shape: &Shape, tolerance: Option<f64>) -> Result<Input
     let surfaces = shape.face_surfaces()?.into_iter().map(|f| f.map(analytic)).collect();
     let face_names = shape.faces().iter().map(|f| f.name.clone()).collect();
     let (mesh, pieces) = shape.tessellate_pieces(tol)?;
-    Ok(Input { name: shape.name.clone(), mesh, surfaces, face_names, diagonal: diag, seeds: Vec::new(), pieces })
+    let one_face = mesh.edge_faces.iter().filter(|f| f.len() == 1).count();
+    let sheet = if one_face == 0 || encloses_volume(shape, tol) { 0 } else { one_face };
+    Ok(Input { name: shape.name.clone(), mesh, surfaces, face_names, diagonal: diag, seeds: Vec::new(), pieces, sheet })
+}
+
+/// Whether `shape` encloses a volume: its mean thickness (twice its volume over its area, a
+/// closed plate's thickness) exceeds `tolerance`, the chordal tolerance, which cannot tell a
+/// thinner body from a sheet. A closed face's seam also bounds one face, so this tells a solid
+/// with seams from a sheet.
+fn encloses_volume(shape: &Shape, tolerance: f64) -> bool {
+    shape.measure().is_ok_and(|m| 2.0 * m.volume.abs() > tolerance * m.area)
+}
+
+/// Whether `shape` is a surface body ([`Input::sheet`]): no volume (asked first, so a solid is
+/// never tessellated here), and B-rep edges that bound one face at the default tolerance.
+pub(super) fn is_surface_body(shape: &Shape) -> bool {
+    let Ok(diag) = shape.size() else { return false };
+    !encloses_volume(shape, DEFAULT_RELATIVE_TOLERANCE * diag)
+        && shape.tessellate(DEFAULT_RELATIVE_TOLERANCE * diag).is_ok_and(|m| m.edge_faces.iter().any(|f| f.len() == 1))
+}
+
+/// `error` from preparing body `b`'s boundary surface, said as what it is when the body is a
+/// surface body ([`Input::sheet`]: open by design, a midsurface model) and the surface is open:
+/// no volume mesher can fill it, and welding cannot close it. `named` puts the body's name in the
+/// message (for a caller that does not add it).
+pub(super) fn surface_body(b: &Input, error: fieldcraft_mesh::Error, named: bool) -> fieldcraft_mesh::Error {
+    use fieldcraft_mesh::surface::Defect;
+    let free = b.sheet;
+    let open = matches!(&error, fieldcraft_mesh::Error::Surface(d) if d.listed.iter().any(|x| matches!(x, Defect::OpenEdge { .. })));
+    if free == 0 || !open {
+        return error;
+    }
+    let who = if named { format!("body `{}`", b.name) } else { "the body".to_string() };
+    fieldcraft_mesh::Error::Unsupported(format!(
+        "{who} is a surface body ({free} of its edges bound one face only: it is open and encloses no volume), and tet and hex meshes fill a closed solid. Mesh its faces with shell elements (mesh.shell), or thicken it in SolidCraft for a solid mesh"
+    ))
 }
 
 /// The refusal of an imported surface: triangles without a B-rep, never volume-meshed (#1049).

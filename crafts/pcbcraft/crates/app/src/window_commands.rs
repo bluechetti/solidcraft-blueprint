@@ -374,7 +374,7 @@ mod live {
                                 "required": ["net_ties", "jumper_groups"]
                             }
                         }],
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -683,6 +683,46 @@ mod live {
             id: "app.library_delete_part",
             title: "Delete Library Part",
             summary: "Prepare deletion of all revisions of a selected generic/orderable part in a writable folder. Inspect the token, then explicitly confirm; project pins and drawing dependencies are retained.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "phase",
+                    summary: "Prepare, confirm the reviewed token, or cancel without deleting",
+                    required: false,
+                    kind: Kind::Choice(&["prepare", "confirm", "cancel"]),
+                },
+                Param {
+                    name: "token",
+                    summary: "Exact confirmation token from inspect_editor.library_item_deletion",
+                    required: false,
+                    kind: Kind::Query,
+                },
+            ],
+        },
+        WindowCommand {
+            id: "app.library_delete_symbol",
+            title: "Delete Library Symbol",
+            summary: "Prepare deletion of all revisions of a selected symbol in a writable folder. Parts in loaded libraries that use it block deletion; libraries that are not loaded cannot be checked. Inspect the token, then explicitly confirm; project pins, parts and footprints are retained.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "phase",
+                    summary: "Prepare, confirm the reviewed token, or cancel without deleting",
+                    required: false,
+                    kind: Kind::Choice(&["prepare", "confirm", "cancel"]),
+                },
+                Param {
+                    name: "token",
+                    summary: "Exact confirmation token from inspect_editor.library_item_deletion",
+                    required: false,
+                    kind: Kind::Query,
+                },
+            ],
+        },
+        WindowCommand {
+            id: "app.library_delete_footprint",
+            title: "Delete Library Footprint",
+            summary: "Prepare deletion of all revisions of a selected footprint in a writable folder. Parts in loaded libraries whose packages use it block deletion; libraries that are not loaded cannot be checked. Inspect the token, then explicitly confirm; project pins, parts, symbols and library-relative assets are retained.",
             params: &[
                 VIEW,
                 Param {
@@ -1301,6 +1341,28 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.locate_track",
+            title: "Locate Straight Track",
+            summary: "Center and select one editable straight track on the addressed PCB Layout pane. Copies a track ID from inspection or an analysis result; does not verify the analysis or edit the project.",
+            params: &[
+                VIEW,
+                Param { name: "board", summary: "Physical board UUID from the pane or report", required: true, kind: Kind::Object },
+                Param { name: "track", summary: "Exact straight-track UUID", required: true, kind: Kind::Object },
+                Param {
+                    name: "expected_revision",
+                    summary: "Revision of the current track or analysis result",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+                Param {
+                    name: "history_root_revision",
+                    summary: "Current editor project opening from inspect_editor",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+            ],
+        },
+        WindowCommand {
             id: "view.highlight_net",
             title: "Highlight Net",
             summary: "Highlight a net across schematic and PCB views, or clear it. Uses a source in the addressed pane and the current project opening and revision. The action follows the existing Follow selection preference, preserving zoom, focus and history.",
@@ -1526,6 +1588,17 @@ mod live {
             }],
         },
         WindowCommand {
+            id: "file.open_example",
+            title: "Open Example",
+            summary: "Open a fresh, unsaved copy of a bundled example project in place of the current project, as Home's Example projects cards do. The copy has no location: file.save is refused until file.save_as gives it one, and the bundled example is never changed. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
+            params: &[Param {
+                name: "example",
+                summary: "The example's stable ID: sensor-node or dual-led",
+                required: true,
+                kind: Kind::Choice(crate::example_projects::IDS),
+            }],
+        },
+        WindowCommand {
             id: "file.import_kicad",
             title: "Import KiCad Project",
             summary: "Import a KiCad project with its companions, a schematic hierarchy, or a standalone board into a new unsaved project. Refuses to replace unsaved changes. Track the background result using file.operation.id and file.last in inspect_editor.",
@@ -1739,14 +1812,19 @@ mod live {
     /// take. Parked views of a collapsed split are not listed; they return when it reopens.
     /// Report inline text editing, dialogs and file operations that can hold live commands.
     pub(crate) fn inspect_editor(app: &PcbApp) -> Value {
-        inspect_editor_with_remap(app, None, !matches!(app.dialog, Dialog::None))
+        inspect_editor_with_remap(app, None)
     }
 
-    /// Use the normal reply emitter with a proposed capture/dialog state, or current capture
-    /// when none is supplied. Preview preserves the other inspected fields; Apply can edit them.
-    /// `dialog` names the open dialog (kind, title, window, dismiss target) and is null when
-    /// `dialog_open` is false or no dialog is open yet.
-    pub(crate) fn inspect_editor_with_remap(app: &PcbApp, pin_remap: Option<Value>, dialog_open: bool) -> Value {
+    /// Include the prospective review and dialog in the same inspection the editor will return
+    /// after publishing a pin remap preview for the given library document. Without a preview,
+    /// report the current state.
+    pub(crate) fn inspect_editor_with_remap(app: &PcbApp, pin_remap: Option<(u64, Value)>) -> Value {
+        let dialog_open = pin_remap.is_some() || !matches!(app.dialog, Dialog::None);
+        #[cfg(not(target_arch = "wasm32"))]
+        let dialog = match &pin_remap {
+            Some((document, _)) => Some(app.pin_remap_dialog_report(*document)),
+            None => app.dialog_report(),
+        };
         let windows: Vec<Value> = app
             .views
             .hosts
@@ -1827,6 +1905,12 @@ mod live {
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
+                if view.workspace == Workspace::Board && !view.auxiliary() {
+                    entry["board"]["target"] = json!(view.board.target);
+                    entry["board"]["selected_straight_track"] = json!(view.board.target
+                        .and_then(|target| app.session.project()?.board_view(target))
+                        .and_then(|board| crate::board_clipboard::selected_straight_track(view, board)));
+                }
                 entry["highlighted_net"] = view.target().and_then(|target| {
                     app.views.net_probe_for(id, &app.session).map(|probe| probe.inspect(id, target))
                 }).unwrap_or(Value::Null);
@@ -1845,7 +1929,7 @@ mod live {
             "workspace": app.workspace_key(),
             "message": app.message,
             "windows": windows,
-            "library_editors":pin_remap.map_or_else(|| app.library_editors.inspect(), |review| app.library_editors.inspect_with_remap(review)),
+            "library_editors":pin_remap.map_or_else(|| app.library_editors.inspect(), |(_, review)| app.library_editors.inspect_with_remap(review)),
             "library_destinations":app.inspect_library_destinations(),
             "library_item_deletion":app.inspect_library_item_deletion(),
             "part_dependency_updates":app.part_updates,
@@ -1858,11 +1942,10 @@ mod live {
             "library_preferences": app.library_preferences,
         });
         // Added outside the literal above, which is near serde_json's macro recursion limit.
-        // A proposed open dialog with no dialog in the app (pin remap preview) reports null.
         // The dialog report is desktop-only, like live control; the browser build reports null.
         #[cfg(not(target_arch = "wasm32"))]
         {
-            inspection["dialog"] = if dialog_open { app.dialog_report().map_or(Value::Null, |report| report.to_json()) } else { Value::Null };
+            inspection["dialog"] = dialog.map_or(Value::Null, |report| report.to_json());
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1984,7 +2067,15 @@ mod live {
                 self.bind_editor_host(self.views.main);
                 return result;
             }
-            if matches!(id, "app.library_source" | "app.library_browse" | "app.library_catalog_edit" | "app.library_delete_part") {
+            if matches!(
+                id,
+                "app.library_source"
+                    | "app.library_browse"
+                    | "app.library_catalog_edit"
+                    | "app.library_delete_part"
+                    | "app.library_delete_symbol"
+                    | "app.library_delete_footprint"
+            ) {
                 return self.library_workspace_command(ctx, id, params);
             }
             if id.starts_with("app.part_") {
@@ -2239,6 +2330,18 @@ mod live {
                     self.views.sync(&self.session);
                 }
                 ("view.set_panel_position", Some((view, _)), _) => self.set_panel_position(view, params)?,
+                ("view.locate_track", Some((view, _)), _) => {
+                    let project = self.session.project().ok_or("Open a project first.")?;
+                    let board = project.resolve_board(params["board"].as_str()).map_err(|error| error.to_string())?;
+                    let track = params["track"].as_str().and_then(|id| id.parse().ok()).ok_or("Choose a straight track UUID.")?;
+                    self.locate_straight_track(
+                        view,
+                        board,
+                        track,
+                        params["history_root_revision"].as_u64().ok_or("The project opening is required.")?,
+                        params["expected_revision"].as_u64().ok_or("The result revision is required.")?,
+                    )?;
+                }
                 ("view.highlight_net", Some((id, _)), _) => {
                     if params["expected_revision"].as_u64() != Some(self.session.revision())
                         || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())
@@ -2316,7 +2419,11 @@ mod live {
                 ("view.open_sheet", Some((view, _)), _) => {
                     let project = self.session.project().ok_or("no project is open")?;
                     let sheet = project.resolve_sheet(params["sheet"].as_str()).map_err(|e| e.to_string())?;
-                    self.apply_browser_action(view, crate::project_browser::Action::OpenDocument(crate::editor_view::DocumentTarget::Sheet(sheet)));
+                    self.apply_browser_action(
+                        ctx,
+                        view,
+                        crate::project_browser::Action::OpenDocument(crate::editor_view::DocumentTarget::Sheet(sheet)),
+                    );
                 }
                 ("view.set_workspace", Some((view, _)), _) => {
                     let workspace = if params["workspace"].as_str() == Some("board") { Workspace::Board } else { Workspace::Schematic };
@@ -2465,6 +2572,19 @@ mod live {
                     self.begin_kicad_import(crate::project_files::KiCadInput::Paths { source: path, board }, ctx)?;
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
+                ("file.open_example", _, _) => {
+                    // As with file.open, a live client saves first instead of answering the GUI's question.
+                    if self.files.dirty(&self.session) {
+                        return Err(
+                            "The open project has unsaved changes. Save them first, or discard them in the editor, before opening an example."
+                                .to_owned(),
+                        );
+                    }
+                    let example = crate::example_projects::find(params["example"].as_str().unwrap_or_default()).ok_or("Unknown example project.")?;
+                    self.files.open_example(example, self.session.revision(), ctx)?;
+                    self.message = None;
+                    self.file_notice = None;
+                }
                 ("file.open", _, _) => {
                     // The GUI asks Save / Don't Save here; a live client saves first instead.
                     if self.files.dirty(&self.session) {
@@ -2540,6 +2660,47 @@ mod live {
             );
             assert!(Kind::LibraryAction.validate(&json!({"operation": "generate_courtyard"})).is_err());
             assert!(Kind::LibraryAction.validate(&json!({"operation": "generate_courtyard", "clearance_nm": 250_000})).is_ok());
+        }
+
+        /// Discovery documents the metadata `assembly_label` edit, and live validation decodes it as
+        /// the engine does: omission keeps the settings, null and `{}` reset them, an object sets
+        /// them, and positional records or wrong types are refused before the edit reaches the
+        /// document. Out-of-range values decode and are refused when the edit is applied.
+        #[test]
+        fn library_edit_discovery_documents_and_decodes_the_metadata_assembly_label() {
+            let described = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_edit").expect("app.library_edit in catalog");
+            let description = described["params"]["properties"]["action"]["description"].as_str().expect("action description");
+            assert!(
+                description.contains("assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults"),
+                "unexpected description: {description}"
+            );
+            let metadata = |label: Option<Value>| {
+                let mut action = json!({
+                    "operation": "metadata",
+                    "name": "Part",
+                    "license": "",
+                    "source": "",
+                    "reference_prefix": "U",
+                    "default_value": ""
+                });
+                if let Some(label) = label {
+                    action["assembly_label"] = label;
+                }
+                Kind::LibraryAction.validate(&action)
+            };
+            assert!(metadata(None).is_ok(), "omission keeps the settings");
+            assert!(metadata(Some(Value::Null)).is_ok(), "null resets the settings");
+            assert!(metadata(Some(json!({}))).is_ok(), "an empty record resets the settings");
+            let size = json!({"height_nm": 800_000, "stroke_width_nm": 100_000});
+            assert!(metadata(Some(json!({"position": {"x_nm": 1_500_000, "y_nm": 0}, "rotation": 90, "size": size}))).is_ok());
+            assert!(metadata(Some(json!({"position": [0, 0]}))).is_err(), "a positional position is refused");
+            assert!(metadata(Some(json!({"size": [800_000, 100_000]}))).is_err(), "a positional size is refused");
+            assert!(metadata(Some(json!([[0, 0], 90]))).is_err(), "a positional record is refused");
+            assert!(metadata(Some(json!({"rotation": "90"}))).is_err(), "a text rotation is refused");
+            assert!(metadata(Some(json!({"rotation": -1}))).is_err(), "a negative rotation is refused");
+            assert!(metadata(Some(json!({"rotation": null}))).is_err(), "a null member is refused");
+            assert!(metadata(Some(json!({"colour": "red"}))).is_err(), "an unknown member is refused");
+            assert!(metadata(Some(json!({"rotation": 360}))).is_ok(), "range checks run when the edit is applied");
         }
 
         /// Group selection reaches every pad of a 26 x 26 ball grid; the published `maxItems` and

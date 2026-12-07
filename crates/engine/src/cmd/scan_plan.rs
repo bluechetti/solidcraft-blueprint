@@ -4,7 +4,7 @@
 //! clicked, so neither a person nor an agent hands over part of a part as finished.
 
 use serde_json::{Value, json};
-use solidcraft_doc::scan_plan::{MAX_REGIONS, MAX_SCANS, MAX_TEXT, Process, Purpose, Region, RegionState, Role, ScanPlan, valid_target};
+use solidcraft_doc::scan_plan::{MAX_REGIONS, MAX_SCANS, MAX_TEXT, Process, Purpose, Region, RegionState, Role, ScanPlan, Want, valid_target};
 use solidcraft_geom::Vec3Geom as _;
 use solidcraft_scan::verdict::{Place, Reading, judge};
 
@@ -35,7 +35,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("curvature_map")
         .contract(&PLAN)
         .output(output_schema_for::<ScanPlanResult>)
-        .params("scan? (or body?): mesh body (default: the selected or only one); process?: machined|moulded_or_die_cast|sand_cast_forged_or_printed|sheet|worn|freeform|unknown (sets the target when none is given: 0.90 machined, sheet, unknown; 0.85 castings, prints, worn; 0.75 freeform); target?: 0.5…1, the share of the scan and of the model that must be within the tolerance of the other; tolerance?: length (as scan.tolerance); reset?: true takes the plan away (the tolerance stays): what the scan is being turned into, kept in the design and read by scan.verdict; one undo step when it changes → scan, planned, process, target, tolerance, regions, changed"),
+        .params("scan? (or body?): mesh body (default: the selected or only one); process?: machined|moulded_or_die_cast|sand_cast_forged_or_printed|sheet|worn|freeform|unknown (sets the target when none is given: 0.90 machined, sheet, unknown; 0.85 castings, prints, worn; 0.75 freeform); target?: 0.5…1, the share of the scan and of the model that must be within the tolerance of the other; want?: editable|exact|best, the kind of model scan.to_cad builds when it is not told (editable: features, whatever they hold; exact: the closest copy, a wrap unless the features hold as much; best: features where they hold the scan as the plan asks, else whichever holds more); tolerance?: length (as scan.tolerance); reset?: true takes the plan away (the tolerance stays): what the scan is being turned into, kept in the design and read by scan.verdict; one undo step when it changes → scan, planned, process, target, tolerance, regions, changed"),
     CommandSpec::new("scan.plan_region", "Plan Region", crate::checked!("scan.plan_region", plan_region))
         .icon("curvature_map")
         .contract(&REGION)
@@ -50,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("curvature_map")
         .contract(&VERDICT)
         .output(output_schema_for::<ScanVerdictResult>)
-        .params("scan? (or body?): mesh body; model?: the solid or surface body (default: as scan.deviation picks it): whether the model of the scan is done, met only when the scan and the model are each within the tolerance of the other over the plan's target share (else the default, 0.90), every region of the plan is built, skipped or inferred, no feature failed and the design is not rolled back; changes nothing → verdict: met|not_done, scan, model, planned, target, tolerance, scan_within, model_within, issues [{code, detail}], places [{at, depth, area, kind: extra|missing}] (the worst three), next [{command, why, params}]"),
+        .params("scan? (or body?): mesh body; model?: the solid or surface body (default: as scan.deviation picks it); tolerance?: length (judge this once at another tolerance; the scan's own is not changed, and `scan_tolerance` says what it is): whether the model of the scan is done, met only when the scan and the model are each within the tolerance of the other over the plan's target share (else the default, 0.90), every region of the plan is built, skipped or inferred, no feature failed and the design is not rolled back; changes nothing → verdict: met|not_done, scan, model, planned, target, tolerance, tolerance_source (kept|from_noise|default|given), scan_within, model_within, issues [{code, detail}] (model_mesh_off among them does not fail the verdict: it says how far the measurement itself is out), places [{at, depth, area, kind: extra|missing}] (the worst three), next [{command, why, params}]"),
 ];
 
 fn to_value<T: serde::Serialize>(v: T) -> Result<Value> {
@@ -128,6 +128,25 @@ fn purpose_name(p: Purpose) -> &'static str {
     }
 }
 
+pub(crate) fn want_name(w: Want) -> &'static str {
+    match w {
+        Want::Editable => "editable",
+        Want::Exact => "exact",
+    }
+}
+
+/// The kind of model asked for in `p.want`: `Some(None)` for "best" (none said), `None` when the
+/// key is not given.
+pub(crate) fn want_given(p: &Value, cmd: &str) -> Result<Option<Option<Want>>> {
+    Ok(match str_(p, "want").map(str::trim) {
+        None => None,
+        Some("editable") => Some(Some(Want::Editable)),
+        Some("exact") => Some(Some(Want::Exact)),
+        Some("best" | "none") => Some(None),
+        Some(_) => return Err(bad(cmd, "`want` is editable, exact or best")),
+    })
+}
+
 fn plan_reply(s: &Session, scan: String, changed: bool) -> Result<Value> {
     let kept = s.doc.scan_plans.get(&scan);
     let plan = kept.cloned().unwrap_or_default();
@@ -136,8 +155,10 @@ fn plan_reply(s: &Session, scan: String, changed: bool) -> Result<Value> {
         process: process_name(plan.process).into(),
         target: plan.target(),
         tolerance: tolerance::of(s, &scan),
+        tolerance_source: tolerance::resolved(s, &scan).source.name().into(),
         regions: plan.regions.iter().map(view).collect(),
         purpose: plan.purpose.map(|x| purpose_name(x).to_owned()),
+        want: plan.want.map(|x| want_name(x).to_owned()),
         scan,
         changed,
         param_warnings: Vec::new(),
@@ -175,8 +196,9 @@ fn plan(s: &mut Session, p: &Value) -> Result<Value> {
         Some("none") => Some(None),
         Some(_) => return Err(bad(cmd, "`purpose` is replacement, copy or none")),
     };
+    let want = want_given(p, cmd)?;
     let given_tolerance = crate::params::expr(p, "tolerance");
-    if reset && (process.is_some() || target.is_some() || given_tolerance.is_some() || purpose.is_some()) {
+    if reset && (process.is_some() || target.is_some() || given_tolerance.is_some() || purpose.is_some() || want.is_some()) {
         return Err(bad(cmd, "`reset` is given alone"));
     }
     let mut changed = false;
@@ -200,7 +222,7 @@ fn plan(s: &mut Session, p: &Value) -> Result<Value> {
             s.doc_mut().scan_plans.remove(&scan);
             changed = true;
         }
-    } else if process.is_some() || target.is_some() || purpose.is_some() {
+    } else if process.is_some() || target.is_some() || purpose.is_some() || want.is_some() {
         room(s, &scan, cmd)?;
         let mut next = s.doc.scan_plans.get(&scan).cloned().unwrap_or_default();
         let was = s.doc.scan_plans.get(&scan).cloned();
@@ -212,6 +234,9 @@ fn plan(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(purpose) = purpose {
             next.purpose = purpose;
+        }
+        if let Some(want) = want {
+            next.want = want;
         }
         if was.as_ref() != Some(&next) {
             s.doc_mut().scan_plans.insert(scan.clone(), next);
@@ -366,6 +391,12 @@ fn plan_region(s: &mut Session, p: &Value) -> Result<Value> {
     plan_reply(s, scan, changed)
 }
 
+/// The share of a scan, and of its model, that must be within the tolerance of the other: the
+/// plan's target, else the default plan's. Scan Deviation's `passes` and Scan Verdict both ask it.
+pub fn target_of(s: &Session, scan: &str) -> f64 {
+    s.doc.scan_plans.get(scan).map_or_else(|| ScanPlan::default().target(), ScanPlan::target)
+}
+
 /// The verdict `scan.verdict` last gave, with the design it was read on: the agent chat shows it
 /// as a card when a message's work read one (one card, no second reading of the scan).
 #[derive(Debug)]
@@ -384,7 +415,10 @@ impl KeptVerdict {
 
 pub(crate) fn verdict(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = read_verdict(s, p)?;
-    s.scan_verdict = Some(std::sync::Arc::new(KeptVerdict { doc: s.doc.clone(), reply: reply.clone() }));
+    // A verdict read once at another tolerance is not the design's: the card keeps the scan's own.
+    if crate::params::expr(p, "tolerance").is_none() {
+        s.scan_verdict = Some(std::sync::Arc::new(KeptVerdict { doc: s.doc.clone(), reply: reply.clone() }));
+    }
     Ok(reply)
 }
 
@@ -392,9 +426,25 @@ fn read_verdict(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "scan.verdict";
     let scan = scan_of(s, p, cmd)?;
     let model = str_(p, "model").filter(|m| !m.trim().is_empty()).map(str::to_owned);
+    // Judged once at another tolerance when one is given; the scan's own stays as it is.
+    let given = match crate::params::expr(p, "tolerance") {
+        None => None,
+        Some(e) => {
+            let mm = s.doc.eval(&e, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(cmd, format!("tolerance: {e}")))?;
+            if !solidcraft_doc::scan_tolerance::valid(mm) {
+                return Err(bad(cmd, "`tolerance` must be a length above 0"));
+            }
+            Some(mm)
+        }
+    };
     // Scan Deviation's reading, the map shown left as it was.
     let shown = s.scan_deviation.take();
-    let read = super::deviation_for_verdict(s, &json!({"scan": scan, "body": model}));
+    let judged = given.map_or_else(|| tolerance::resolved(s, &scan), tolerance::Resolved::given);
+    let mut ask = json!({"scan": scan, "body": model});
+    if let Some(mm) = given {
+        ask["tolerance"] = json!(format!("{mm} mm"));
+    }
+    let read = super::deviation_for_verdict(s, &ask);
     let measured = s.scan_deviation.take();
     s.scan_deviation = shown;
     let read = read.map_err(|e| bad(cmd, format!("{e}")))?;
@@ -426,6 +476,7 @@ fn read_verdict(s: &mut Session, p: &Value) -> Result<Value> {
         planned: plan.is_some(),
         scan_within: within_kept(s, &scan, plan.as_ref(), measured.as_deref(), &read).unwrap_or_else(|| num("within_all").unwrap_or(0.0)),
         model_within: num("model_within").unwrap_or(0.0),
+        model_unchecked: num("model_unchecked"),
         unseen: num("unseen"),
         // A region the user keeps as it is (don't touch) is not the model's to build.
         open_regions: plan
@@ -451,7 +502,7 @@ fn read_verdict(s: &mut Session, p: &Value) -> Result<Value> {
                 .map(|r| (solidcore_record::Vec3::new(r.at[0], r.at[1], r.at[2]), reach))
                 .collect()
         },
-        tolerance: tolerance::of(s, &scan),
+        tolerance: judged.mm,
         size: super::shown_mesh(s, &scan).map(|m| solidcraft_scan::Scan::new(&m.positions, &m.triangles).extent()).unwrap_or(0.0),
     };
     let mut v = judge(&reading);
@@ -461,6 +512,19 @@ fn read_verdict(s: &mut Session, p: &Value) -> Result<Value> {
             v.met = false;
             v.issues.push(issue);
         }
+    }
+    // Faces of the model its mesh lies off: said, the verdict as measured.
+    if let Some(off) = read.get("model_mesh_off") {
+        let n = |k: &str| off.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+        v.issues.push(solidcraft_scan::verdict::Issue {
+            code: "model_mesh_off",
+            detail: format!(
+                "{} of the model's faces could not be meshed closely: some of their triangles lie up to {:.2} mm off them, and distances read there are that far out (those faces are {:.1} % of the model's surface)",
+                n("faces"),
+                n("worst"),
+                100.0 * n("share")
+            ),
+        });
     }
     let mut next = Vec::new();
     for issue in &v.issues {
@@ -503,9 +567,12 @@ fn read_verdict(s: &mut Session, p: &Value) -> Result<Value> {
         verdict: if v.met { "met" } else { "not_done" }.into(),
         planned: reading.planned,
         target,
-        tolerance: tolerance::of(s, &scan),
+        tolerance: judged.mm,
+        tolerance_source: judged.source.name().into(),
+        scan_tolerance: given.map(|_| tolerance::resolved(s, &scan).mm),
         scan_within: reading.scan_within,
         model_within: reading.model_within,
+        model_unchecked: reading.model_unchecked,
         issues: v.issues.into_iter().map(|i| ScanVerdictIssue { code: i.code.into(), detail: i.detail }).collect(),
         places: v
             .places

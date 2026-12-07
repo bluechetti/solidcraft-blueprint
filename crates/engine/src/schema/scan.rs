@@ -486,7 +486,7 @@ pub struct ScanDeviationParams {
     /// with none, the only other mesh body.
     #[serde(default)]
     pub body: Option<String>,
-    /// How far off still counts as on the model, a length above 0. Default: the scan's tolerance (`scan.tolerance`), else 0.1 mm.
+    /// How far off still counts as on the model, a length above 0. Default: the scan's tolerance (`scan.tolerance`): the one kept, else three times its noise, at least 0.1 mm.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
     /// Where the colours stop deepening, a length above the tolerance. Default: 0.5 mm. Points
@@ -587,6 +587,19 @@ pub struct ScanMarkersResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// The model's faces whose mesh, which the scan is measured against, lies farther from the face
+/// than a quarter of the tolerance: a distance read on one of them can be that far out.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScanDeviationMeshOff {
+    /// How many faces.
+    pub faces: usize,
+    /// The farthest any of their triangles lies from its face, mm.
+    pub worst: f64,
+    /// The share of the model's surface those faces are, 0 to 1 (the part of each that lies off
+    /// is usually far smaller).
+    pub share: f64,
 }
 
 /// Whether the scanned thing clears a solid, measured on the solid's exact faces.
@@ -713,11 +726,16 @@ pub struct ScanDeviationResult {
     /// scan within the tolerance of it (`model_within`), the share with any scan within reach
     /// (`model_covered`), the largest distance where there is (`model_max`, mm) and the place on
     /// the model farthest from the scan (`model_farthest_at`). Material the scan does not have (a
-    /// hole filled in, a boss made up) shows only here.
+    /// hole filled in, a boss made up) shows only here. `model_unchecked` is the share of the
+    /// model's surface past the scan's open rim (a hole in the scan, a side the scanner did not
+    /// see): the scan cannot say whether it is right, so `model_within` is a share of the rest;
+    /// absent when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_within: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_covered: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_unchecked: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_max: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -732,12 +750,21 @@ pub struct ScanDeviationResult {
     pub far_off: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_far_off: Option<f64>,
-    /// Whether the fit passes, both ways: at least 95 % of all the scan's points are within the
-    /// tolerance of the model (`within_all`) and at least 95 % of the model's surface has the
-    /// scan within the tolerance of it (`model_within`), and no more than 0.1 % of either is far
-    /// off (`far_off`, `model_far_off`).
+    /// Whether the fit passes, both ways: at least `needs` of all the scan's points are within the
+    /// tolerance of the model (`within_all`) and at least `needs` of the model's surface the scan
+    /// can check has the scan within the tolerance of it (`model_within`), no more than 0.1 % of
+    /// either is far off (`far_off`, `model_far_off`) and no region a feature wide lies beyond the
+    /// tolerance. The fit alone: `scan.verdict` also reads the plan's regions and the timeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passes: Option<bool>,
+    /// The share that must be within the tolerance, each way, to pass: the plan's target for the
+    /// scan (`scan.plan`), 0.90 with no plan. The same share `scan.verdict` asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<f64>,
+    /// Where the tolerance comes from: given (to this call) | kept (set for the scan) |
+    /// from_noise (three times the scan's noise) | default (0.1 mm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance_source: Option<String>,
     /// Why it does not pass, in words; absent when it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why_not: Option<String>,
@@ -784,6 +811,10 @@ pub struct ScanDeviationResult {
     /// off to be measured are still asked whether they are in its material.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clearance: Option<ScanDeviationClearance>,
+    /// Set when some of the model's faces could not be meshed within a quarter of the tolerance
+    /// (a face folded or wavy enough to stop the mesher at its cap of points).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_mesh_off: Option<ScanDeviationMeshOff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regions_found: Option<usize>,
     /// The colour steps on each side of within, 0 for a smooth scale.
@@ -913,6 +944,8 @@ pub struct ScanFitSurfaceResult {
     #[schemars(with = "FeatureResult")]
     pub feature: Value,
     /// With `trim`: the Trim that cut it to the area's outline, as `surface.trim` replies.
+    /// With `trim_in_uv`: how it was trimmed in its own (u, v), `{route: "uv", smooth, corners,
+    /// holes, holes_filled, loops_cut, largest_cut_mm, gap_mm, area_mm2}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trimmed: Option<Value>,
     /// With `trim`: the outline it was trimmed along (absent when it is kept untrimmed). Any but

@@ -70,6 +70,7 @@ pub enum Requirement {
     Tie,
     Mass,
     Spring,
+    Connector,
     BoundaryCondition,
     Load,
     /// An amplitude.
@@ -139,6 +140,7 @@ impl Requirement {
                 has_elements
                     || !m.masses().is_empty()
                     || !m.springs().is_empty()
+                    || !m.connectors().is_empty()
                     || (!m.steps().is_empty() && m.steps().iter().all(|st| st.procedure.fluid_domain().is_some()))
             }
             Requirement::ElementMaterial => !has_elements || !m.materials().is_empty(),
@@ -153,6 +155,7 @@ impl Requirement {
             Requirement::Tie => !m.ties().is_empty(),
             Requirement::Mass => !m.masses().is_empty(),
             Requirement::Spring => !m.springs().is_empty(),
+            Requirement::Connector => !m.connectors().is_empty(),
             Requirement::BoundaryCondition => !m.boundary_conditions().is_empty(),
             Requirement::Load => !m.loads().is_empty(),
             Requirement::Amplitude => !m.amplitudes().is_empty(),
@@ -163,7 +166,9 @@ impl Requirement {
             Requirement::Result => s.result_steps().next().is_some(),
             Requirement::FluidResult => solved_kinds(s, |k| matches!(k, Kind::Fluid(_))),
             Requirement::ModalResult => solved_kinds(s, |k| matches!(k, Kind::Frequency(_) | Kind::Buckling(_) | Kind::Cavity(_))),
-            Requirement::DisplacementResult => solved_kinds(s, |k| matches!(k, Kind::Static(_) | Kind::Frequency(_) | Kind::Explicit(_))),
+            Requirement::DisplacementResult => {
+                solved_kinds(s, |k| matches!(k, Kind::Static(_) | Kind::Frequency(_) | Kind::Explicit(_) | Kind::Harmonic(_)))
+            }
             Requirement::StressResult => solved_kinds(s, |k| matches!(k, Kind::Static(_) | Kind::Explicit(_))),
             Requirement::ExternalResults => s.external_results().is_some(),
             Requirement::AnimationSource => {
@@ -209,6 +214,7 @@ impl Requirement {
             Requirement::Tie => "a tie",
             Requirement::Mass => "a point mass",
             Requirement::Spring => "a spring or dashpot",
+            Requirement::Connector => "a connector",
             Requirement::BoundaryCondition => "a boundary condition",
             Requirement::Load => "a load",
             Requirement::Amplitude => "an amplitude",
@@ -222,7 +228,7 @@ impl Requirement {
             Requirement::ResultsShown => "results on the display",
             Requirement::FluidResult => "a solved fluid step",
             Requirement::ModalResult => "a solved frequency, buckling or cavity step",
-            Requirement::DisplacementResult => "a solved static, frequency or explicit step",
+            Requirement::DisplacementResult => "a solved static, frequency, harmonic or explicit step",
             Requirement::StressResult => "a solved static or explicit step",
             Requirement::SavedView => "a saved view",
             Requirement::Render => "a render",
@@ -256,6 +262,7 @@ impl Requirement {
             Requirement::Tie => "interaction.tie",
             Requirement::Mass => "model.mass.create",
             Requirement::Spring => "model.spring.create",
+            Requirement::Connector => "model.connector.create",
             Requirement::BoundaryCondition => "model.boundary_condition.create",
             Requirement::Load => "model.load.create",
             Requirement::Amplitude => "model.amplitude.create",
@@ -298,13 +305,14 @@ impl crate::schema::Collection {
             C::Tie => Requirement::Tie,
             C::Mass => Requirement::Mass,
             C::Spring => Requirement::Spring,
+            C::Connector => Requirement::Connector,
             C::BoundaryCondition => Requirement::BoundaryCondition,
             C::Load => Requirement::Load,
             C::Amplitude => Requirement::Amplitude,
             C::FluidDomain => Requirement::FluidDomain,
             C::Step => Requirement::Step,
             C::SolvedStep => Requirement::Result,
-            C::Body => Requirement::Design,
+            C::Body | C::Instance => Requirement::Design,
             C::Datum => Requirement::Datum,
             C::DatumPlane => Requirement::DatumPlane,
             C::DatumAxis => Requirement::DatumAxis,
@@ -467,6 +475,7 @@ mod tests {
             C::Tie,
             C::Mass,
             C::Spring,
+            C::Connector,
             C::BoundaryCondition,
             C::Load,
             C::Amplitude,

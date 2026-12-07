@@ -20,6 +20,7 @@ pub mod drawings;
 pub mod dxf;
 pub mod features;
 pub mod formats;
+pub mod identity;
 pub mod inputs;
 pub mod investigate;
 pub mod issue;
@@ -286,7 +287,13 @@ pub struct ConvertOptions {
     /// (inner copper layers too, when the electronics module supports `--copper all`).
     #[arg(long, value_name = "LAYERS", default_value_t = dutchman_core::CopperLayers::Outer)]
     pub copper: dutchman_core::CopperLayers,
-    /// Circuit board part bodies: board models (default) or Dutchman standard packages.
+    /// Map a board source layer to a drawing role (repeatable SOURCE=ROLE).
+    #[arg(long = "layer", value_name = "SOURCE=ROLE")]
+    pub layers: Vec<dutchman_core::module::LayerMapping>,
+    /// Per-file desktop layer choices.
+    #[arg(skip)]
+    pub file_layers: std::collections::HashMap<PathBuf, Vec<dutchman_core::module::LayerMapping>>,
+    /// Circuit board part bodies: file (default), standard packages, or none (needs module support).
     #[arg(long, value_name = "MODE", default_value_t = dutchman_core::BoardBodies::File)]
     pub board_bodies: dutchman_core::BoardBodies,
     /// Whether the desktop user explicitly selected a bodies mode.
@@ -340,6 +347,8 @@ impl Default for ConvertOptions {
             search: Vec::new(),
             copper: dutchman_core::CopperLayers::Outer,
             board_bodies: Default::default(),
+            layers: Default::default(),
+            file_layers: Default::default(),
             board_bodies_explicit: false,
             board_mask: Default::default(),
             board_variant: None,
@@ -365,7 +374,7 @@ impl ConvertOptions {
             .solidcraft
             .as_ref()
             .map_or(Verification::Auto, |path| Verification::With(path.clone()));
-        if self.no_verify && self.solidcraft_version.is_some() {
+        if self.solidcraft_version.is_some() {
             dutchman_solidcraft::cached_solidcraft_version(&detection)
         } else {
             dutchman_solidcraft::solidcraft_version(&detection)
@@ -435,6 +444,7 @@ impl ConvertOptions {
             also: self.search.clone(),
             copper: self.copper,
             board_bodies: self.board_bodies,
+            layers: self.layers.clone(),
             board_mask: self.board_mask,
             board_variant: self.board_variant.clone(),
             models_dir: self.models_dir.clone(),
@@ -767,9 +777,9 @@ fn move_to_trash(path: &Path) -> bool {
 /// Paths are passed as arguments or environment data, never interpolated into scripts.
 #[cfg(not(target_os = "macos"))]
 fn move_to_trash(path: &Path) -> bool {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let mut command = if cfg!(windows) {
-        let mut command = Command::new("powershell");
+        let mut command = dutchman_core::background_command("powershell");
         command.args([
             "-NoProfile",
             "-NonInteractive",
@@ -778,7 +788,7 @@ fn move_to_trash(path: &Path) -> bool {
         ]);
         command
     } else {
-        let mut command = Command::new("gio");
+        let mut command = dutchman_core::background_command("gio");
         command.args(["trash", "--"]).arg(path);
         command
     };
@@ -786,8 +796,8 @@ fn move_to_trash(path: &Path) -> bool {
         .env("DUTCHMAN_TRASH_PATH", path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::null());
+    dutchman_core::activity::status(&mut command, "move a replaced file to the trash")
         .is_ok_and(|status| status.success())
 }
 
@@ -844,6 +854,7 @@ pub(crate) fn convert_options_with_observer(
     on_progress: &(dyn Fn(dutchman_core::ProgressEvent) + Send + Sync),
     observer: Option<std::sync::Arc<dyn dutchman_core::MemberObserver>>,
 ) -> Value {
+    dutchman_core::activity::record(&dutchman_core::activity::Event::Read { path: input });
     if tool_library::is_library(input) {
         return tool_library::convert(input, output, replace);
     }

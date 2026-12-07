@@ -114,9 +114,9 @@ use fieldcraft_model::units::Preset;
 pub(crate) const FORMAT: &str = "LS-DYNA";
 
 /// The positions of an element's model-order nodes in the order LS-DYNA takes them (repeats
-/// for degenerate forms), for readers and checks of written decks.
+/// for degenerate forms), for readers and checks of written decks. Empty for unsupported kinds.
 pub fn node_order(kind: ElementKind) -> &'static [usize] {
-    elements::order(kind)
+    elements::order(kind).unwrap_or_default()
 }
 
 /// A written deck.
@@ -373,6 +373,12 @@ fn plan<'a>(model: &'a Model, r: &Resolved) -> Result<Plan<'a>> {
                 Target::ReferencePoint(_) => {}
             }
         }
+        // Electromagnetic sources, in whatever step names them.
+        for l in &step.loads {
+            if let Some(Load::Dipole { .. } | Load::PlaneWave { .. }) = model.loads().get(l) {
+                refused.insert(format!("load `{l}`: an electromagnetic source (LS-DYNA decks carry no electromagnetic steps)"));
+            }
+        }
         if !is_static {
             continue;
         }
@@ -388,7 +394,7 @@ fn plan<'a>(model: &'a Model, r: &Resolved) -> Result<Plan<'a>> {
                         uniform.insert(l.as_str(), (v, *sid));
                     }
                 }
-                Load::Traction { .. } => {}
+                Load::Traction { .. } | Load::HydrostaticPressure { .. } | Load::BearingLoad { .. } | Load::RemoteLoad { .. } => {}
                 Load::Pressure { .. } if r.is_planar() => {}
                 Load::Pressure { set, .. } => {
                     segment_sets.insert(set.as_str());
@@ -408,7 +414,14 @@ fn plan<'a>(model: &'a Model, r: &Resolved) -> Result<Plan<'a>> {
                     ));
                 }
                 // In thermal_items.
-                Load::SurfaceFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatSource { .. } | Load::Temperature { .. } => {}
+                Load::SurfaceFlux { .. }
+                | Load::Convection { .. }
+                | Load::Radiation { .. }
+                | Load::HeatSource { .. }
+                | Load::CurrentDensity { .. }
+                | Load::Temperature { .. } => {}
+                // Refused above.
+                Load::Dipole { .. } | Load::PlaneWave { .. } => {}
             }
         }
     }
@@ -434,6 +447,12 @@ fn plan<'a>(model: &'a Model, r: &Resolved) -> Result<Plan<'a>> {
         if m.mass[0] != m.mass[1] || m.mass[0] != m.mass[2] {
             refused.insert(format!("point mass `{}`: a mass that differs by direction (LS-DYNA's mass elements take one mass)", m.name));
         }
+    }
+    for (name, c) in model.connectors() {
+        refused.insert(format!(
+            "connector `{name}`: {} connectors (not written to LS-DYNA decks yet; LS-DYNA joints require rigid parts)",
+            c.kind.label()
+        ));
     }
     let mut curves = BTreeMap::new();
     for name in materials.keys() {
@@ -715,7 +734,8 @@ fn parts(d: &mut Deck, plan: &Plan) -> Result<()> {
 fn element_cards(d: &mut Deck, plan: &Plan) -> Result<()> {
     let mut by_keyword: BTreeMap<Keyword, Vec<(u32, &Part, &Element)>> = BTreeMap::new();
     for p in &plan.parts {
-        by_keyword.entry(Keyword::of(p.kind)).or_default().extend(p.elements.iter().map(|(label, el)| (*label, p, *el)));
+        let keyword = Keyword::of(p.kind).ok_or_else(|| broken(format!("no LS-DYNA keyword for {}", p.kind.name())))?;
+        by_keyword.entry(keyword).or_default().extend(p.elements.iter().map(|(label, el)| (*label, p, *el)));
     }
     for (keyword, mut elements) in by_keyword {
         elements.sort_unstable_by_key(|e| e.0);
@@ -1054,6 +1074,12 @@ fn write_step(d: &mut Deck, model: &Model, r: &Resolved, plan: &Plan, step: &Ste
                     what: format!("step `{}`: an imperfection from a buckling mode (FieldCraft computes the mode when it solves)", step.name),
                 });
             }
+            if let Some(prev) = &n.continues_from {
+                return Err(Error::Unsupported {
+                    format: FORMAT,
+                    what: format!("step `{}`: continues from step `{prev}` (LS-DYNA's implicit steps start from the undeformed state)", step.name),
+                });
+            }
             // Nonlinear with a stiffness reformation every iteration (full Newton), at most
             // `max_iterations` per increment; LS-DYNA's own convergence norms and line search.
             d.line("*CONTROL_IMPLICIT_SOLUTION");
@@ -1080,11 +1106,14 @@ fn write_step(d: &mut Deck, model: &Model, r: &Resolved, plan: &Plan, step: &Ste
             }
         }
         Procedure::ExplicitDynamic(_)
+        | Procedure::ImplicitDynamic(_)
         | Procedure::HeatTransfer { .. }
         | Procedure::CoupledTemperatureDisplacement {}
         | Procedure::Buckle { .. }
         | Procedure::Cavity { .. }
-        | Procedure::Driven { .. } => {
+        | Procedure::Driven { .. }
+        | Procedure::Harmonic(_)
+        | Procedure::Magnetostatic {} => {
             return Err(Error::Unsupported { format: FORMAT, what: format!("step `{}`: {} steps", step.name, step.procedure.name()) });
         }
     }
@@ -1133,7 +1162,13 @@ fn write_step(d: &mut Deck, model: &Model, r: &Resolved, plan: &Plan, step: &Ste
                 Load::Force { .. } | Load::Moment { .. } if plan.uniform.contains_key(name.as_str()) => {
                     on_node_set(d, plan, name, matches!(load, Load::Moment { .. }), n, share);
                 }
-                Load::Force { .. } | Load::Moment { .. } | Load::Traction { .. } => pointwise.push(*name),
+                // Hydrostatic, bearing and remote loads as their resolved nodal forces, as tractions.
+                Load::Force { .. }
+                | Load::Moment { .. }
+                | Load::Traction { .. }
+                | Load::HydrostaticPressure { .. }
+                | Load::BearingLoad { .. }
+                | Load::RemoteLoad { .. } => pointwise.push(*name),
                 Load::Pressure { .. } if r.is_planar() => edge_pressures.push(name.as_str()),
                 Load::Pressure { set, magnitude } => {
                     let sid = plan.sets.get(set.as_str()).copied().unwrap_or_default();
@@ -1150,7 +1185,13 @@ fn write_step(d: &mut Deck, model: &Model, r: &Resolved, plan: &Plan, step: &Ste
                 Load::BodyForce { .. } => return Err(broken(format!("load `{name}`: a body force"))),
                 Load::Centrifugal { .. } => return Err(broken(format!("load `{name}`: a centrifugal load"))),
                 Load::PipePressure { .. } => return Err(broken(format!("load `{name}`: a pipe pressure"))),
-                Load::SurfaceFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatSource { .. } | Load::Temperature { .. } => {
+                Load::Dipole { .. } | Load::PlaneWave { .. } => return Err(broken(format!("load `{name}`: an electromagnetic source"))),
+                Load::SurfaceFlux { .. }
+                | Load::Convection { .. }
+                | Load::Radiation { .. }
+                | Load::HeatSource { .. }
+                | Load::CurrentDensity { .. }
+                | Load::Temperature { .. } => {
                     return Err(broken(format!("load `{name}`: a {} load", load.kind())));
                 }
             }

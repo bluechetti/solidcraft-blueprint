@@ -51,7 +51,9 @@ quantities! {
     Length = "length", d(1, 0, 0, 0), "m";
     Area = "area", d(2, 0, 0, 0), "m²";
     Volume = "volume", d(3, 0, 0, 0), "m³";
+    SectionModulus = "section_modulus", d(3, 0, 0, 0), "m³";
     SecondMomentOfArea = "second_moment_of_area", d(4, 0, 0, 0), "m⁴";
+    WarpingConstant = "warping_constant", d(6, 0, 0, 0), "m⁶";
     InverseLength = "inverse_length", d(-1, 0, 0, 0), "1/m";
     Mass = "mass", d(0, 1, 0, 0), "kg";
     RotaryInertia = "rotary_inertia", d(2, 1, 0, 0), "kg·m²";
@@ -66,6 +68,7 @@ quantities! {
     Velocity = "velocity", d(1, 0, -1, 0), "m/s";
     InverseVelocity = "inverse_velocity", d(-1, 0, 1, 0), "s/m";
     Acceleration = "acceleration", d(1, 0, -2, 0), "m/s²";
+    AccelerationPsd = "acceleration_psd", d(2, 0, -3, 0), "(m/s²)²/Hz";
     VolumeFlow = "volume_flow", d(3, 0, -1, 0), "m³/s";
     MassFlow = "mass_flow", d(0, 1, -1, 0), "kg/s";
     Momentum = "momentum", d(1, 1, -1, 0), "N·s";
@@ -95,6 +98,10 @@ quantities! {
     HeatFlux = "heat_flux", d(0, 1, -3, 0), "W/m²";
     HeatGeneration = "heat_generation", d(-1, 1, -3, 0), "W/m³";
     ElectricalConductivity = "electrical_conductivity", di(-3, -1, 3, 0, 2), "S/m";
+    ElectricCurrentDensity = "electric_current_density", di(-2, 0, 0, 0, 1), "A/m²";
+    Magnetization = "magnetization", di(-1, 0, 0, 0, 1), "A/m";
+    MagneticFluxDensity = "magnetic_flux_density", di(0, 1, -2, 0, -1), "T";
+    MagneticVectorPotential = "magnetic_vector_potential", di(1, 1, -2, 0, -1), "T·m";
 }
 
 impl Quantity {
@@ -304,6 +311,21 @@ mod tests {
         assert_eq!(format_number(0.0), "0");
     }
 
+    /// A beam section's moduli (W, Z) and warping constant (I_w) have their own quantities, so a
+    /// reply names them: mm³ and mm⁶ in the millimetre presets, in³ and in⁶ in the inch one.
+    #[test]
+    fn section_moduli_and_warping_constants_convert() {
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs();
+        let mm = DisplaySystem::new(super::super::Preset::MmTonneS);
+        let inch = DisplaySystem::new(super::super::Preset::InLbfS);
+        assert!(close(Typed::new(1.0, "m^6").express(Quantity::WarpingConstant, &mm).unwrap(), 1e18));
+        assert!(close(Typed::new(1.0, "m^3").express(Quantity::SectionModulus, &mm).unwrap(), 1e9));
+        let inch_m = Typed::new(1.0, "in").si(Quantity::Length).unwrap();
+        assert!(close(Typed::new(1.0, "in^6").si(Quantity::WarpingConstant).unwrap(), inch_m.powi(6)));
+        assert_eq!(Quantity::WarpingConstant.format(inch_m.powi(6), &inch).unwrap(), "1 in⁶");
+        assert!(Typed::new(1.0, "mm^4").si(Quantity::WarpingConstant).is_err(), "a second moment is not a warping constant");
+    }
+
     #[test]
     fn typed_constants_convert_through_the_table() {
         let mm = DisplaySystem::new(super::super::Preset::MmTonneS);
@@ -315,5 +337,10 @@ mod tests {
         let json = serde_json::to_value(Typed::new(210.0, "GPa")).unwrap();
         let input: ValueInput = serde_json::from_value(json).unwrap();
         assert_eq!(input.to_si(Quantity::Pressure, &mm), Ok(2.1e11));
+        let g2 = Typed::new(1.0, "G²/Hz").si(Quantity::AccelerationPsd).unwrap();
+        let g0 = super::super::STANDARD_GRAVITY;
+        assert!((g2 - g0 * g0).abs() < 1e-12 * g0 * g0);
+        assert_eq!(Typed::new(1.0, "gn^2/Hz").si(Quantity::AccelerationPsd), Ok(g2));
+        assert_eq!(Typed::new(1e6, "(mm/s^2)^2/Hz").si(Quantity::AccelerationPsd), Ok(1.0));
     }
 }

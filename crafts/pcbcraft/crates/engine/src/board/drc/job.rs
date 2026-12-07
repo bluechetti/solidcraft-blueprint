@@ -9,6 +9,7 @@ use crate::board::{
     arc::geometry::ArcGeometry,
     pair_index::{PairStep, PairWalk},
     track::{Copper, CopperItems, IslandBuilder, lands_from_footprints},
+    view::BoardTarget,
 };
 
 pub use super::super::work::{Progress as CheckProgress, Source as CheckSource};
@@ -34,6 +35,9 @@ pub struct CheckJob {
     courtyards: Vec<super::courtyard::Courtyard>,
     silk: Option<silkscreen::Capture>,
     silk_check: Option<silkscreen::Check>,
+    /// Footprint drills captured with the footprint batches, only when a hole rule is set.
+    holes: Vec<super::holes::Hole>,
+    hole_check: Option<super::holes::HoleCheck>,
     report: Option<Report>,
     zone_worker: Option<super::super::fill::FillJob>,
     zone_problems: Option<Vec<super::super::fill::Problem>>,
@@ -46,12 +50,23 @@ impl Session {
     pub fn design_check_job(&self, params: &Value) -> Result<CheckJob, CommandError> {
         self.validate_project_command(CHECK_DESIGN, params)?;
         let (view, effective) = self.design_check_inputs(params)?;
-        let target = view.target;
-        let zone_worker = if view.zones().is_empty() || !view.zone_fill_enabled() { None } else { Some(self.prepare_zone_fill(target, false)?) };
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-        Ok(CheckJob {
+        let fill = self.capture_checker_fill(view, &snapshot);
+        Ok(self.design_check_from_capture(view.target, effective, snapshot, fill))
+    }
+
+    /// Build the report job using the exact suppression decision or slot from capture.
+    fn design_check_from_capture(
+        &self,
+        target: BoardTarget,
+        effective: super::super::rules::Effective,
+        snapshot: std::sync::Arc<crate::Project>,
+        fill: super::super::fill::CheckerFill,
+    ) -> CheckJob {
+        CheckJob {
             source: CheckSource {
-                fill_authority: snapshot.fill_authority(),
+                fill_authority: fill.authority,
+                fill_slot_stamp: fill.stamp,
                 snapshot,
                 session: self.clearance_identity.clone(),
                 opening: self.history_root_revision(),
@@ -76,11 +91,13 @@ impl Session {
             courtyards: Vec::new(),
             silk: None,
             silk_check: None,
+            holes: Vec::new(),
+            hole_check: None,
             report: None,
-            zone_worker,
+            zone_worker: fill.worker,
             zone_problems: None,
-            zone_fill: None,
-        })
+            zone_fill: fill.ready,
+        }
     }
 }
 
@@ -118,6 +135,7 @@ impl CheckJob {
             "Board outline",
             "Courtyards",
             "Silkscreen",
+            "Hole spacing",
             "Finishing report",
             "Complete",
         ];
@@ -137,16 +155,19 @@ impl CheckJob {
             5 => count.saturating_mul(count.saturating_sub(1)) / 2,
             7 => count,
             8 => self.courtyards.len().saturating_mul(self.courtyards.len().saturating_sub(1)) / 2,
+            10 => self.hole_check.as_ref().map_or(1, super::holes::HoleCheck::len),
             _ => 1,
         };
-        CheckProgress { stage: stage[self.phase as usize], completed: self.work.min(total), total }
+        let completed = if self.phase == 10 { self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done) } else { self.work };
+        CheckProgress { stage: stage[self.phase as usize], completed: completed.min(total), total }
     }
     /// Advance at most `budget` pair/outline units, yielding at every stage boundary.
     /// Footprint projection uses ranges of at most 32 placements; remaining preparation/
     /// finalization stages yield at phase boundaries and retain supported model/report bounds.
-    /// A zero budget does no work. Completion returns no partial findings; take the report once.
+    /// Zone diagnostics consume material from this check's captured slot, or the isolated
+    /// worker on web. A zero budget does no work; take only a complete report, once.
     pub fn step(&mut self, budget: usize) -> bool {
-        if self.phase == 11 {
+        if self.phase == 12 {
             return true;
         }
         if budget == 0 {
@@ -164,6 +185,9 @@ impl CheckJob {
                 for footprint in &footprints {
                     silk.footprint(view, footprint);
                 }
+                if !self.source.effective.hole_spacing.is_empty() {
+                    self.holes.extend(footprints.iter().flat_map(super::holes::footprint_holes));
+                }
                 self.lands.extend(lands_from_footprints(footprints.into_iter()));
                 self.work = self.work.saturating_add(budget.min(32));
                 if self.work < self.source.snapshot.board.footprints.len() {
@@ -178,7 +202,7 @@ impl CheckJob {
                     Ok(arcs) => self.arcs = arcs,
                     Err(message) => {
                         self.report = Some(view.unsupported_geometry(&self.source.effective, message));
-                        self.phase = 11;
+                        self.phase = 12;
                         return true;
                     }
                 }
@@ -234,13 +258,27 @@ impl CheckJob {
                 view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);
                 if let Some(g) = &self.geometry {
                     view.check_plated_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
-                    if let Some(problems) = self.zone_problems.take() {
-                        BoardView::add_zone_problems(problems, &mut self.found);
+                    let problems = if let Some(problems) = self.zone_problems.take() {
+                        // An isolated browser worker has supplied both diagnostics and material.
+                        problems
+                    } else if let Some(mut job) = self.zone_worker.take() {
+                        // Native work can compute into its captured slot, never reclaim the live
+                        // slot from a newer snapshot. Diagnostics share that exact material.
+                        job.step(budget);
+                        match job.take_result() {
+                            Ok(Some(fill)) => {
+                                let problems = super::super::fill::diagnostics_for_fill(view, g, rules, &fill);
+                                self.zone_fill = Some(fill);
+                                problems
+                            }
+                            Ok(None) => super::super::fill::unavailable(view, "Copper fill changed during design check.".into()),
+                            Err(message) => super::super::fill::unavailable(view, message),
+                        }
                     } else {
-                        let (fill, problems) = super::super::fill::diagnostics_with_fill(view, g, rules);
-                        self.zone_fill = fill;
-                        BoardView::add_zone_problems(problems, &mut self.found);
-                    }
+                        // No job was captured for empty or explicitly unfilled boards.
+                        super::super::fill::unavailable(view, "Copper pours are removed. Use Pour copper to fill zones.".into())
+                    };
+                    BoardView::add_zone_problems(problems, &mut self.found);
                     let members = self.zone_fill.as_ref().map_or(&g.members, |fill| &fill.members);
                     view.check_shorts(&g.lands, members, &g.items, &mut self.found);
                 }
@@ -283,18 +321,8 @@ impl CheckJob {
             6 => {
                 let copper = self.zone_fill.as_ref().map_or(&self.copper, |fill| &fill.copper);
                 if let Ok(r) = view.ratsnest_with_copper(copper) {
-                    for l in r.lines {
-                        self.found.push(Violation {
-                            kind: Kind::Unconnected,
-                            message: "Unrouted connection".into(),
-                            at: midpoint(l.from.position, l.to.position),
-                            items: vec![
-                                format!("{}:{}", l.from.footprint, l.from.pad.number.as_str()),
-                                format!("{}:{}", l.to.footprint, l.to.pad.number.as_str()),
-                            ],
-                            nets: Vec::new(),
-                        });
-                    }
+                    let baseline = view.project().board.baseline.as_deref();
+                    super::push_unrouted(baseline, &r.lines, &mut self.found);
                 }
             }
             7 => {
@@ -353,15 +381,24 @@ impl CheckJob {
                 self.silk_check = None;
             }
             10 => {
-                let mut report = std::mem::take(&mut self.found).finish(rules, self.source.effective.sources.clone());
-                report.class_rules = self.class_rules.take();
-                self.report = Some(report);
+                if let Some(g) = &self.geometry {
+                    let holes = std::mem::take(&mut self.holes);
+                    let check =
+                        self.hole_check.get_or_insert_with(|| super::holes::HoleCheck::new(view, g, holes, &self.source.effective.hole_spacing));
+                    if !check.step(g, budget, &mut self.found) {
+                        return false;
+                    }
+                }
+                self.hole_check = None;
+            }
+            11 => {
+                self.report = Some(std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take()));
             }
             _ => {}
         }
         self.phase += 1;
         self.work = 0;
-        self.phase == 11
+        self.phase == 12
     }
     /// Consume a complete report once; pending and canceled work never masquerades as a pass.
     pub fn take_report(&mut self) -> Option<Report> {
@@ -388,8 +425,20 @@ mod tests {
         let before = session.snapshot().unwrap();
         let bytes = encode_documents(before.clone()).unwrap();
         let revision = session.revision();
+        // Field names, order and option omission of the exact pre-advisory typed envelope.
+        #[derive(Serialize)]
+        struct NativeEnvelope<'a> {
+            rules: Rules,
+            sources: &'a BTreeMap<String, crate::board::rules::Source>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            class_rules: Option<&'a crate::board::class_rules::Context>,
+            violations: &'a [Violation],
+            counts: &'a BTreeMap<Kind, usize>,
+            total: usize,
+        }
         for params in [json!({"board":board.board}), json!({"board":board.board,"clearance_nm":300_000})] {
             let expected = session.check_design(&params).unwrap();
+            let envelope = session.execute(CHECK_DESIGN, &params).unwrap();
             for budget in [1, 7, 256, 4096] {
                 let mut job = session.design_check_job(&params).unwrap();
                 assert!(!job.step(0));
@@ -400,7 +449,19 @@ mod tests {
                     assert!(steps < 100_000);
                     assert!(job.take_report().is_none());
                 }
-                assert_eq!(json!(job.take_report().unwrap()), expected, "budget={budget}");
+                let report = job.take_report().unwrap();
+                let native = NativeEnvelope {
+                    rules: report.rules,
+                    sources: &report.sources,
+                    class_rules: report.class_rules.as_ref(),
+                    violations: &report.violations,
+                    counts: &report.counts,
+                    total: report.total,
+                };
+                assert!(report.relations.is_none());
+                assert_eq!(serde_json::to_vec(&report).unwrap(), serde_json::to_vec(&native).unwrap());
+                assert_eq!(serde_json::to_vec(&json!(&native)).unwrap(), serde_json::to_vec(&expected).unwrap(), "budget={budget}");
+                assert_eq!(serde_json::to_vec(&json!({"revision":revision,"design_check":&native})).unwrap(), serde_json::to_vec(&envelope).unwrap());
                 assert!(job.take_report().is_none());
                 assert!(job.step(1));
                 assert!(job.source().is_current(&session));
@@ -409,6 +470,62 @@ mod tests {
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!(revision, session.revision());
         assert_eq!(bytes, encode_documents(session.snapshot().unwrap()).unwrap());
+    }
+
+    /// A peer repour between the cache decision and construction of the report job must not
+    /// give a suppressed DRC check the new pour's authority. No timing or thread scheduling.
+    #[test]
+    fn suppressed_capture_cannot_borrow_peer_repours_authority() {
+        use crate::board::{
+            fill::{REFILL_ZONES, UNFILL_ZONES, tests::fixture},
+            zones::Connection,
+        };
+
+        let mut checker = fixture(Connection::Solid, 0);
+        let snapshot = checker.snapshot().unwrap();
+        let bytes = encode_documents(snapshot.clone()).unwrap();
+        let board = view(&checker).target;
+        let params = json!({"board":board.board});
+        let revision = checker.revision();
+        let opening = checker.history_root_revision();
+        let mut peer = Session::default();
+        peer.open_snapshot(snapshot.clone());
+        assert!(Arc::ptr_eq(&snapshot, &peer.snapshot().unwrap()));
+        checker.execute(UNFILL_ZONES, &params).unwrap();
+        let mut stable = checker.design_check_job(&params).unwrap();
+        assert!(stable.browser_zone_request().is_none());
+        while !stable.step(7) {}
+        assert!(stable.source().is_current(&checker));
+        let suppressed = stable.take_report().unwrap();
+        assert!(suppressed.counts[&Kind::ZoneFillUnavailable] > 0);
+        let before = view(&checker).ratsnest().unwrap().lines.len();
+
+        let (board_view, effective) = checker.design_check_inputs(&params).unwrap();
+        let captured = checker.capture_checker_fill(board_view, &snapshot);
+        assert!(captured.worker.is_none() && captured.ready.is_none() && captured.stamp.is_none());
+        assert_eq!(peer.execute(REFILL_ZONES, &params).unwrap()["zone_fill"]["result"]["state"], "ready");
+        let (generation, fill) = view(&checker).completed_zone_fill().unwrap();
+        let mut obsolete = checker.design_check_from_capture(board, effective, snapshot.clone(), captured);
+        assert!(!obsolete.source().is_current(&checker), "a suppressed observation must not borrow the new pour's authority");
+        while !obsolete.step(7) {}
+        assert_eq!(json!(obsolete.take_report().unwrap()), json!(suppressed));
+        assert!(!obsolete.source().is_current(&checker));
+        let (current_generation, current_fill) = view(&checker).completed_zone_fill().unwrap();
+        assert_eq!(current_generation, generation);
+        assert!(Arc::ptr_eq(&current_fill, &fill));
+        assert_eq!(checker.revision(), revision);
+        assert_eq!(checker.history_root_revision(), opening);
+        assert!(view(&checker).ratsnest().unwrap().lines.len() < before);
+
+        let mut next = checker.design_check_job(&params).unwrap();
+        while !next.step(7) {}
+        assert!(next.source().is_current(&checker));
+        let restored = next.take_report().unwrap();
+        assert!(!restored.counts.contains_key(&Kind::ZoneFillUnavailable));
+        assert_eq!(json!(restored), checker.check_design(&params).unwrap());
+        peer.execute(UNFILL_ZONES, &params).unwrap();
+        assert!(!next.source().is_current(&checker), "peer unfill revokes enabled job authority");
+        assert_eq!(encode_documents(checker.snapshot().unwrap()).unwrap(), bytes);
     }
 
     /// Reopening the identical document or editing/undoing cannot revive old report authority.
@@ -459,7 +576,9 @@ mod tests {
             });
             assert!(findings.listed.len() <= MAX_LISTED);
         }
-        let report = findings.finish(Rules::default(), BTreeMap::new());
+        let s = routed_fixture();
+        let view = view(&s);
+        let report = findings.finish(view, view.effective_rules(), None);
         assert_eq!(report.total, 10_000);
         assert_eq!(report.counts[&Kind::Clearance], 10_000);
         assert_eq!(report.violations.len(), MAX_LISTED);

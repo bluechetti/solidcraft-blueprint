@@ -25,7 +25,7 @@ impl Quantities for Material {
         let Material {
             elastic,
             hyperelastic,
-            electromagnetic: _,
+            electromagnetic,
             density,
             fluid,
             plastic,
@@ -51,6 +51,10 @@ impl Quantities for Material {
                 f(Q::Pressure, c20);
                 f(Q::Pressure, c30);
             }
+        }
+        if let Some(em) = electromagnetic {
+            // The permittivity and permeability are ratios.
+            each(&mut em.magnetization, Q::Magnetization, f);
         }
         if let Some(rho) = density {
             f(Q::Density, rho);
@@ -239,6 +243,20 @@ impl Quantities for Spring {
     }
 }
 
+impl Quantities for Connector {
+    fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
+        let Connector { kind: _, first: _, second: _, axis: _, axis2: _, stiffness, damping } = self;
+        if let Some(k) = stiffness {
+            each(&mut k[..3], Q::Stiffness, f);
+            each(&mut k[3..], Q::RotationalStiffness, f);
+        }
+        if let Some(c) = damping {
+            each(&mut c[..3], Q::Damping, f);
+            each(&mut c[3..], Q::RotationalDamping, f);
+        }
+    }
+}
+
 impl Quantities for BoundaryCondition {
     fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
         match self {
@@ -248,7 +266,9 @@ impl Quantities for BoundaryCondition {
             // The conductivity is an electrical conductivity (stored in S/m, like every quantity in
             // SI); the permeability is a ratio.
             BoundaryCondition::Conductor { target: _, conductivity, permeability: _ } => f(Q::ElectricalConductivity, conductivity),
-            BoundaryCondition::WaveguidePort { target: _, port: _ } => {}
+            BoundaryCondition::WaveguidePort { target: _, port: _ } | BoundaryCondition::Absorbing { target: _ } => {}
+            // A reflection is a ratio.
+            BoundaryCondition::MatchedLayer { target: _, reflection: _ } => {}
             // Three displacements, then three rotations.
             BoundaryCondition::Displacement { target: _, values } => {
                 for (i, v) in values.iter_mut().enumerate() {
@@ -266,6 +286,7 @@ impl Quantities for BoundaryCondition {
                     f(Q::Length, v);
                 }
             }
+            BoundaryCondition::MagneticPotential { target: _, value } => f(Q::MagneticVectorPotential, value),
         }
     }
 }
@@ -290,11 +311,33 @@ impl Quantities for Load {
             }
             Load::Radiation { set: _, emissivity: _, ambient } => f(Q::Temperature, ambient),
             Load::HeatSource { set: _, power } => f(Q::HeatGeneration, power),
+            Load::CurrentDensity { set: _, density } => f(Q::ElectricCurrentDensity, density),
             Load::Temperature { target: _, value } => f(Q::Temperature, value),
             Load::PipePressure { set: _, internal, external } => {
                 f(Q::Pressure, internal);
                 f(Q::Pressure, external);
             }
+            // The up direction is a direction: any length, no unit.
+            Load::HydrostaticPressure { set: _, density, level, gravity, up: _ } => {
+                f(Q::Density, density);
+                f(Q::Length, level);
+                if let Some(g) = gravity {
+                    f(Q::Acceleration, g);
+                }
+            }
+            Load::BearingLoad { set: _, origin, axis: _, force } => {
+                each(origin, Q::Length, f);
+                each(force, Q::Force, f);
+            }
+            Load::RemoteLoad { set: _, point, force, moment } => {
+                each(point, Q::Length, f);
+                each(force, Q::Force, f);
+                each(moment, Q::Moment, f);
+            }
+            // The units carry no electric current: a moment is given and stored in A·m, a field in
+            // V/m (as a conductor's conductivity in S/m); a direction has no unit.
+            Load::Dipole { point, moment: _ } => each(point, Q::Length, f),
+            Load::PlaneWave { direction: _, field: _ } => {}
         }
     }
 }
@@ -331,6 +374,7 @@ impl Quantities for FluidDomain {
             thermal,
             porous,
             fans,
+            actuator_disks,
             baffles,
             free_surface,
             layers,
@@ -422,6 +466,14 @@ impl Quantities for FluidDomain {
                 f(Q::Pressure, rise);
             }
         }
+        for ActuatorDisk { name: _, center, axis: _, radius, hub_radius, thickness, thrust, torque } in actuator_disks {
+            each(center, Q::Length, f);
+            f(Q::Length, radius);
+            f(Q::Length, hub_radius);
+            f(Q::Length, thickness);
+            f(Q::Force, thrust);
+            f(Q::Moment, torque);
+        }
         if let Some(FreeSurface { liquid }) = free_surface {
             for LiquidRegion { min, max } in liquid {
                 each(min, Q::Length, f);
@@ -435,7 +487,7 @@ impl Quantities for Step {
     fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
         let Step { name: _, procedure, output: _, boundary_conditions: _, loads: _ } = self;
         match procedure {
-            Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} => {}
+            Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} | Procedure::Magnetostatic {} => {}
             Procedure::Frequency { modes: _, min_hz, max_hz } | Procedure::Cavity { modes: _, min_hz, max_hz, order: _ } => {
                 for v in [min_hz, max_hz].into_iter().flatten() {
                     f(Q::Frequency, v);
@@ -444,6 +496,18 @@ impl Quantities for Step {
             Procedure::Driven { start_hz, stop_hz, points: _, order: _ } => {
                 f(Q::Frequency, start_hz);
                 f(Q::Frequency, stop_hz);
+            }
+            Procedure::Harmonic(h) => {
+                let Harmonic { start_hz, stop_hz, points: _, spacing: _, damping, phases } = h;
+                f(Q::Frequency, start_hz);
+                f(Q::Frequency, stop_hz);
+                // α is a rate (per time unit), β a time; the loss factor has no unit.
+                let Damping { alpha, beta, structural: _ } = damping;
+                f(Q::StrainRate, alpha);
+                f(Q::Time, beta);
+                for LoadPhase { load: _, phase } in phases {
+                    f(Q::Angle, phase);
+                }
             }
             // The shift is a load factor.
             Procedure::Buckle { modes: _, shift: _ } => {}
@@ -476,6 +540,31 @@ impl Quantities for Step {
                 }
                 if let Some(MassScaling { target_increment, set: _ }) = mass_scaling {
                     f(Q::Time, target_increment);
+                }
+            }
+            Procedure::ImplicitDynamic(d) => {
+                // The HHT-α parameter has no unit; Rayleigh's α is a rate (per time unit), β a time;
+                // the structural loss factor is disallowed in the time domain.
+                let crate::steps::ImplicitDynamic {
+                    end_time,
+                    increment,
+                    hht_alpha: _,
+                    damping,
+                    output_interval,
+                    history_interval,
+                    history_nodes: _,
+                    initial_velocities,
+                } = d;
+                f(Q::Time, end_time);
+                f(Q::Time, increment);
+                let crate::steps::Damping { alpha, beta, structural: _ } = damping;
+                f(Q::StrainRate, alpha);
+                f(Q::Time, beta);
+                for v in [output_interval, history_interval].into_iter().flatten() {
+                    f(Q::Time, v);
+                }
+                for InitialVelocity { set: _, velocity } in initial_velocities {
+                    each(velocity, Q::Velocity, f);
                 }
             }
             Procedure::Fluid {
@@ -528,6 +617,7 @@ impl Quantities for Step {
                     load_paths: _,
                     imperfection,
                     arc_length,
+                    continues_from: _,
                 } = n;
                 // The buckling mode, scaled to a largest component of one, times `scale`.
                 if let Some(Imperfection { step: _, mode: _, scale }) = imperfection {
@@ -664,6 +754,7 @@ impl Model {
             ties,
             masses,
             springs,
+            connectors,
             boundary_conditions,
             loads,
             amplitudes,
@@ -684,6 +775,7 @@ impl Model {
             stitches,
             face_splits: _,
             defeatures: _,
+            instances,
         } = self;
         for n in nodes.values_mut() {
             each(&mut n.xyz, Q::Length, f);
@@ -701,6 +793,7 @@ impl Model {
         }
         masses.values_mut().for_each(|x| x.quantities(f));
         springs.values_mut().for_each(|x| x.quantities(f));
+        connectors.values_mut().for_each(|x| x.quantities(f));
         boundary_conditions.values_mut().for_each(|x| x.quantities(f));
         loads.values_mut().for_each(|x| x.quantities(f));
         amplitudes.values_mut().for_each(|x| x.quantities(f));
@@ -719,6 +812,11 @@ impl Model {
         mesh_plans.values_mut().for_each(|x| x.quantities(f));
         for s in stitches {
             f(Q::Length, &mut s.tolerance);
+        }
+        for inst in instances {
+            f(Q::Length, &mut inst.transform[3]);
+            f(Q::Length, &mut inst.transform[7]);
+            f(Q::Length, &mut inst.transform[11]);
         }
     }
 
@@ -778,6 +876,18 @@ impl Model {
                 }
             }
         }
+        fn keep_by_id<T: Clone + PartialEq>(now: &[T], was: &[T], base: &[T], out: &mut [T], id_of: impl Fn(&T) -> &str) {
+            let was_by_id: BTreeMap<&str, &T> = was.iter().map(|item| (id_of(item), item)).collect();
+            let base_by_id: BTreeMap<&str, &T> = base.iter().map(|item| (id_of(item), item)).collect();
+            for (item, slot) in now.iter().zip(out.iter_mut()) {
+                let id = id_of(item);
+                if was_by_id.get(id) == Some(&item)
+                    && let Some(kept) = base_by_id.get(id)
+                {
+                    *slot = (*kept).clone();
+                }
+            }
+        }
         let (c, b) = (converted_base, base);
         keep_map(&self.materials, &c.materials, &b.materials, &mut out.materials);
         keep_map(&self.sections, &c.sections, &b.sections, &mut out.sections);
@@ -786,6 +896,7 @@ impl Model {
         keep_map(&self.ties, &c.ties, &b.ties, &mut out.ties);
         keep_map(&self.masses, &c.masses, &b.masses, &mut out.masses);
         keep_map(&self.springs, &c.springs, &b.springs, &mut out.springs);
+        keep_map(&self.connectors, &c.connectors, &b.connectors, &mut out.connectors);
         keep_map(&self.boundary_conditions, &c.boundary_conditions, &b.boundary_conditions, &mut out.boundary_conditions);
         keep_map(&self.loads, &c.loads, &b.loads, &mut out.loads);
         keep_map(&self.amplitudes, &c.amplitudes, &b.amplitudes, &mut out.amplitudes);
@@ -798,6 +909,7 @@ impl Model {
         keep_map(&self.relaxations, &c.relaxations, &b.relaxations, &mut out.relaxations);
         keep_map(&self.mesh_plans, &c.mesh_plans, &b.mesh_plans, &mut out.mesh_plans);
         keep_list(&self.stitches, &c.stitches, &b.stitches, &mut out.stitches);
+        keep_by_id(&self.instances, &c.instances, &b.instances, &mut out.instances, |inst| inst.id.as_str());
         Ok(out)
     }
 }
@@ -824,6 +936,43 @@ mod tests {
         assert_eq!(back.node(2), m.node(2));
         assert_eq!(back.node(3).unwrap().xyz, [0.005, 0.0, 0.0]);
         assert!(m.converted(&|_, v| Some(v * f64::MAX * 4.0)).is_err());
+    }
+
+    #[test]
+    fn round_trips_keep_unchanged_instances_by_id_across_reordering() {
+        let make = |id: &str, tx: f64| PartInstance {
+            id: id.into(),
+            occurrence_path: vec![1],
+            name: format!("Part:{id}"),
+            path: format!("Part:{id}"),
+            component: "Part".into(),
+            parent: None,
+            transform: [1.0, 0.0, 0.0, tx, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            bodies: vec![format!("B_{id}")],
+            visible: true,
+            suppressed: false,
+        };
+        let mut m = Model::default();
+        // Through millimetres and back each of these moves by an ulp, so only the by-id restore keeps them.
+        let to_mm = |q: Q, v: f64| (q == Q::Length).then_some(v * 1e3).or(Some(v));
+        let to_m = |q: Q, v: f64| (q == Q::Length).then(|| v / 1e3).or(Some(v));
+        let (x1, x2) = (7.1e-4, 1.05e-3);
+        assert_ne!(to_m(Q::Length, to_mm(Q::Length, x1).unwrap()).unwrap(), x1);
+        assert_ne!(to_m(Q::Length, to_mm(Q::Length, x2).unwrap()).unwrap(), x2);
+        let i1 = make("1", x1);
+        let i2 = make("2", x2);
+        m.set_instances(vec![i1.clone(), i2.clone()]).unwrap();
+        let mm = m.converted(&to_mm).unwrap();
+
+        let mut reordered = mm.clone();
+        reordered.set_instances(vec![mm.instances()[1].clone(), mm.instances()[0].clone(), make("3", 5.0)]).unwrap();
+
+        let back = reordered.from_converted(&mm, &m, &to_m).unwrap();
+        assert_eq!(back.instances().len(), 3);
+        assert_eq!(back.instances()[0], i2);
+        assert_eq!(back.instances()[1], i1);
+        assert_eq!(back.instances()[2].id, "3");
+        assert_eq!(back.instances()[2].origin(), [0.005, 0.0, 0.0]);
     }
 
     /// A general beam profile's areas convert as areas and its second moments and torsion

@@ -3,7 +3,7 @@
 //! A `.fieldcraft` file ([`write`], [`read`]; docs/formats/fieldcraft.md) is a ZIP package of four
 //! parts and the optional ones, stored uncompressed so each can be read with any unzip tool:
 //!
-//! - `fieldcraft.json`: the manifest. The format tag (`fieldcraft/5`), the program that wrote
+//! - `fieldcraft.json`: the manifest. The format tag (`fieldcraft/6`), the program that wrote
 //!   it, the geometry the model is built on (the SolidCraft design and the imported meshes,
 //!   each a path, the SHA-256 of its content and, for a mesh read in a unit of its own, that
 //!   unit; opened again when the model is), the view state
@@ -47,10 +47,12 @@ pub mod recovery;
 pub mod results;
 pub mod roots;
 pub mod stl;
+pub mod store;
 pub mod views;
 pub mod vol;
 pub mod vtk;
 pub mod vtu;
+pub mod zarr;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
@@ -62,10 +64,10 @@ use sha2::{Digest, Sha256};
 
 /// The format version of the files this version writes, and the latest it reads (it reads every
 /// earlier one through [`migrate`]).
-pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 6;
 
 /// The format tag of the files this version writes: `fieldcraft/<FORMAT_VERSION>`.
-pub const FORMAT: &str = "fieldcraft/5";
+pub const FORMAT: &str = "fieldcraft/6";
 
 /// The file name extension.
 pub const EXTENSION: &str = "fieldcraft";
@@ -134,7 +136,12 @@ pub(crate) fn model_error(part: &str, e: fieldcraft_model::Error) -> Error {
 
 /// The lower-case hexadecimal SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    hex(&Sha256::digest(bytes))
+}
+
+/// `bytes` as lower-case hexadecimal.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A file the model is built on: its path and the SHA-256 of the content that was opened, and
@@ -839,7 +846,8 @@ pub fn read_versioned(bytes: &[u8]) -> Result<(ModelFile, u32)> {
         Some(results::Decoded::OtherVersion(magic)) => (
             Vec::new(),
             Some(format!(
-                "the file's results were saved in another results encoding ({magic}; this version reads {}): it opens without them, solve again",
+                "the file's results were saved in another results encoding ({magic}{}; this version reads {}): it opens without them, solve again",
+                if results::is_newer(&magic) { ", a newer encoding than this version's" } else { "" },
                 String::from_utf8_lossy(results::MAGIC)
             )),
         ),

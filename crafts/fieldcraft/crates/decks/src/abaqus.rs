@@ -201,8 +201,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use fieldcraft_model::{
-    BeamProfile, BeamTheory, BoundaryCondition, ContactSurfaces, CouplingKind, Elastic, Element, ElementEdge, ElementKind, Hardening, Hyperelastic,
-    InitialPenetration, Integration, Load, Material, Model, OutputVariable, Plastic, Procedure, Resolved, Section, SectionKind, Step, Target,
+    BeamProfile, BeamTheory, BoundaryCondition, ConnectorKind, ContactSurfaces, CouplingKind, Elastic, Element, ElementEdge, ElementKind, Hardening,
+    Hyperelastic, InitialPenetration, Integration, Load, Material, Model, OutputVariable, Plastic, Procedure, Resolved, Section, SectionKind, Step,
+    Target,
 };
 
 use fieldcraft_model::units::Preset;
@@ -303,6 +304,7 @@ pub fn element_type(kind: ElementKind, section: &Section) -> std::result::Result
         (S::Solid {}, K::Tet10, ..) => "C3D10",
         (S::Solid {}, K::Wedge6, ..) => "C3D6",
         (S::Solid {}, K::Pyramid5, ..) => "C3D5",
+        (S::Solid {}, K::Pyramid13, ..) => return Err("pyramid13 elements (Abaqus has no 13-node pyramid)".into()),
         (S::Solid {}, K::Hex8, r, _) => ["C3D8", "C3D8R"][usize::from(r)],
         (S::Solid {}, K::Hex20, r, _) => ["C3D20", "C3D20R"][usize::from(r)],
         (S::Shell { .. }, K::Tri3, r, _) => ["S3", "S3R"][usize::from(r)],
@@ -533,14 +535,43 @@ fn check_expressible(model: &Model) -> Result<()> {
             }
         }
     }
-    let general = model.steps().iter().filter(|s| matches!(s.procedure, Procedure::Static {} | Procedure::NonlinearStatic(_))).count();
+    let general_steps: Vec<&Step> =
+        model.steps().iter().filter(|s| matches!(s.procedure, Procedure::Static {} | Procedure::NonlinearStatic(_))).collect();
+    for (idx, step) in general_steps.iter().enumerate() {
+        if let Procedure::NonlinearStatic(n) = &step.procedure
+            && let Some(target) = &n.continues_from
+            && (idx == 0 || general_steps.get(idx - 1).map(|p| p.name.as_str()) != Some(target.as_str()))
+        {
+            bad.insert(format!(
+                "step `{}`: continues from step `{target}`, which is not the immediately preceding general step (Abaqus carries state only from the general step directly before each step)",
+                step.name
+            ));
+        }
+    }
+    // Abaqus/Standard allows no general step after a Riks step in the same analysis (it needs a
+    // restart, which the writer does not write).
+    for pair in general_steps.windows(2) {
+        if let Procedure::NonlinearStatic(n) = &pair[0].procedure
+            && n.arc_length.is_some()
+        {
+            bad.insert(format!(
+                "step `{}`: an arc-length (Riks) step followed by step `{}` (Abaqus allows no general step after a Riks step without a restart; make the arc-length step the last)",
+                pair[0].name, pair[1].name
+            ));
+        }
+    }
+    let general = general_steps.len();
+    let unchained = general_steps
+        .windows(2)
+        .any(|w| !matches!(&w[1].procedure, Procedure::NonlinearStatic(n) if n.continues_from.as_deref() == Some(w[0].name.as_str())));
     let plastic_in_use = model.sections().values().find(|s| model.material(&s.material).is_some_and(|m| m.plastic.is_some()));
     if has_nonlinear_step(model)
         && general > 1
+        && unchained
         && let Some(section) = plastic_in_use
     {
         bad.insert(format!(
-            "plastic material `{}` in a deck of {general} general steps (Abaqus carries the plastic state from one general step to the next, while every model step starts from the undeformed state; write each step to its own deck)",
+            "plastic material `{}` in a deck of {general} general steps (Abaqus carries the plastic state from one general step to the next, while independent steps start from the undeformed state; chain them with `continues_from` or write each step to its own deck)",
             section.material
         ));
     }
@@ -599,6 +630,16 @@ enum DiscreteProperty {
         dofs: String,
         value: f64,
     },
+    /// Mechanical connector (`CONN3D2` / `CONN2D2`): `*CONNECTOR SECTION` + optional
+    /// `*ORIENTATION` and `*CONNECTOR BEHAVIOR`.
+    Connector {
+        kind: ConnectorKind,
+        frame: [[f64; 3]; 3],
+        orientation: Option<String>,
+        behavior: Option<String>,
+        stiffness: [f64; 6],
+        damping: [f64; 6],
+    },
 }
 
 /// The discrete elements of one definition: element type, element set, members and property.
@@ -628,7 +669,12 @@ fn discrete_groups<'r>(model: &Model, r: &'r Resolved) -> Result<Vec<DiscreteGro
     let mut groups: Vec<DiscreteGroup> = Vec::new();
     // The (definition, element type) the last group holds.
     let mut current: Option<(&str, &'static str)> = None;
-    let mut push = |name: &'r str, suffix: &str, element_type: &'static str, property: DiscreteProperty, member: (u32, Vec<u32>)| {
+    let mut push = |taken: &mut BTreeSet<String>,
+                    name: &'r str,
+                    suffix: &str,
+                    element_type: &'static str,
+                    property: DiscreteProperty,
+                    member: (u32, Vec<u32>)| {
         let key = (name, element_type);
         if current.as_ref() == Some(&key)
             && let Some(g) = groups.last_mut()
@@ -636,7 +682,7 @@ fn discrete_groups<'r>(model: &Model, r: &'r Resolved) -> Result<Vec<DiscreteGro
             g.members.push(member);
             return;
         }
-        let elset = crate::unique_name(&format!("{name}-{suffix}"), &mut taken);
+        let elset = crate::unique_name(&format!("{name}-{suffix}"), taken);
         groups.push(DiscreteGroup { element_type, elset, members: vec![member], property });
         current = Some(key);
     };
@@ -646,12 +692,12 @@ fn discrete_groups<'r>(model: &Model, r: &'r Resolved) -> Result<Vec<DiscreteGro
             if m.mass[0] != m.mass[1] || m.mass[0] != m.mass[2] {
                 bad.insert(format!("point mass `{}`: a mass that differs by direction (needs a local orientation, not written yet)", m.name));
             }
-            push(&m.name, "mass", "MASS", DiscreteProperty::Mass(m.mass[0]), (label()?, vec![m.node]));
+            push(&mut taken, &m.name, "mass", "MASS", DiscreteProperty::Mass(m.mass[0]), (label()?, vec![m.node]));
         }
     }
     for m in &r.masses {
         if m.inertia.iter().any(|c| *c != 0.0) {
-            push(&m.name, "inertia", "ROTARYI", DiscreteProperty::Inertia(m.inertia), (label()?, vec![m.node]));
+            push(&mut taken, &m.name, "inertia", "ROTARYI", DiscreteProperty::Inertia(m.inertia), (label()?, vec![m.node]));
         }
     }
     for s in &r.springs {
@@ -666,7 +712,264 @@ fn discrete_groups<'r>(model: &Model, r: &'r Resolved) -> Result<Vec<DiscreteGro
                 continue;
             }
         };
-        push(&s.name, what, element_type, DiscreteProperty::Spring { dashpot: s.dashpot, dofs, value: s.value }, (label()?, nodes));
+        push(&mut taken, &s.name, what, element_type, DiscreteProperty::Spring { dashpot: s.dashpot, dofs, value: s.value }, (label()?, nodes));
+    }
+    let rotational = model.rotational_nodes(|l| r.planar.contains_key(&l));
+    let rp_nodes: BTreeSet<u32> = r.reference_point_nodes.values().copied().collect();
+    let has_rot = |n: u32| rotational.contains(&n) || rp_nodes.contains(&n);
+    let scale = model.coordinate_scale();
+    let apart =
+        |a: u32, b: u32| -> Option<bool> { Some(!fieldcraft_model::connector::endpoints_coincide(model.label_xyz(a)?, model.label_xyz(b)?, scale)) };
+    // Nodes that carry rotational stiffness or restraints: shell/beam nodes, nodes whose active
+    // BCs across every step (optionally combined with grounded bushing rotational stiffness) span
+    // all 3 rotations, RPs whose emitted Abaqus coupling restrains all 3 rotations, nodes locked
+    // by a grounded rigid/slider connector, and nodes reached via chains of eligible connectors.
+    let mut rot_supported: BTreeSet<u32> = rotational.iter().copied().collect();
+    let bc_rot_mask = |bc: &BoundaryCondition| -> [bool; 3] {
+        match bc {
+            BoundaryCondition::Fixed { .. } => [true, true, true],
+            BoundaryCondition::Displacement { values, .. } => [3, 4, 5].map(|i| values.get(i).is_some_and(Option::is_some)),
+            BoundaryCondition::Symmetry { plane, .. } if !r.twist => match plane.axis() {
+                Some(0) => [false, true, true],
+                Some(1) => [true, false, true],
+                Some(2) => [true, true, false],
+                _ => [false, false, false],
+            },
+            _ => [false, false, false],
+        }
+    };
+    let steps = model.steps();
+    let mut bc_rot: BTreeMap<u32, [bool; 3]> = BTreeMap::new();
+    if steps.is_empty() {
+        for bc in model.boundary_conditions().values() {
+            let mask = bc_rot_mask(bc);
+            if mask.iter().any(|&h| h) {
+                for &node in r.target_nodes(bc.target()) {
+                    let entry = bc_rot.entry(node).or_insert([false; 3]);
+                    for (e, m) in entry.iter_mut().zip(mask) {
+                        *e |= m;
+                    }
+                }
+            }
+        }
+    } else {
+        for (i, step) in steps.iter().enumerate() {
+            let mut step_masks: BTreeMap<u32, [bool; 3]> = BTreeMap::new();
+            for name in &step.boundary_conditions {
+                let Some(bc) = model.boundary_condition(name) else { continue };
+                let mask = bc_rot_mask(bc);
+                if mask.iter().any(|&h| h) {
+                    for &node in r.target_nodes(bc.target()) {
+                        let entry = step_masks.entry(node).or_insert([false; 3]);
+                        for (e, m) in entry.iter_mut().zip(mask) {
+                            *e |= m;
+                        }
+                    }
+                }
+            }
+            if i == 0 {
+                bc_rot = step_masks;
+            } else {
+                bc_rot.retain(|node, held| {
+                    let Some(m) = step_masks.get(node) else { return false };
+                    for (h, s) in held.iter_mut().zip(m) {
+                        *h &= *s;
+                    }
+                    held.iter().any(|&h| h)
+                });
+            }
+        }
+    }
+    for (&node, &mask) in &bc_rot {
+        if mask.iter().all(|&h| h) {
+            rot_supported.insert(node);
+        }
+    }
+    for c in model.couplings().values() {
+        if let (Some(&rp), Some(set)) = (r.reference_point_nodes.get(&c.reference_point), r.sets.get(&c.set)) {
+            let restrains_all_rot = match c.kind {
+                CouplingKind::Kinematic => {
+                    ((1..=3).all(|d| c.dofs.contains(d)) && set.nodes.len() >= 3)
+                        || ((4..=6).all(|d| c.dofs.contains(d)) && set.nodes.iter().any(|n| rotational.contains(n)))
+                }
+                // `*DISTRIBUTING` on DOFs 1–3 leaves rotations 4–6 free unless DOFs 4–6 are also emitted.
+                CouplingKind::Distributing => (4..=6).all(|d| c.dofs.contains(d)) && set.nodes.len() >= 3,
+            };
+            if restrains_all_rot {
+                rot_supported.insert(rp);
+            }
+        }
+    }
+    let rot_axes_span_3d = |bc_mask: [bool; 3], extra_axes: &[[f64; 3]]| -> bool {
+        let mut g = [[0.0_f64; 3]; 3];
+        let mut axes = 0usize;
+        let mut add = |v: [f64; 3]| {
+            axes += 1;
+            for r in 0..3 {
+                for c in 0..3 {
+                    g[r][c] += v[r] * v[c];
+                }
+            }
+        };
+        for (k, &held) in bc_mask.iter().enumerate() {
+            if held {
+                let mut v = [0.0; 3];
+                v[k] = 1.0;
+                add(v);
+            }
+        }
+        for &v in extra_axes {
+            add(v);
+        }
+        let det = g[0][0] * (g[1][1] * g[2][2] - g[1][2] * g[2][1]) - g[0][1] * (g[1][0] * g[2][2] - g[1][2] * g[2][0])
+            + g[0][2] * (g[1][0] * g[2][1] - g[1][1] * g[2][0]);
+        // The axes span R^3 when det(g) exceeds the rounding of its evaluation. An entry sums `axes`
+        // products (two roundings each) and so carries (axes + 2) epsilon of trace(g); det is six
+        // products of three entries (two roundings each) summed by five additions.
+        let trace = g[0][0] + g[1][1] + g[2][2];
+        let rounding = 6.0 * (3.0 * (axes as f64 + 2.0) + 7.0) * f64::EPSILON * trace.powi(3);
+        det > rounding
+    };
+    let mut grounded_bush_axes: BTreeMap<u32, Vec<[f64; 3]>> = BTreeMap::new();
+    for c in &r.connectors {
+        if c.second.is_none() {
+            if matches!(c.kind, ConnectorKind::Rigid | ConnectorKind::Slider) {
+                rot_supported.insert(c.first);
+            } else if c.kind == ConnectorKind::Bushing && !r.is_planar() && has_rot(c.first) {
+                let entry = grounded_bush_axes.entry(c.first).or_default();
+                for (i, &k) in c.stiffness[3..].iter().enumerate() {
+                    if k > 0.0 {
+                        entry.push(c.frame[i]);
+                    }
+                }
+            }
+        }
+    }
+    for (node, axes) in &grounded_bush_axes {
+        if rot_axes_span_3d(bc_rot.get(node).copied().unwrap_or([false; 3]), axes) {
+            rot_supported.insert(*node);
+        }
+    }
+    let is_eligible_bushing = |c: &fieldcraft_model::ResolvedConnector| -> bool {
+        !r.is_planar() && c.kind == ConnectorKind::Bushing && has_rot(c.first) && c.second.is_some_and(has_rot)
+    };
+    loop {
+        let mut changed = false;
+        for c in &r.connectors {
+            let Some(b) = c.second else { continue };
+            let propagates_full =
+                (matches!(c.kind, ConnectorKind::Rigid | ConnectorKind::Slider) && !r.is_planar() && has_rot(c.first) && has_rot(b))
+                    || (is_eligible_bushing(c) && c.stiffness[3..].iter().all(|&k| k > 0.0));
+            if propagates_full {
+                if rot_supported.contains(&c.first) {
+                    changed |= rot_supported.insert(b);
+                } else if rot_supported.contains(&b) {
+                    changed |= rot_supported.insert(c.first);
+                }
+            } else if is_eligible_bushing(c) {
+                let axes: Vec<[f64; 3]> = (0..3).filter(|&i| c.stiffness[3 + i] > 0.0).map(|i| c.frame[i]).collect();
+                if rot_supported.contains(&c.first)
+                    && !rot_supported.contains(&b)
+                    && rot_axes_span_3d(bc_rot.get(&b).copied().unwrap_or([false; 3]), &axes)
+                {
+                    changed |= rot_supported.insert(b);
+                } else if rot_supported.contains(&b)
+                    && !rot_supported.contains(&c.first)
+                    && rot_axes_span_3d(bc_rot.get(&c.first).copied().unwrap_or([false; 3]), &axes)
+                {
+                    changed |= rot_supported.insert(c.first);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut connector_names: BTreeMap<(&str, &str), (Option<String>, Option<String>)> = BTreeMap::new();
+    for c in &r.connectors {
+        let has_beh = c.stiffness.iter().any(|&v| v > 0.0) || c.damping.iter().any(|&v| v > 0.0);
+        let (element_type, frame) = if r.is_planar() {
+            match c.kind {
+                ConnectorKind::Rigid => ("CONN2D2", c.frame),
+                ConnectorKind::Slider => {
+                    // `CONN2D2` requires local axis 3 along global Z, so keep e1 and e2 in XY.
+                    let e1 = [c.frame[0][0], c.frame[0][1], 0.0];
+                    let e2 = [-e1[1], e1[0], 0.0];
+                    ("CONN2D2", [e1, e2, [0.0, 0.0, 1.0]])
+                }
+                _ => {
+                    bad.insert(format!(
+                        "connector `{}`: {} connectors are not supported on Abaqus 2D `CONN2D2` elements (`CONN2D2` supports rigid and slider connectors)",
+                        c.name,
+                        c.kind.label()
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            ("CONN3D2", c.frame)
+        };
+        if c.kind == ConnectorKind::Bushing {
+            if !has_rot(c.first) || c.second.is_some_and(|b| !has_rot(b)) {
+                bad.insert(format!(
+                    "connector `{}`: Abaqus `BUSHING` activates rotational DOFs 4–6 on nodes without rotational stiffness, causing singularities on solid-only nodes (use a reference point or shell/beam node, or use axial `SPRING` elements)",
+                    c.name
+                ));
+                continue;
+            }
+            let has_full_rot_k = c.stiffness[3..].iter().all(|&k| k > 0.0);
+            let rot_ok = match c.second {
+                None => rot_supported.contains(&c.first) || has_full_rot_k,
+                Some(b) => {
+                    (rot_supported.contains(&c.first) && rot_supported.contains(&b))
+                        || (has_full_rot_k && (rot_supported.contains(&c.first) || rot_supported.contains(&b)))
+                }
+            };
+            if !rot_ok {
+                bad.insert(format!(
+                    "connector `{}`: Abaqus `BUSHING` activates rotational DOFs 4–6, leaving unconstrained rotational modes on reference point(s) without rotational stiffness or restraints (give all 3 rotational components positive stiffness, restrain/couple the reference point's rotations, or use `SPRING` elements)",
+                    c.name
+                ));
+                continue;
+            }
+        }
+        if c.kind == ConnectorKind::Spherical
+            && !has_beh
+            && let Some(b) = c.second
+            && !has_rot(c.first)
+            && apart(c.first, b) == Some(true)
+        {
+            bad.insert(format!(
+                "connector `{}`: a non-coincident Abaqus `JOIN` connector pivots at `second` using rotational DOFs on `first`, which node {} lacks (connect a reference point or shell/beam node as `first`)",
+                c.name, c.first
+            ));
+            continue;
+        }
+        let needs_ori = match c.kind {
+            ConnectorKind::Rigid => false,
+            ConnectorKind::Spherical => has_beh,
+            ConnectorKind::Hinge | ConnectorKind::Slider | ConnectorKind::Cylindrical | ConnectorKind::Planar | ConnectorKind::Bushing => true,
+        };
+        let (orientation, behavior) = connector_names
+            .entry((c.name.as_str(), element_type))
+            .or_insert_with(|| {
+                let ori = needs_ori.then(|| crate::unique_name(&format!("{}-ori", c.name), &mut taken));
+                let beh = has_beh.then(|| crate::unique_name(&format!("{}-beh", c.name), &mut taken));
+                (ori, beh)
+            })
+            .clone();
+        let nodes = match c.second {
+            Some(b) => vec![c.first, b],
+            None => vec![c.first],
+        };
+        push(
+            &mut taken,
+            &c.name,
+            "conn",
+            element_type,
+            DiscreteProperty::Connector { kind: c.kind, frame, orientation, behavior, stiffness: c.stiffness, damping: c.damping },
+            (label()?, nodes),
+        );
     }
     unsupported(FORMAT, bad)?;
     Ok(groups)
@@ -1043,6 +1346,51 @@ impl Deck {
                     self.line(if dofs.is_empty() { "," } else { dofs });
                     self.numbers_line("", &[*value])?;
                 }
+                DiscreteProperty::Connector { kind, frame, orientation, behavior, stiffness, damping } => {
+                    let abaqus_type = match kind {
+                        ConnectorKind::Rigid => "BEAM",
+                        ConnectorKind::Hinge => "HINGE",
+                        ConnectorKind::Slider => "TRANSLATOR",
+                        ConnectorKind::Cylindrical => "CYLINDRICAL",
+                        ConnectorKind::Spherical => {
+                            if behavior.is_some() {
+                                "JOIN, CARDAN"
+                            } else {
+                                "JOIN"
+                            }
+                        }
+                        ConnectorKind::Planar => "PLANAR",
+                        ConnectorKind::Bushing => "BUSHING",
+                    };
+                    if let Some(ori) = orientation {
+                        self.line(&format!("*ORIENTATION, NAME={ori}, SYSTEM=RECTANGULAR"));
+                        self.numbers_line("", &[frame[0][0], frame[0][1], frame[0][2], frame[1][0], frame[1][1], frame[1][2]])?;
+                        self.line("1, 0.0");
+                    }
+                    match behavior {
+                        Some(beh) => self.line(&format!("*CONNECTOR SECTION, ELSET={}, BEHAVIOR={beh}", g.elset)),
+                        None => self.line(&format!("*CONNECTOR SECTION, ELSET={}", g.elset)),
+                    }
+                    self.line(abaqus_type);
+                    if let Some(ori) = orientation {
+                        self.line(&format!("{ori},"));
+                    }
+                    if let Some(beh) = behavior {
+                        self.line(&format!("*CONNECTOR BEHAVIOR, NAME={beh}"));
+                        for (i, &k) in stiffness.iter().enumerate() {
+                            if k > 0.0 {
+                                self.line(&format!("*CONNECTOR ELASTICITY, COMPONENT={}", i + 1));
+                                self.numbers_line("", &[k])?;
+                            }
+                        }
+                        for (i, &c) in damping.iter().enumerate() {
+                            if c > 0.0 {
+                                self.line(&format!("*CONNECTOR DAMPING, COMPONENT={}", i + 1));
+                                self.numbers_line("", &[c])?;
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -1417,7 +1765,7 @@ impl Deck {
         match bc {
             BoundaryCondition::Fixed { .. } => self.line(&format!("{target}, ENCASTRE")),
             // Refused up front (check_expressible).
-            BoundaryCondition::Temperature { .. } => {}
+            BoundaryCondition::Temperature { .. } | BoundaryCondition::MagneticPotential { .. } => {}
             BoundaryCondition::Symmetry { plane, .. } if plane.axis().is_none() => {
                 return Err(no("an inclined symmetry plane in an axisymmetric model with twist"));
             }
@@ -1465,11 +1813,14 @@ impl Deck {
                 }
                 // Refused up front (check_expressible).
                 BoundaryCondition::Temperature { .. }
+                | BoundaryCondition::MagneticPotential { .. }
                 | BoundaryCondition::PerfectConductor { .. }
                 | BoundaryCondition::Conductor { .. }
                 | BoundaryCondition::WaveguidePort { .. }
                 | BoundaryCondition::Frictionless { .. }
-                | BoundaryCondition::Cylindrical { .. } => {}
+                | BoundaryCondition::Cylindrical { .. }
+                | BoundaryCondition::Absorbing { .. }
+                | BoundaryCondition::MatchedLayer { .. } => {}
                 BoundaryCondition::Displacement { values, .. } => {
                     for (dof, v) in (1u8..).zip(values) {
                         if let Some(v) = v {
@@ -1799,10 +2150,13 @@ impl Deck {
                     }
                 }
                 Procedure::ExplicitDynamic(_)
+                | Procedure::ImplicitDynamic(_)
                 | Procedure::HeatTransfer { .. }
                 | Procedure::CoupledTemperatureDisplacement {}
                 | Procedure::Cavity { .. }
-                | Procedure::Driven { .. } => {
+                | Procedure::Driven { .. }
+                | Procedure::Harmonic(_)
+                | Procedure::Magnetostatic {} => {
                     return Err(Error::Unsupported { format: FORMAT, what: format!("step `{}`: {} steps", step.name, step.procedure.name()) });
                 }
             }

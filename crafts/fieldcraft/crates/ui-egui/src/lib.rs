@@ -51,6 +51,7 @@ pub mod links;
 pub mod menu;
 pub mod navigation;
 pub mod node_move;
+pub mod orbit;
 pub mod palette;
 pub mod panels;
 pub mod path_panel;
@@ -63,6 +64,7 @@ pub mod samples;
 pub mod scene;
 pub mod selection;
 pub mod settings;
+mod settings_navigation;
 pub mod shell;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod spacemouse;
@@ -127,6 +129,8 @@ pub struct UiState {
     /// [`fieldcraft_render::glyphs::SIZE_RANGE`]).
     pub symbol_size: f64,
     pub perspective: bool,
+    /// Whether the theme in use is dark, as the Appearance settings put it into effect each frame;
+    /// setting it (the app bar's Light/Dark theme, `ui.set {dark}`) chooses Light or Dark there.
     pub dark: bool,
     /// The browser (left).
     pub show_tree: bool,
@@ -152,6 +156,10 @@ pub struct UiState {
     pub nav_preset: String,
     /// The wheel zooms the other way (remembered per user).
     pub reverse_zoom: bool,
+    /// The rest of the Navigation settings (Settings › Navigation; remembered per user), at the top
+    /// level under SolidCraft's names, so `ui.set {"free_orbit": true}` reaches one.
+    #[serde(flatten)]
+    pub navigation: navigation::NavSettings,
     /// The workspace shown, and its toolbar tab.
     pub workspace: Workspace,
     pub tab: Tab,
@@ -186,6 +194,7 @@ impl Default for UiState {
             status_bar: false,
             nav_preset: navigation::DEFAULT_PRESET.into(),
             reverse_zoom: false,
+            navigation: navigation::NavSettings::default(),
             workspace: Workspace::default(),
             tab: Tab::default(),
             palette: false,
@@ -251,12 +260,25 @@ pub struct ParamsDialog {
     /// The set Use selection made of the selection (`model.set.create`'s parameters): created on
     /// OK when the form still names it, so Cancel leaves the model as it was.
     pub pending_set: Option<Value>,
+    /// When editing a History step in place: its 0-based journal index (`edit.journal.step`).
+    pub edit_index: Option<usize>,
+    /// Session revision captured when the edit form opened, to reject stale submissions.
+    pub edit_revision: Option<u64>,
+    /// Display units label captured when the edit form opened, to prevent unit-mismatch replay.
+    pub edit_units: Option<String>,
 }
 
 /// A command that failed: its message, and the parameter it refused (path, form message).
 struct Failure {
     message: String,
     refused: Option<(String, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Invocation {
+    Direct,
+    Form,
+    Once,
 }
 
 /// The form a "Create …" button left, and where the item made goes in it.
@@ -319,6 +341,25 @@ pub struct PickState {
     checked: Option<u64>,
 }
 
+/// A drag moving the camera: its button, what it does, chosen as it starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Drag {
+    pub button: navigation::NavButton,
+    /// What the drag does (`None`: nothing to the camera).
+    pub mode: Option<NavMode>,
+    /// A left drag started on the model (a Ctrl + left drag from empty space orbits).
+    pub on_model: bool,
+    /// The point an orbit turns about, drawn as a marker while orbiting (`None`: the target).
+    pub pivot: Option<Vec3>,
+    /// The point this drag orbits about whenever it orbits, chosen where it started, so an orbit
+    /// resumed after the keys made it pan turns about the same point (`None`: the target).
+    pub about: Option<Vec3>,
+    /// The orbit takes the other orbit style (its free-orbit key was held).
+    pub flip: bool,
+    /// The orbit rolls the view instead (its Roll key was held).
+    pub roll: bool,
+}
+
 /// The viewport's renderer state.
 #[derive(Default)]
 pub struct Viewport {
@@ -348,10 +389,17 @@ pub struct Viewport {
     /// Frames left in which the model is framed again if part of it is out of the free part
     /// ([`framing::RECHECK_FRAMES`]).
     pub recheck: u8,
-    /// What the current drag does to the camera, chosen when it starts.
-    pub drag: Option<NavMode>,
-    /// The point the current orbit turns about (drawn as a marker while orbiting).
-    pub orbit_pivot: Option<Vec3>,
+    /// The drag moving the camera, chosen when it starts.
+    pub drag: Option<Drag>,
+    /// The point a trackpad or buttonless orbit turns about, chosen as the gesture begins and kept
+    /// while it goes on (`Some(None)`: the camera's target).
+    pub gesture_pivot: Option<Option<Vec3>>,
+    /// A two-finger scroll is orbiting: its point stays while the scroll goes on, through frames
+    /// with no scroll, until the pointer moves, a button goes down or the keys stop it orbiting.
+    pub scroll_orbiting: bool,
+    /// The point the view orbits about this frame, drawn as a marker (`None`: not orbiting, or
+    /// about the view's centre).
+    pub marker: Option<Vec3>,
     /// The item the open context menu was opened on (a datum or a partition), if any.
     pub menu_target: Option<menu::Target>,
 }
@@ -524,8 +572,18 @@ pub struct ModelApp {
     symbols: (Option<u64>, Scene, Drawn),
     /// The symbols of the step a results plot shows, and the model revision and step they are of.
     step_glyphs: (Option<(u64, String)>, Glyphs),
-    /// The theme last applied to the context.
-    styled: Option<bool>,
+    /// Whether the theme last put into effect is dark: what [`UiState::dark`] was set to. A
+    /// change of `ui.dark` from it (the app bar's Light/Dark theme, `ui.set {dark}`) is a theme
+    /// choice, kept in the Appearance settings at the next frame.
+    shown_dark: bool,
+    /// Whether the operating system is dark, as the window last said (the Day and Night themes).
+    pub(crate) system_dark: bool,
+    /// The Appearance settings in effect (Settings › Appearance); `prefs` holds them as last
+    /// saved.
+    pub(crate) appearance: solidcraft_ui_kit::prefs_appearance::AppearanceSettings,
+    /// A pointer button was held at this frame's start: a change of the Appearance settings is
+    /// kept in the preferences once it is let go, not at each frame of a drag (a scale slider).
+    pointer_held: bool,
     /// Input injected by the control channel, fed to egui one pointer event per frame.
     pub synthetic: Vec<egui::Event>,
     synthetic_mods: egui::Modifiers,
@@ -598,10 +656,18 @@ pub struct ModelApp {
     pub host: HostChrome,
     /// The command search's query.
     pub palette_text: String,
+    /// The ribbon's closed search field was clicked: the search opens at the start of the next
+    /// frame. Opened in the same frame, the kit's one search editor would be drawn twice, in the
+    /// ribbon and in the popup, on two layers, which egui refuses (a debug assertion).
+    search_opening: bool,
     /// Browser sections that are unfolded.
     pub tree_open: std::collections::BTreeSet<String>,
     /// The History runs shown one command at a time (their first journal position).
     pub timeline_open: std::collections::BTreeSet<usize>,
+    /// The last single-click History roll, so click 2 of a double-click restores it before editing.
+    pub(crate) last_timeline_roll: Option<timeline::RecentRoll>,
+    /// The open right-click menu on a History step chip.
+    pub(crate) timeline_menu: Option<timeline::StepMenu>,
     /// The definition selected in the browser: (kind, name), its properties on the right.
     pub selected: Option<(browser::Def, String)>,
     /// The edge seed selected in the browser (by its edge), its properties on the right; never
@@ -658,10 +724,15 @@ pub fn register_picture_drawer() {
     fieldcraft_engine::view::register_drawer(Box::new(|f, w, h| fieldcraft_gpu::capture::rgba_shared(&f.scene, &[&f.symbols], &f.cam, w, h)));
 }
 
+/// Maximum synchronous commands run on the UI thread per frame before deferring to the next
+/// frame or a background job, so drawing is not starved.
+pub(crate) const PER_FRAME: usize = 64;
+
 impl ModelApp {
     pub fn new(mut session: Session) -> ModelApp {
         // The window's own model: its commands count as clicks unless said otherwise.
         session.origin.get_or_insert(fieldcraft_engine::usage::Origin::Ui);
+        session.usage.get_or_insert_with(|| Arc::new(fieldcraft_engine::usage::Recorder::new()));
         ModelApp {
             session,
             ui: UiState::default(),
@@ -708,7 +779,11 @@ impl ModelApp {
             scene: (None, Scene::default(), Aabb3::EMPTY),
             symbols: (None, Scene::default(), Drawn::default()),
             step_glyphs: (None, Glyphs::default()),
-            styled: None,
+            // [`UiState::dark`]'s default.
+            shown_dark: true,
+            system_dark: false,
+            appearance: Default::default(),
+            pointer_held: false,
             synthetic: Vec::new(),
             synthetic_mods: egui::Modifiers::default(),
             driven: false,
@@ -745,8 +820,11 @@ impl ModelApp {
             embedded: false,
             host: HostChrome::default(),
             palette_text: String::new(),
+            search_opening: false,
             tree_open: document::TREE_OPEN.into_iter().map(str::to_string).collect(),
             timeline_open: Default::default(),
+            last_timeline_roll: None,
+            timeline_menu: None,
             selected: None,
             selected_seed: None,
             selected_mesh: false,
@@ -780,12 +858,18 @@ impl ModelApp {
         self.session.spacemouse = self.prefs.spacemouse;
         self.ui.nav_preset = self.prefs.nav_preset.clone();
         self.ui.reverse_zoom = self.prefs.reverse_zoom;
+        self.ui.navigation = self.prefs.navigation.clone();
         self.ui.browser_width = self.prefs.browser_width;
         self.ui.browser_collapsed = self.prefs.browser_collapsed;
         self.ui.browser_float = self.prefs.browser_float;
         self.ui.browser_eye_left = self.prefs.browser_eye_left;
         self.ui.status_bar = self.prefs.status_bar;
         self.ui.history_dock = self.prefs.history_dock;
+        // The theme the window opens in; one that follows the system is corrected at the first
+        // frame, once the window says how the system is.
+        self.appearance = self.prefs.appearance();
+        self.ui.dark = theme::appearance_dark(&self.appearance, self.system_dark);
+        self.shown_dark = self.ui.dark;
         self.panels = panels::PanelHost::from_prefs(&self.prefs, false).map_err(|e| log::warn!("panel host hydrate failed: {e}")).ok();
         if let Some(panels) = &self.panels {
             self.ui.browser_width = panels.browser_width();
@@ -827,19 +911,24 @@ impl ModelApp {
     /// Run a command with JSON parameters: what every panel, the control channel and scripts
     /// do. The result or the error goes to the status bar.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.run_form(id, params, false).map_err(|f| f.message)
+        self.run_command(id, params, Invocation::Direct).map_err(|f| f.message)
     }
 
-    /// [`Self::run`], from a form when `form`: a refused parameter is then named by its field's
-    /// label (the engine's message names its key, which agents need).
+    /// Run a one-time action on a browser item. Its report is available after the item is removed.
+    fn run_once(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.run_command(id, params, Invocation::Once).map_err(|f| f.message)
+    }
+
+    /// In a form, name a refused parameter by its field label. Direct callers need its key.
     #[allow(clippy::disallowed_methods, reason = "the window's quick commands; long ones (`files::is_long`) start as jobs")]
-    fn run_form(&mut self, id: &str, params: Value, form: bool) -> Result<Value, Failure> {
+    fn run_command(&mut self, id: &str, params: Value, invocation: Invocation) -> Result<Value, Failure> {
         self.ensure_idle().map_err(|message| Failure { message, refused: None })?;
         let (revision, view) = (self.session.revision(), self.session.view.clone());
-        let label = command_label(id);
+        let spec = fieldcraft_engine::find_command(id);
+        let label = spec.map_or(id, |c| c.label);
         let r = self.session.execute(id, &params).map_err(|e| match e {
             EngineError::Param(p) => {
-                let message = if form { p.for_form() } else { p.for_agents() };
+                let message = if invocation == Invocation::Form { p.for_form() } else { p.for_agents() };
                 let shown = p.for_form();
                 Failure { refused: Some((p.path, shown)), message }
             }
@@ -862,6 +951,9 @@ impl ModelApp {
         // A view change (hide, show) draws the model again, as an edit does.
         if changed || self.session.view != view {
             self.model_changed();
+        }
+        if changed && id != "edit.journal.step" && self.dialog.as_ref().is_some_and(|d| d.edit_index.is_some()) {
+            self.dialog = None;
         }
         // The results display commands reply with what is shown, which the viewport shows.
         let display = (id.starts_with("results.") && id != "results.reactions") || id == "solve.run";
@@ -902,7 +994,7 @@ impl ModelApp {
             self.follow_stage(id);
         }
         match &r {
-            Ok(v) if v.is_null() || (changed && !matches!(id, "deck.read" | "mesh.clear")) || display => {
+            Ok(v) if v.is_null() || (changed && !spec.is_some_and(|c| c.shows_change_report())) || display => {
                 self.set_status(reply::done(id, label, &params, v), false)
             }
             // Saving and writing a deck say what they wrote, in a sentence (A4-6).
@@ -916,7 +1008,13 @@ impl ModelApp {
                     // Kept with their units: a live reply runs again in whatever units are shown then.
                     let params = self.session.params_with_units(id, &params);
                     crate::context::opened(self, crate::context::Opened::Reply);
-                    self.reply = Some(reply::Reply { command: id.to_string(), label: label.to_string(), params, value: v.clone() });
+                    self.reply = Some(reply::Reply {
+                        command: id.to_string(),
+                        label: label.to_string(),
+                        params,
+                        value: v.clone(),
+                        can_rerun: invocation != Invocation::Once && !reply::NO_RERUN.contains(&id),
+                    });
                 }
                 self.set_status(line, false)
             }
@@ -1096,8 +1194,56 @@ impl ModelApp {
                 opening: self.forms_opened,
                 back: None,
                 pending_set: None,
+                edit_index: None,
+                edit_revision: None,
+                edit_units: None,
             });
         }
+    }
+
+    /// Open a command's parameter form pre-filled from journal step `index` (in display units)
+    /// for in-place editing (`edit.journal.step`).
+    pub fn open_journal_step_edit(&mut self, index: usize) -> bool {
+        let Some((cmd, params)) = self.session.journal.get(index).cloned() else {
+            self.set_status("That History step is no longer in the journal", false);
+            return false;
+        };
+        if !fieldcraft_engine::is_journal_step_editable(&cmd) {
+            self.set_status("That command cannot be edited in place", false);
+            return false;
+        }
+        let Some(spec) = fieldcraft_engine::find_command(&cmd) else {
+            return false;
+        };
+        let shown = self.session.journal_params_shown(&cmd, &params);
+        let filled = spec.form.map_or(shown.clone(), |form| fieldcraft_engine::schema::prefill(form, &shown));
+        self.follow_stage(spec.id);
+        self.forms_opened = self.forms_opened.wrapping_add(1);
+        self.refused = None;
+        crate::context::opened(self, crate::context::Opened::Form);
+        self.dialog = Some(ParamsDialog {
+            command: spec.id,
+            text: filled.to_string(),
+            error: None,
+            refused: None,
+            touched: Default::default(),
+            attempted: false,
+            opening: self.forms_opened,
+            back: None,
+            pending_set: None,
+            edit_index: Some(index),
+            edit_revision: Some(self.session.revision()),
+            edit_units: Some(self.session.units().label()),
+        });
+        if let Some(kind) = browser::Def::ALL.into_iter().find(|k| k.command("create") == spec.id || k.command("edit") == spec.id)
+            && let Some(name) = shown.get("name").and_then(Value::as_str)
+            && kind.exists(&self.session.model, name)
+        {
+            self.selected = Some((kind, name.to_string()));
+            self.selected_mesh = false;
+            self.selected_seed = None;
+        }
+        true
     }
 
     /// The parameters mesher `id` last ran with in this model (its journal), while the mesh it
@@ -1140,6 +1286,9 @@ impl ModelApp {
     /// is cancelled. A provider that opens no form (a file picker, a missing requirement) leaves
     /// the form as it was.
     pub fn create_from_form(&mut self, collection: fieldcraft_engine::schema::Collection, path: String) {
+        if self.dialog.as_ref().is_some_and(|d| d.edit_index.is_some()) {
+            return;
+        }
         let Some(parent) = self.dialog.take() else { return };
         let before = self.session.names(collection);
         let provider = collection.requirement().provider();
@@ -1193,6 +1342,23 @@ impl ModelApp {
     /// Run the open parameter form; it closes when the command succeeds.
     #[allow(clippy::disallowed_methods, reason = "creates the form's new set, and takes it back when the form's command fails")]
     pub fn run_dialog(&mut self) -> Result<Value, String> {
+        if let Some(index) = self.dialog.as_ref().and_then(|d| d.edit_index) {
+            self.check_journal_edit_fresh(index)?;
+            let (_, params) = self.dialog_params()?;
+            return match self.run_command("edit.journal.step", json!({"index": index, "params": params}), Invocation::Form) {
+                Ok(v) => {
+                    self.form_done();
+                    Ok(v)
+                }
+                Err(Failure { message, refused }) => {
+                    if let Some(open) = self.dialog.as_mut() {
+                        open.error = Some(message.clone());
+                        open.refused = refused;
+                    }
+                    Err(message)
+                }
+            };
+        }
         let (command, params) = self.dialog_params()?;
         // The set Use selection made, when the form still names it: created first, and taken back
         // if the command then fails.
@@ -1209,7 +1375,7 @@ impl ModelApp {
             }
             return Err(message);
         }
-        match self.run_form(command, params, true) {
+        match self.run_command(command, params, Invocation::Form) {
             Ok(v) => {
                 self.form_done();
                 Ok(v)
@@ -1325,6 +1491,9 @@ impl ModelApp {
             return;
         }
         self.shown_units = units;
+        if self.dialog.as_ref().is_some_and(|d| d.edit_index.is_some()) {
+            self.dialog = None;
+        }
         if let Some(old) = self.probe.take() {
             let mut params = json!({"step": old.step, "nodes": [old.node], "mode": old.mode});
             if let Some(frame) = old.frame {
@@ -1406,7 +1575,7 @@ impl ModelApp {
         let mut h = std::hash::DefaultHasher::new();
         let plot = self.plot.1.as_ref().map(|p| Arc::as_ptr(p) as usize);
         let marks = fieldcraft_engine::view::geometry_marks(&self.session).map(|m| m as *const _ as usize);
-        (self.revision, self.ui.style, self.ui.show(), self.ui.dark, plot, self.selected_datum(), marks).hash(&mut h);
+        (self.revision, self.ui.style, self.ui.show(), self.ui.dark, theme::revision(), plot, self.selected_datum(), marks).hash(&mut h);
         self.session.section.map(|p| [p.origin.x, p.origin.y, p.origin.z, p.normal.x, p.normal.y, p.normal.z].map(f64::to_bits)).hash(&mut h);
         if let Some((_, view)) = fieldcraft_engine::external_view::visible(&self.session) {
             (self.session.external_generation(), view.frame, view.association, &view.field, view.component, &view.displacement, view.scale.to_bits())
@@ -1444,13 +1613,13 @@ impl ModelApp {
         if self.plot.0 != key {
             self.display();
             let still = key.as_ref().map(|k| PlotKey { frame: None, ..k.clone() });
+            let bodies: Vec<&str> = self.pick.names.iter().map(|n| n.name.as_str()).collect();
             if self.prepared.0 != still {
                 let pick = key.as_ref().map(|k| k.pick).unwrap_or_default();
-                let bodies: Vec<&str> = self.pick.names.iter().map(|n| n.name.as_str()).collect();
                 self.prepared = (still, results::prepare(&self.session, &self.display.1, pick, &bodies).unwrap_or_default());
             }
             let frame = key.as_ref().and_then(|k| k.frame);
-            let p = key.as_ref().and_then(|_| results::plot(&self.session, &self.display.1, frame, &self.prepared.1));
+            let p = key.as_ref().and_then(|_| results::plot(&self.session, &self.display.1, &bodies, frame, &self.prepared.1));
             self.plot = (key, p.map(Arc::new));
         }
         self.plot.1.clone()
@@ -1627,6 +1796,37 @@ impl ModelApp {
         ))
     }
 
+    /// Linear static steps of the model, by name, for the contact dialog and Check Model's
+    /// one-click conversion to nonlinear static.
+    pub(crate) fn linear_static_steps(&self) -> Vec<String> {
+        self.session.model.steps().iter().filter(|s| matches!(s.procedure, fieldcraft_model::Procedure::Static {})).map(|s| s.name.clone()).collect()
+    }
+
+    /// Linear static steps to warn about while a contact dialog is open.
+    pub(crate) fn contact_linear_steps(&self) -> Vec<String> {
+        let Some(d) = self.dialog.as_ref() else { return Vec::new() };
+        let contact = matches!(d.command, "interaction.contact.pair" | "interaction.contact.general" | "interaction.contact.edit")
+            || (d.command == "interaction.contact.find"
+                && serde_json::from_str::<Value>(&d.text).ok().and_then(|p| p.get("create").and_then(Value::as_bool)) == Some(true));
+        if contact { self.linear_static_steps() } else { Vec::new() }
+    }
+
+    /// Switch linear static step `step` to a small-sliding, one-increment nonlinear static step
+    /// via `model.step.edit`.
+    pub(crate) fn make_step_nonlinear(&mut self, step: &str) -> Result<Value, String> {
+        self.run(
+            "model.step.edit",
+            json!({
+                "name": step,
+                "procedure": {
+                    "type": "nonlinear_static",
+                    "nonlinear_geometry": false,
+                    "initial_increment": 1.0,
+                }
+            }),
+        )
+    }
+
     /// Whether the Relax Nodes form is open.
     pub fn relaxing(&self) -> bool {
         self.dialog.as_ref().is_some_and(|d| d.command == "mesh.node.relax")
@@ -1743,7 +1943,17 @@ impl ModelApp {
         external.hash(&mut h);
         let plot = self.plot.1.as_ref().map(|p| Arc::as_ptr(p) as usize);
         let show = self.ui.show();
-        (self.revision, show.loads, show.interactions, self.ui.result_symbols, self.ui.dark, plot, unit.map(|u| u.0), self.highlighted())
+        (
+            self.revision,
+            show.loads,
+            show.interactions,
+            self.ui.result_symbols,
+            self.ui.dark,
+            theme::revision(),
+            plot,
+            unit.map(|u| u.0),
+            self.highlighted(),
+        )
             .hash(&mut h);
         let key = h.finish();
         if self.symbols.0 != Some(key) {
@@ -2274,6 +2484,7 @@ impl ModelApp {
     pub fn use_selection_in_dialog(&mut self) -> Result<(), String> {
         let Some(d) = self.dialog.as_ref() else { return Err("no command form is open".into()) };
         let command = d.command;
+        let editing = d.edit_index.is_some();
         if self.pick.selection.is_empty() {
             return Err("nothing is selected".into());
         }
@@ -2314,9 +2525,13 @@ impl ModelApp {
                 let base = params.get("name").and_then(Value::as_str).map(|n| format!("{n}-set"));
                 let set = self.selection_set(base.as_deref())?;
                 // A set with exactly these members is used as it is; otherwise the new one is made
-                // on OK ([`ParamsDialog::pending_set`]).
+                // on OK ([`ParamsDialog::pending_set`]) — except when editing in place, where
+                // creating a new set is not supported.
                 let (name, pending) = match selection::same_set(&self.session.model, &set) {
                     Some(existing) => (existing, None),
+                    None if editing => {
+                        return Err("cannot create a new set while editing a History step; choose an existing set".into());
+                    }
                     None => (set.get("name").and_then(Value::as_str).unwrap_or_default().to_string(), Some(set)),
                 };
                 if let Some(open) = self.dialog.as_mut() {
@@ -2471,14 +2686,7 @@ impl ModelApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         let _lang = crate::i18n::scope(&self.prefs.language);
         self.now = ctx.input(|i| i.time);
-        if self.styled != Some(self.ui.dark) {
-            theme::apply(ctx, self.ui.dark);
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.services.system_fonts {
-                fonts::install(ctx);
-            }
-            self.styled = Some(self.ui.dark);
-        }
+        self.apply_appearance(ctx);
         self.drain_control(ctx);
         // A `view.spacemouse.set` (the control channel, the command search) is kept and applied.
         self.sync_spacemouse();
@@ -2647,12 +2855,13 @@ impl ModelApp {
         {
             self.ask_delete(kind, &name);
         }
-        // The command search: S (as in SolidCraft) or Cmd/Ctrl+K. A host with its own search
-        // keeps the keys for it.
-        let search = !self.host.chrome
-            && ctx.input_mut(|i| {
-            i.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::K)) || i.consume_key(egui::Modifiers::NONE, egui::Key::S)
-        });
+        // The command search: S (as in SolidCraft), Cmd/Ctrl+K, or a click on the ribbon's field
+        // last frame. A host with its own search keeps the keys for it.
+        let search = std::mem::take(&mut self.search_opening)
+            || (!self.host.chrome
+                && ctx.input_mut(|i| {
+                    i.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::K)) || i.consume_key(egui::Modifiers::NONE, egui::Key::S)
+                }));
         if search {
             self.ui.palette = true;
             self.ui.menu = None;
@@ -2867,6 +3076,70 @@ impl ModelApp {
         }
     }
 
+    /// Take `settings` as the Appearance settings (Settings › Appearance; a scale out of the kit's
+    /// range keeps the one there is). The next frame puts them into effect and, once no pointer is
+    /// held, keeps them in the preferences ([`ModelApp::apply_appearance`]).
+    pub(crate) fn keep_appearance(&mut self, mut settings: solidcraft_ui_kit::prefs_appearance::AppearanceSettings) {
+        if !solidcraft_ui_kit::prefs_appearance::UI_SCALE.contains(&settings.ui_scale) {
+            settings.ui_scale = self.appearance.ui_scale;
+        }
+        self.appearance = settings;
+    }
+
+    /// Light (`dark` false) or Dark as the one theme: the app bar's theme button and
+    /// `ui.set {dark}`. It is the Appearance theme from then on, even when it is the tone a theme
+    /// following the system or a theme file shows already.
+    pub(crate) fn choose_theme_mode(&mut self, dark: bool) {
+        let mut settings = self.appearance.clone();
+        settings.theme = if dark { "dark" } else { "light" }.into();
+        self.keep_appearance(settings);
+        self.settings_edited.appearance.theme = None;
+        self.ui.dark = dark;
+        self.shown_dark = dark;
+    }
+
+    /// Once a frame, before anything is drawn: the theme chosen with `ui.dark` (the app bar's
+    /// Light/Dark theme, `ui.set {dark}`) kept as the Appearance theme, the zoom shortcuts taken
+    /// into the interface scale, and the Appearance settings put into effect
+    /// ([`theme::apply_appearance`]); `ui.dark` then says whether the theme in use is dark.
+    fn apply_appearance(&mut self, ctx: &egui::Context) {
+        if self.ui.dark != self.shown_dark {
+            self.choose_theme_mode(self.ui.dark);
+        }
+        let mut settings = self.appearance.clone();
+        solidcraft_ui_kit::prefs_appearance::zoom_shortcuts(ctx, &mut settings.ui_scale);
+        if settings.ui_scale != self.appearance.ui_scale {
+            self.settings_edited.appearance.ui_scale = None;
+            self.keep_appearance(settings);
+        }
+        self.put_appearance_in_effect(ctx);
+        // Kept once the pointer is let go, so a dragged slider does not write the file each frame;
+        // a write that fails is tried again at its retry time, for which a frame is asked.
+        self.pointer_held = ctx.input(|i| i.pointer.any_down());
+        if !self.pointer_held && self.appearance != self.prefs.appearance() {
+            let now = web_time::Instant::now();
+            self.save_prefs_at(now);
+            if let Some(retry) = &self.prefs_retry {
+                ctx.request_repaint_after(retry.next_attempt.saturating_duration_since(now));
+            }
+        }
+    }
+
+    /// Put the Appearance settings as they are now into effect on `ctx`: the frame's start does
+    /// it, and `ui.render` before it draws, so a `ui.settings` of the same control drain shows.
+    pub(crate) fn put_appearance_in_effect(&mut self, ctx: &egui::Context) {
+        if let Some(theme) = ctx.system_theme() {
+            self.system_dark = theme == egui::Theme::Dark;
+        }
+        let applied = theme::apply_appearance(ctx, &self.appearance, self.system_dark);
+        self.ui.dark = applied.dark;
+        self.shown_dark = applied.dark;
+        #[cfg(not(target_arch = "wasm32"))]
+        if applied.restyled && self.services.system_fonts {
+            fonts::install(ctx);
+        }
+    }
+
     pub(crate) fn save_prefs(&mut self) {
         self.save_prefs_at(web_time::Instant::now());
     }
@@ -2895,12 +3168,14 @@ impl ModelApp {
         let u = &self.ui;
         let ui_changed = u.nav_preset != p.nav_preset
             || u.reverse_zoom != p.reverse_zoom
+            || u.navigation != p.navigation
             || u.browser_width != p.browser_width
             || u.browser_collapsed != p.browser_collapsed
             || u.browser_float != p.browser_float
             || u.browser_eye_left != p.browser_eye_left
             || u.status_bar != p.status_bar
-            || u.history_dock != p.history_dock;
+            || u.history_dock != p.history_dock
+            || (!self.pointer_held && self.appearance != p.appearance());
         if !panel_dirty && !ui_changed {
             self.prefs_retry = None;
             return;
@@ -2911,12 +3186,16 @@ impl ModelApp {
         let mut next = self.prefs.clone();
         next.nav_preset = self.ui.nav_preset.clone();
         next.reverse_zoom = self.ui.reverse_zoom;
+        next.navigation = self.ui.navigation.clone();
         next.browser_width = self.ui.browser_width;
         next.browser_collapsed = self.ui.browser_collapsed;
         next.browser_float = self.ui.browser_float;
         next.browser_eye_left = self.ui.browser_eye_left;
         next.status_bar = self.ui.status_bar;
         next.history_dock = self.ui.history_dock;
+        if !self.pointer_held {
+            next.set_appearance(self.appearance.clone());
+        }
         if panel_dirty {
             match self.panels.as_ref().map(panels::PanelHost::encode_prefs_layout) {
                 Some(panels::store::EncodedLayout::Ready(raw)) => next.panel_layout = Some(raw),
@@ -2958,9 +3237,6 @@ impl ModelApp {
     }
 
     fn drain_control(&mut self, ctx: &egui::Context) {
-        /// Requests run on this thread, so a flood would starve drawing; the rest wait for the
-        /// next frame.
-        const PER_FRAME: usize = 64;
         let Some(rx) = self.control_rx.take() else { return };
         for _ in 0..PER_FRAME {
             let Ok(req) = rx.try_recv() else { break };
@@ -4777,6 +5053,44 @@ mod tests {
         frame(&mut app);
         assert!(app.layout.contains_key("palette") && app.layout.contains_key("toolbar_dropdown"), "{:?}", app.layout.keys());
         assert_eq!(app.ui.workspace, Workspace::Prepare);
+    }
+
+    /// A click on the ribbon's closed search field opens the search from the next frame, so the
+    /// kit's one search editor is never drawn in the ribbon and in the popup in the same frame: on
+    /// two layers in one frame egui stops a debug build ("Widget … changed layer_id during the
+    /// frame"). The test profile has no debug assertions, so the frame order is checked instead.
+    #[test]
+    fn the_search_opens_the_frame_after_its_field_is_clicked() {
+        let mut app = ModelApp::new(Session::default());
+        let ctx = egui::Context::default();
+        let draw = |app: &mut ModelApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            });
+            out.textures_delta.clear();
+            out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay)
+        };
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let at = region(&app, "ribbon:search").center();
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        draw(&mut app, vec![egui::Event::PointerMoved(at)]);
+        draw(&mut app, vec![press(true)]);
+        // The click lands in this frame, after the ribbon has drawn its closed field.
+        let delay = draw(&mut app, vec![press(false)]);
+        assert!(!app.ui.palette && !app.layout.contains_key("palette"), "the search opened in the frame of the click");
+        assert_eq!(delay, Some(std::time::Duration::ZERO), "the next frame is asked for at once");
+        draw(&mut app, vec![]);
+        assert!(app.ui.palette && app.layout.contains_key("palette"), "the next frame opens the search: {:?}", app.layout.keys());
+        // Drawn once from then on: the ribbon leaves its field to the open search.
+        draw(&mut app, vec![]);
+        assert!(app.ui.palette, "the search stays open");
     }
 
     /// No entry is lost: on every tab, at a wide and a narrow window, every catalogue entry is a

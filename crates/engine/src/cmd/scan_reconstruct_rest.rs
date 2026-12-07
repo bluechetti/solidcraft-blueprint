@@ -132,10 +132,10 @@ fn tried(s: &mut Session, round: &mut ScanRestRound, command: String, params: Va
     let mark = s.checkpoint();
     let done = run(s, &command, params);
     let verdict = done.as_ref().ok().and_then(|r| r.get("fit").and_then(|f| f.get("verdict")).and_then(Value::as_str).map(str::to_owned));
-    match verdict.as_deref() {
-        Some("first" | "better") => round.kept.push(command),
+    match done.as_ref().is_ok_and(|r| super::super::step_fit::keeps(r.get("fit"), false)) {
+        true => round.kept.push(command),
         // Refused, or no closer: taken back, and said why.
-        _ => {
+        false => {
             s.restore_checkpoint(mark)?;
             let why = match (&done, verdict) {
                 (Err(e), _) => format!("refused: {e}"),
@@ -288,6 +288,20 @@ pub(super) fn losses_after(rest: Option<&Value>, verdict: Option<&Value>) -> Vec
 /// under it the two are as good, and the route's model is the one with features to edit.
 const SECOND_TRY_MARGIN: f64 = 0.02;
 
+/// A verdict's fit ([`solidcraft_scan::verdict::Fit`]): how the model it judged holds the scan.
+fn fit_of(verdict: &Value) -> Option<solidcraft_scan::verdict::Fit> {
+    let num = |key: &str| verdict.get(key).and_then(Value::as_f64);
+    Some(solidcraft_scan::verdict::Fit {
+        scan_within: num("scan_within")?,
+        model_within: num("model_within")?,
+        target: num("target")?,
+        feature_off: verdict
+            .get("issues")
+            .and_then(Value::as_array)
+            .is_some_and(|issues| issues.iter().any(|i| i.get("code").and_then(Value::as_str) == Some("feature_off"))),
+    })
+}
+
 /// The clean steps Survey may name that Scan to CAD runs, as the scripted benchmark does.
 const CLEAN: [&str; 5] = ["scan.repair", "scan.remove_floating", "scan.fill_holes", "scan.tolerance", "scan.denoise"];
 
@@ -311,9 +325,21 @@ pub(super) fn to_cad(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let second = match p.get("second_try").filter(|v| !v.is_null()) {
-        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`second_try` is true or false"))?,
-        None => true,
+        Some(v) => Some(v.as_bool().ok_or_else(|| bad(cmd, "`second_try` is true or false"))?),
+        None => None,
     };
+    // The kind of model wanted: as asked here, else as the plan keeps it, else the best of the two.
+    use solidcraft_doc::scan_plan::Want;
+    let want = match super::super::plan::want_given(p, cmd)? {
+        Some(asked) => asked,
+        None => s.doc.scan_plans.get(&scan).and_then(|plan| plan.want),
+    };
+    if want == Some(Want::Exact) && second == Some(false) {
+        return Err(bad(cmd, "`want: exact` wraps the scan and `second_try: false` forbids the wrap: give one"));
+    }
+    // Editable is the route's model alone; `second_try: false` says the same.
+    let exact = want == Some(Want::Exact);
+    let second = second.unwrap_or(true) && want != Some(Want::Editable);
     let mut steps: Vec<ScanToCadStep> = Vec::new();
     let survey = run(s, "scan.survey", json!({"body": scan}))?;
     // Two scans the route must not build on: one in the wrong unit (a part a thousand times too
@@ -375,6 +401,14 @@ pub(super) fn to_cad(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut kept = 0;
     let mut losses: Vec<ScanLoss> = Vec::new();
+    // A turned body that holds less than the plan's target of the scan is not taken on the
+    // reading's word: the part is stacked as well, and the one that holds more is kept.
+    let target = s.doc.scan_plans.get(&scan).map_or_else(|| solidcraft_doc::scan_plan::ScanPlan::default().target(), |p| p.target());
+    // The least of the scan within the tolerance of the body and the body of the scan, from a step's fit.
+    let holds = |r: &Value| {
+        let within = r.pointer("/fit/after/within").and_then(Value::as_f64)?;
+        Some(r.pointer("/fit/after/model_on").and_then(Value::as_f64).map_or(within, |on| within.min(on)))
+    };
     for step in proposals {
         let Some(command) = step.get("command").and_then(Value::as_str).map(str::to_owned) else { continue };
         let mark = s.checkpoint();
@@ -384,10 +418,67 @@ pub(super) fn to_cad(s: &mut Session, p: &Value) -> Result<Value> {
                 let fit = r.get("fit");
                 let verdict = fit.and_then(|f| f.get("verdict")).and_then(Value::as_str).map(str::to_owned);
                 let explained = fit.and_then(|f| f.pointer("/after/explained")).and_then(Value::as_f64);
-                // As the scripted route: only a step that leaves the body further from the scan
-                // is taken back; one with no fit to read (a step that builds no body) stays.
-                let worse = verdict.as_deref() == Some("worse");
-                if worse {
+                // Whether a part is turned is read from the share of its shapes that are round
+                // about one axis, and a part near that line falls either side of it by how one
+                // face was read (a cast bracket a third in shapes: 73 % round was stacked and held
+                // 89 % of the scan, 77 % was revolved and held 31 %). So a turned body that holds
+                // the scan badly is measured against the other editable route, the stack, and the
+                // better of the two kept; the steps planned for the turned body go with it.
+                let mut tried_other = None;
+                if command == "scan.revolve_it"
+                    && verdict.as_deref() == Some("first")
+                    && let Some(turned) = holds(&r).filter(|h| *h < target)
+                {
+                    let revolved = s.doc.clone();
+                    s.restore_checkpoint(mark)?;
+                    let before_stack = s.checkpoint();
+                    let stacked = run(s, "scan.stack_it", json!({"body": scan}));
+                    let stack_holds = stacked.as_ref().ok().and_then(holds);
+                    let percent = |x: f64| format!("{:.0}%", 100.0 * x);
+                    if let (Ok(st), Some(stack)) = (&stacked, stack_holds.filter(|h| *h > turned + SECOND_TRY_MARGIN)) {
+                        let why = format!(
+                            "the turned body held {} of the scan within the tolerance, the stacked one {}: the part is stacked, and the steps planned for a turned body are left out",
+                            percent(turned),
+                            percent(stack)
+                        );
+                        losses.push(loss("route_changed", "note", subject, why.clone()));
+                        steps.push(ScanToCadStep { command, kept: false, verdict, explained, why: Some(why) });
+                        steps.push(ScanToCadStep {
+                            command: "scan.stack_it".into(),
+                            kept: true,
+                            verdict: st.pointer("/fit/verdict").and_then(Value::as_str).map(str::to_owned),
+                            explained: st.pointer("/fit/after/explained").and_then(Value::as_f64),
+                            why: None,
+                        });
+                        kept += 1;
+                        break;
+                    }
+                    s.restore_checkpoint(before_stack)?;
+                    s.doc = revolved;
+                    s.refresh();
+                    let why = match (&stacked, stack_holds) {
+                        (Err(e), _) => format!("tried in the turned body's place and refused: {e}"),
+                        (_, Some(stack)) => {
+                            format!("tried in the turned body's place: it held {} of the scan, the turned body {}", percent(stack), percent(turned))
+                        }
+                        _ => "tried in the turned body's place: its fit could not be read".to_owned(),
+                    };
+                    tried_other = Some(record("scan.stack_it", false, Some(why)));
+                }
+                // The one keep rule, for a step the reading proposed: taken back when it leaves
+                // the body further from the scan, or no closer and as it was (it built nothing);
+                // one with no fit to read (a step that builds no body) stays.
+                let worse = !super::super::step_fit::keeps(r.get("fit"), true);
+                let nothing = worse && verdict.as_deref() == Some("same");
+                if nothing {
+                    s.restore_checkpoint(mark)?;
+                    losses.push(loss(
+                        "step_taken_back",
+                        "note",
+                        subject,
+                        format!("{command} left the model as it was (the same volume and faces), so it was taken back: what it was to build is already in the model, or was not built"),
+                    ));
+                } else if worse {
                     s.restore_checkpoint(mark)?;
                     // Only a note: a step that does not help is often one the model needs no more (a fillet the
                     // profile already holds); the verdict and the rest rounds say whether anything is missing.
@@ -408,7 +499,14 @@ pub(super) fn to_cad(s: &mut Session, p: &Value) -> Result<Value> {
                         ));
                     }
                 }
-                steps.push(ScanToCadStep { command, kept: !worse, verdict, explained, why: worse.then(|| "worse".to_owned()) });
+                steps.push(ScanToCadStep {
+                    command,
+                    kept: !worse,
+                    verdict,
+                    explained,
+                    why: worse.then(|| if nothing { "changed nothing" } else { "worse" }.to_owned()),
+                });
+                steps.extend(tried_other);
             }
             Err(e) => {
                 s.restore_checkpoint(mark)?;
@@ -431,25 +529,27 @@ pub(super) fn to_cad(s: &mut Session, p: &Value) -> Result<Value> {
     // on a part that is more than one kind (a cast wheel: a turned barrel, freeform spokes) that
     // model can hold a small share of the scan, and was kept all the same. Where it holds less
     // than the plan's target of the scan, or nothing was built, the scan is wrapped as well, and
-    // the wrap kept in its place when it holds clearly more. Only the scan's share is read for the
-    // route: a model right where the scan has surface, on a scan with surface missing, is not short.
-    let share = |v: &Option<Value>, key: &str| v.as_ref().and_then(|v| v.get(key)).and_then(Value::as_f64);
-    let route_share = share(&verdict, "scan_within").unwrap_or(0.0);
-    let short = !built || share(&verdict, "target").is_none_or(|target| route_share < target);
+    // the wrap kept in its place when it holds clearly more. Short is the verdict's own fit: the
+    // least of the scan on the model and the model on the scan under the target, or a place a
+    // feature wide off. (The model's share leaves out what lies past the scan's open rim, so a
+    // model right where the scan has surface, on a scan with surface missing, is not short.)
+    let route_fit = verdict.as_ref().and_then(fit_of);
+    let route_share = route_fit.map_or(0.0, |f| f.holds());
+    let short = !built || route_fit.is_none_or(|f| !f.met());
     let wrapped_already = steps.iter().any(|st| st.command == "scan.wrap_scan");
     let mut model = built.then(|| solid.clone());
     let mut second_try = None;
-    if second && short && !wrapped_already {
+    // Asked for the closest copy, the wrap is tried whatever the route's model holds.
+    if second && (short || exact) && !wrapped_already {
         let mark = s.checkpoint();
         let wrap = run(s, "scan.wrap_scan", json!({"body": scan}));
         steps.push(record("scan.wrap_scan", wrap.is_ok(), wrap.as_ref().err().map(|e| e.to_string())));
         let wrap_body = wrap.as_ref().ok().and_then(|w| w.get("surface")).and_then(Value::as_str).map(str::to_owned);
         let wrap_verdict = wrap_body.as_ref().and_then(|body| run(s, "scan.verdict", json!({"body": scan, "model": body})).ok());
-        let wrap_share = match (share(&wrap_verdict, "scan_within"), share(&wrap_verdict, "model_within")) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            _ => None,
-        };
-        let takes = wrap_share.is_some_and(|w| w > route_share + SECOND_TRY_MARGIN);
+        let wrap_share = wrap_verdict.as_ref().and_then(fit_of).map(|f| f.holds());
+        // The wrap takes the route's place when it holds clearly more; asked for the closest
+        // copy, when it holds no less.
+        let takes = wrap_share.is_some_and(|w| if exact { w >= route_share } else { w > route_share + SECOND_TRY_MARGIN });
         // Both kept, the one that holds less of the scan hidden: the route's features stay to edit
         // (they were taken out unseen; scan audit, rank 21).
         let hide = |s: &mut Session, body: &str| run(s, "browser.visibility", json!({"visible": false, "items": [body]})).is_ok();
@@ -463,7 +563,7 @@ pub(super) fn to_cad(s: &mut Session, p: &Value) -> Result<Value> {
             model = Some(body.clone());
             let why = if built {
                 format!(
-                    "the route's model `{solid}` held {} of the scan within the tolerance; the wrap `{body}` holds {} (the least of the scan on it and it on the scan), so the wrap is shown and `{solid}` hidden, its features kept to edit",
+                    "the route's model `{solid}` held {} of the scan within the tolerance; the wrap `{body}` holds {} (each the least of the scan on it and it on the scan), so the wrap is shown and `{solid}` hidden, its features kept to edit",
                     percent(route_share),
                     percent(wrap_share.unwrap_or(0.0))
                 )
