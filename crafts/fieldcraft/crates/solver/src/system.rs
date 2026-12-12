@@ -579,6 +579,9 @@ pub struct Mesh {
     pub discrete: crate::discrete::Discrete,
     /// The generalized plane strain reference points' unknowns ([`GENERALIZED_KINDS`]).
     pub generalized: Vec<usize>,
+    /// The model's largest coordinate magnitude ([`fieldcraft_model::Model::coordinate_scale`]),
+    /// the scale coincidence of endpoints is judged against.
+    pub coordinate_scale: f64,
 }
 
 impl Mesh {
@@ -668,7 +671,10 @@ impl Mesh {
                     SectionKind::Beam { .. } => Some("beams"),
                     _ => None,
                 })
-                .or_else(|| (!model.masses().is_empty() || !model.springs().is_empty()).then_some("point masses, springs and dashpots"))
+                .or_else(|| {
+                    (!model.masses().is_empty() || !model.springs().is_empty() || !model.connectors().is_empty())
+                        .then_some("point masses, springs, dashpots and connectors")
+                })
         {
             return Err(Error::NotSupported(format!("{what} in axisymmetric models")));
         }
@@ -842,6 +848,7 @@ impl Mesh {
             warnings,
             discrete: crate::discrete::Discrete::default(),
             generalized: Vec::new(),
+            coordinate_scale: model.coordinate_scale(),
         };
         for e in elements {
             let idx: Vec<usize> = e.nodes.iter().filter_map(|n| mesh.node(*n)).collect();
@@ -934,11 +941,26 @@ pub(crate) fn balance_scale(applied: &[f64; 3], total: &[f64; 3], reaction: &[[f
 /// Refuse contact in an analysis that cannot take it (linear static, frequency, buckling): a
 /// model's contacts apply to all its steps.
 pub fn refuse_contact(model: &Model, analysis: &str) -> Result<()> {
-    match model.contacts().keys().next() {
-        Some(name) => Err(Error::NotSupported(format!(
+    refuse_contact_in(model, None, analysis)
+}
+
+/// [`refuse_contact`], naming the step when it is a linear static step that can be switched to
+/// nonlinear static.
+pub fn refuse_contact_in_step(model: &Model, step: &Step, analysis: &str) -> Result<()> {
+    let linear_step = matches!(step.procedure, fieldcraft_model::Procedure::Static {}).then_some(step.name.as_str());
+    refuse_contact_in(model, linear_step, analysis)
+}
+
+fn refuse_contact_in(model: &Model, linear_step: Option<&str>, analysis: &str) -> Result<()> {
+    match (model.contacts().keys().next(), linear_step) {
+        (Some(name), Some(step)) => Err(Error::NotSupported(format!(
+            "contact (`{name}`) in {analysis} steps: {}: change step `{step}`'s procedure (one increment is enough for small sliding)",
+            fieldcraft_model::check::CONTACT_LINEAR_STEP_HINT
+        ))),
+        (Some(name), None) => Err(Error::NotSupported(format!(
             "contact (`{name}`) in {analysis} steps: a model's contacts apply to all its steps, so solve its nonlinear static or explicit dynamic steps, or remove the contacts to solve this one"
         ))),
-        None => Ok(()),
+        (None, _) => Ok(()),
     }
 }
 
@@ -963,7 +985,7 @@ pub fn prescribed(
             && mesh.point(rp).is_none()
         {
             warnings.push(format!(
-                "boundary condition `{name}` acts on reference point `{rp}`, which no coupling ties to the mesh and no spring or point mass uses; it holds nothing"
+                "boundary condition `{name}` acts on reference point `{rp}`, which no coupling ties to the mesh and no spring, connector or point mass uses; it holds nothing"
             ));
             continue;
         }
@@ -1047,20 +1069,26 @@ pub(crate) fn translations(mesh: &Mesh, node: usize) -> Result<Vec<usize>> {
     Ok(dofs.into_iter().flatten().collect())
 }
 
-/// The load vector of a static step: nodal forces and tractions as the model distributes them,
-/// forces and moments on coupled reference points, consistent pressure loads, gravity and body
-/// forces.
+/// The load vector of a static step: nodal forces and tractions as the model distributes them
+/// (hydrostatic, bearing and remote loads too), forces and moments on coupled reference points,
+/// consistent pressure loads, gravity and body forces.
 pub fn loads(model: &Model, resolved: &Resolved, mesh: &Mesh, step: &Step, active: &[bool]) -> Result<Vec<f64>> {
     let mut f = vec![0.0; mesh.dofs()];
     for name in &step.loads {
         let load = model.load(name).ok_or_else(|| Error::Invalid(format!("load `{name}` is missing")))?;
         match load {
-            Load::Force { .. } | Load::Moment { .. } | Load::Traction { .. } => {
+            // Hydrostatic, bearing and remote loads are resolved to nodal forces like a traction.
+            Load::Force { .. }
+            | Load::Moment { .. }
+            | Load::Traction { .. }
+            | Load::HydrostaticPressure { .. }
+            | Load::BearingLoad { .. }
+            | Load::RemoteLoad { .. } => {
                 if let Some(rp) = load.reference_point()
                     && mesh.point(rp).is_none()
                 {
                     return Err(Error::Invalid(format!(
-                        "load `{name}` acts on reference point `{rp}`, which no coupling ties to the mesh and no spring or point mass uses"
+                        "load `{name}` acts on reference point `{rp}`, which no coupling ties to the mesh and no spring, connector or point mass uses"
                     )));
                 }
                 // Moments act on the rotations, which reference points and the nodes of shells
@@ -1189,7 +1217,12 @@ pub fn loads(model: &Model, resolved: &Resolved, mesh: &Mesh, step: &Step, activ
             }
             // Heat loads act in heat transfer; temperature fields through their thermal strain
             // (add_thermal_loads).
-            Load::SurfaceFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatSource { .. } | Load::Temperature { .. } => {}
+            Load::SurfaceFlux { .. }
+            | Load::Convection { .. }
+            | Load::Radiation { .. }
+            | Load::HeatSource { .. }
+            | Load::CurrentDensity { .. }
+            | Load::Temperature { .. } => {}
             Load::BodyForce { set, vector } => {
                 for label in resolved.sets.get(set).map(|r| r.elements.as_slice()).unwrap_or_default() {
                     if let Some(t) = mesh.truss(*label) {
@@ -1203,6 +1236,9 @@ pub fn loads(model: &Model, resolved: &Resolved, mesh: &Mesh, step: &Step, activ
                     let e = mesh.element(*label).ok_or_else(|| Error::Invalid(format!("load `{name}`: element {label} is not a solid element")))?;
                     body(&mut f, mesh, e, *vector)?;
                 }
+            }
+            Load::Dipole { .. } | Load::PlaneWave { .. } => {
+                return Err(Error::Invalid(format!("load `{name}` is an electromagnetic source; it drives driven steps only")));
             }
             Load::PipePressure { set, internal, external } => {
                 if mesh.theory.is_some() {

@@ -16,7 +16,7 @@ use fieldcraft_model::ElementKind;
 use fieldcraft_render::contour::{Bands, banded, bands_color};
 use fieldcraft_render::glyphs::{self, GlyphColors, GlyphShow, GlyphView, Glyphs};
 use fieldcraft_render::section::{Plane, clip_scene, mesh_caps, surface_caps};
-use fieldcraft_render::{Aabb3, Camera, DisplayMesh, Orientation, Rgb, Scene, SceneLine, ScenePoint, SceneTri, Vec3};
+use fieldcraft_render::{Aabb3, Camera, DisplayMesh, Orientation, Rgb, Scene, SceneLine, ScenePoint, SceneTri, SurfaceTri, Vec3};
 use serde_json::Value;
 
 use crate::results::{Kind, deformation_unit, displacements, field_values, range, shown_scale};
@@ -108,7 +108,7 @@ impl Palette {
             ElementKind::Hex8 | ElementKind::Hex20 => self.hex,
             ElementKind::Tet4 | ElementKind::Tet10 => self.tet,
             ElementKind::Wedge6 => self.wedge,
-            ElementKind::Pyramid5 => self.pyramid,
+            ElementKind::Pyramid5 | ElementKind::Pyramid13 => self.pyramid,
             ElementKind::Tri3 | ElementKind::Tri6 | ElementKind::Quad4 | ElementKind::Quad8 => self.shell,
             ElementKind::Rod2 | ElementKind::Rod3 | ElementKind::Beam2 | ElementKind::Beam3 => self.line_element,
         }
@@ -287,7 +287,9 @@ pub struct CapField<'a> {
 
 /// Cut `scene` (built from `drawn` by [`build`], with `show`) by `plane` and close the cut: the
 /// mesh's solid elements are sliced on the plane (coloured by kind, or banded by `field`), and
-/// the bodies drawn as faces get caps in their own colour. Hidden elements are not sliced.
+/// the bodies drawn as faces get caps in their own colour. Hidden elements are not sliced. A
+/// surface a grid solve's result is sampled on has no elements: its cut is closed in the colour
+/// of a missing value, as its inside has none.
 pub fn cut_scene(scene: &mut Scene, s: &Session, drawn: &DisplayMesh, show: Show, plane: &Plane, field: Option<CapField<'_>>, p: &Palette) {
     clip_scene(scene, plane);
     let mesh_faces = show.mesh && !drawn.tris.is_empty();
@@ -302,6 +304,8 @@ pub fn cut_scene(scene: &mut Scene, s: &Session, drawn: &DisplayMesh, show: Show
             }
             None => scene.tris.extend(caps.iter().map(|c| SceneTri::flat(c.positions(), plane.normal, p.element(c.kind)))),
         }
+        let sampled = drawn.tris.iter().filter(|t| t.element >= crate::results::GRID_LABELS).map(|t| t.p);
+        scene.tris.extend(surface_caps(sampled, plane).into_iter().map(|t| SceneTri::flat(t, plane.normal, shade_cap(p.no_result))));
     }
     if show.geometry {
         for body in 0..drawn.bodies {
@@ -635,7 +639,8 @@ fn picture(s: &Session, p: &Palette, section: Option<Section>, toward: Vec3) -> 
     let (base, failed, bodies) = display_parts(s);
     let plane = section_plane(s, section, &base.bounds, toward);
     let mut shown = Shown { failed, ..Shown::default() };
-    let plot = s.results_view.as_ref().and_then(|v| s.latest_result(&v.step).map(|(r, _)| (v, r)));
+    // A result with nothing to draw (a grid solve's result on a hidden body) leaves the model.
+    let plot = s.results_view.as_ref().and_then(|v| s.latest_result(&v.step).map(|(r, _)| (v, r))).filter(|(_, r)| r.drawn_in(s));
     // Over a results plot, the symbols of what its step used.
     let glyphs = plot.map_or_else(|| s.glyphs(), |(v, _)| s.step_glyphs(&v.step));
     let Some((view, result)) = plot else {
@@ -659,7 +664,7 @@ fn picture(s: &Session, p: &Palette, section: Option<Section>, toward: Vec3) -> 
     };
     shown.step = Some(view.step.clone());
     let colors = p.glyphs.over_results(p.background.1);
-    if matches!(result.kind(), Kind::Fluid(_)) {
+    if matches!(result.kind(), Kind::Fluid(_) | Kind::FluidFv(_)) {
         // The part as it is, with the flow drawn through and around it.
         let mut scene = model_scene(s, &base, p);
         let mut bounds = base.bounds;
@@ -674,19 +679,41 @@ fn picture(s: &Session, p: &Palette, section: Option<Section>, toward: Vec3) -> 
         }
         return Picture { scene, drawn: base, bounds, shown, glyphs, colors, datums: Aabb3::EMPTY, bodies };
     }
+    // A grid solve's result is drawn on the surface it was sampled on, not on the model's mesh.
+    let names: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    let own = result.own_display(&base, &names, |b| s.shows(fieldcraft_io::ItemKind::Body, b));
+    let base = own.as_ref().unwrap_or(&base);
     let pick = view.pick();
     let nodes = result.nodes();
     let u = displacements(result, pick).unwrap_or(&[]);
     let scale = if !view.deformed { 0.0 } else { shown_scale(view, result, pick, base.bounds.diagonal(), s.units()) };
     shown.scale = scale;
     let factor = scale * deformation_unit(result, s.units());
-    let drawn = base.displaced(|label| {
+    let mut drawn = base.displaced(|label| {
         let i = nodes.binary_search(&label).ok()?;
         u.get(i).map(|d| Vec3::from(*d) * factor)
     });
+    // The sampled surfaces are their bodies' too, for a camera target that names a body: as
+    // the faces of a mesh, they are not drawn again as geometry (their bodies are no context
+    // bodies).
+    if let (Some(_), Some(grid)) = (&own, result.grid()) {
+        // Each body of the result by its place among the bodies drawn.
+        let places: Vec<Option<u32>> =
+            grid.bodies.iter().map(|name| bodies.iter().position(|b| b == name).and_then(|place| u32::try_from(place).ok())).collect();
+        let body = |t: &fieldcraft_render::DisplayTri| places.get(grid.face_of(t.nodes[0])?.body).copied().flatten();
+        let sampled = drawn.tris.iter().filter_map(|t| Some(SurfaceTri { p: t.p, normal: t.normal, normals: None, body: body(t)?, face: u32::MAX }));
+        drawn.surface_tris.extend(sampled.collect::<Vec<_>>());
+    }
     let mut scene = model_scene(s, &drawn, p);
     let contour = view.contour.and_then(|field| {
-        let values = field_values(&s.model, result, field, pick).ok()?;
+        let mut values = field_values(&s.model, result, field, pick).ok()?;
+        // The range (and the bands) follow what is drawn: the points of a grid result's hidden
+        // body have no value.
+        for (v, label) in values.iter_mut().zip(nodes) {
+            if own.is_some() && base.node_position(*label).is_none() {
+                *v = f64::NAN;
+            }
+        }
         let (min, max) = range(nodes, &values)?;
         Some((field, min, max, values))
     });
@@ -788,6 +815,12 @@ pub struct Aim {
     pub fit: bool,
     /// Vertical field of view in degrees; 0 is orthographic.
     pub fov: Option<f64>,
+    /// The roll about the line of sight in degrees, in (−180, 180] (0: upright, what a camera
+    /// saved before the roll existed has).
+    pub roll: f64,
+    /// A box the picture fits, instead of a target and a distance: its centre is the target and the distance fits
+    /// it to the frame at the viewport's aspect (the Fit path, [`Camera::fit_about`]).
+    pub fit_box: Option<Aabb3>,
 }
 
 impl Aim {
@@ -798,7 +831,7 @@ impl Aim {
 
     /// Looking from `at`, with the target left as it is.
     pub fn new(at: Orientation) -> Self {
-        Aim { at, target: None, fit: false, fov: None }
+        Aim { at, target: None, fit: false, fov: None, roll: 0.0, fit_box: None }
     }
 
     /// The same, aimed at [`Target::MODEL`] unless it names a target: as a picture of its own is.
@@ -821,19 +854,25 @@ impl Aim {
         if let Some(f) = self.fov {
             v["fov"] = f.into();
         }
+        if self.roll != 0.0 {
+            v["roll"] = self.roll.into();
+        }
+        if let Some(b) = &self.fit_box {
+            v["box"] = serde_json::json!({"min": [b.min.x, b.min.y, b.min.z], "max": [b.max.x, b.max.y, b.max.z]});
+        }
         v
     }
 }
 
 /// A camera from JSON: [`orientation`]'s `{yaw, pitch, distance?}` and `target`: `[x, y, z]` or
 /// `{"center_of": "mass" | "bbox", "bodies"?: [names]}`; `fit` (the target's bodies fill the
-/// frame; not with a distance) and `fov` (vertical, degrees, 0 orthographic). Hostile input is
-/// refused or clamped.
+/// frame; not with a distance), `fov` (vertical, degrees, 0 orthographic) and `roll` (about the
+/// line of sight, degrees, wrapped to (−180, 180]). Hostile input is refused or clamped.
 pub fn camera(p: &Value) -> Result<Aim> {
     let bad = |m: &str| EngineError::Params(format!("camera: {m}"));
-    let o = p.as_object().ok_or_else(|| bad("an object {yaw, pitch, distance?, target?, fit?, fov?}"))?;
-    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "yaw" | "pitch" | "distance" | "target" | "fit" | "fov")) {
-        return Err(bad(&format!("unknown field `{}` (yaw, pitch, distance, target, fit, fov)", k.chars().take(40).collect::<String>())));
+    let o = p.as_object().ok_or_else(|| bad("an object {yaw, pitch, distance?, target?, fit?, box?, fov?, roll?}"))?;
+    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "yaw" | "pitch" | "distance" | "target" | "fit" | "box" | "fov" | "roll")) {
+        return Err(bad(&format!("unknown field `{}` (yaw, pitch, distance, target, fit, box, fov, roll)", k.chars().take(40).collect::<String>())));
     }
     let given = |k: &str| o.get(k).filter(|v| !v.is_null());
     let mut core = serde_json::Map::new();
@@ -851,6 +890,10 @@ pub fn camera(p: &Value) -> Result<Aim> {
     if fit && at.distance.is_some() {
         return Err(bad("give `distance` or `fit`, not both"));
     }
+    let fit_box = given("box").map(box_of).transpose()?;
+    if fit_box.is_some() && (at.distance.is_some() || target.is_some() || fit) {
+        return Err(bad("give `box` alone, or `target` with `distance` or `fit`"));
+    }
     let fov = match given("fov") {
         None => None,
         Some(v) => Some(
@@ -859,7 +902,36 @@ pub fn camera(p: &Value) -> Result<Aim> {
                 .ok_or_else(|| bad(&format!("`fov` must be a number of degrees from 0 (orthographic) to {}", Aim::MAX_FOV)))?,
         ),
     };
-    Ok(Aim { at, target, fit, fov })
+    let roll = match given("roll") {
+        None => 0.0,
+        Some(v) => {
+            let r = v.as_f64().filter(|r| r.is_finite()).ok_or_else(|| bad("`roll` must be a finite number of degrees"))?;
+            let r = r.rem_euclid(360.0);
+            if r > 180.0 { r - 360.0 } else { r }
+        }
+    };
+    Ok(Aim { at, target, fit, fov, roll, fit_box })
+}
+
+/// A camera's `box`: `{min: [x, y, z], max: [x, y, z]}`, each corner below the other in every axis.
+fn box_of(v: &Value) -> Result<Aabb3> {
+    let bad = |m: &str| EngineError::Params(format!("camera: box {m}"));
+    let o = v.as_object().ok_or_else(|| bad("must be {min: [x, y, z], max: [x, y, z]}"))?;
+    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "min" | "max")) {
+        return Err(bad(&format!("has an unknown field `{}` (min, max)", k.chars().take(40).collect::<String>())));
+    }
+    let corner = |k: &str| -> Result<Vec3> {
+        let v = o.get(k).ok_or_else(|| bad(&format!("needs `{k}`")))?;
+        match target(v)? {
+            Target::Point(p) => Ok(p),
+            _ => Err(bad(&format!("`{k}` must be [x, y, z]"))),
+        }
+    };
+    let (min, max) = (corner("min")?, corner("max")?);
+    if !(min.x < max.x && min.y < max.y && min.z < max.z) {
+        return Err(bad("`min` must be below `max` in every axis"));
+    }
+    Ok(Aabb3 { min, max })
 }
 
 fn target(v: &Value) -> Result<Target> {
@@ -956,10 +1028,23 @@ impl Picture {
 /// turned, its field of view set, then (with a target) moved to look at it from `aim`'s distance,
 /// from the distance that fits the target's bodies (`fit`), or from the distance at which the
 /// sphere about the target through the farthest corner of everything drawn fits the view.
-fn aimed(pic: &Picture, aim: &Aim, mut cam: Camera, aspect: f64) -> Result<Camera> {
+fn aimed(pic: &Picture, aim: &Aim, cam: Camera, aspect: f64) -> Result<Camera> {
+    let mut cam = aimed_upright(pic, aim, cam, aspect)?;
+    // Turning to an orientation stands the view upright; the roll comes last.
+    cam.roll = aim.roll.to_radians();
+    Ok(cam)
+}
+
+fn aimed_upright(pic: &Picture, aim: &Aim, mut cam: Camera, aspect: f64) -> Result<Camera> {
     cam.orient(&Orientation { distance: None, ..aim.at });
     if let Some(f) = aim.fov {
         cam.fov = f.to_radians();
+    }
+    if let Some(b) = &aim.fit_box {
+        cam.target = Vec3::new(0.5 * (b.min.x + b.max.x), 0.5 * (b.min.y + b.max.y), 0.5 * (b.min.z + b.max.z));
+        cam.roll = aim.roll.to_radians();
+        cam.fit_about(b, aspect);
+        return Ok(cam);
     }
     let Some(target) = &aim.target else {
         cam.orient(&aim.at);
@@ -973,6 +1058,8 @@ fn aimed(pic: &Picture, aim: &Aim, mut cam: Camera, aspect: f64) -> Result<Camer
     if aim.at.distance.is_some() {
         cam.orient(&aim.at);
     } else if aim.fit {
+        // Fitted in the rolled frame, so a rolled picture keeps the bodies in it.
+        cam.roll = aim.roll.to_radians();
         cam.fit_about(&framed, aspect);
     } else if !pic.bounds.is_empty() {
         let aspect = if aspect.is_finite() && aspect > fieldcraft_render::ASPECT_RANGE.0 { aspect } else { 1.0 };
@@ -1080,7 +1167,9 @@ fn aim_si(s: &Session, aim: &Aim) -> Aim {
         Some(Target::Point(p)) => Some(Target::Point(Vec3::new(length_si(s, p.x), length_si(s, p.y), length_si(s, p.z)))),
         t => t.clone(),
     };
-    Aim { at: orientation_si(s, &aim.at), target, ..aim.clone() }
+    let point = |p: Vec3| Vec3::new(length_si(s, p.x), length_si(s, p.y), length_si(s, p.z));
+    let fit_box = aim.fit_box.map(|b| Aabb3 { min: point(b.min), max: point(b.max) });
+    Aim { at: orientation_si(s, &aim.at), target, fit_box, ..aim.clone() }
 }
 
 /// The camera `cam` as an [`Aim`] in the session's display units: what `view.save` keeps of a
@@ -1099,6 +1188,8 @@ pub fn aim_of(cam: &Camera, s: &Session) -> Aim {
         target: target.is_finite().then_some(Target::Point(target)),
         fit: false,
         fov: Some(cam.fov.to_degrees()).filter(|f| f.is_finite() && *f > 0.0),
+        roll: Some(cam.roll.to_degrees()).filter(|r| r.is_finite()).unwrap_or(0.0),
+        fit_box: None,
     }
 }
 
@@ -1349,6 +1440,18 @@ mod tests {
         assert!(given.target.dist(mass) < 1e-12 && (given.distance - 0.2).abs() < 1e-15, "{given:?}");
         let aimed = aim(&s, &camera(&json!({"yaw": 90, "pitch": 10, "target": {"center_of": "mass"}, "fit": true})).unwrap(), cam, 1.5).unwrap();
         assert!(aimed.target.dist(mass) < 1e-9 && aimed.distance != cam.distance);
+        // Fitted with a quarter roll, the tall model lies along the wide side of the frame and
+        // fits from closer.
+        let rolled =
+            aim(&s, &camera(&json!({"yaw": 90, "pitch": 10, "target": {"center_of": "mass"}, "fit": true, "roll": 90})).unwrap(), cam, 1.5).unwrap();
+        assert!(rolled.distance < aimed.distance && (rolled.roll - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{rolled:?}");
+        // A rolled camera keeps its roll through a saved view; one saved without a roll stands
+        // upright.
+        let rolled = Camera { roll: 0.5, ..given };
+        let saved = aim_of(&rolled, &s);
+        let back = aim(&s, &camera(&saved.json()).unwrap(), Camera::default(), 1.5).unwrap();
+        assert!((back.roll - 0.5).abs() < 1e-12 && back.target.dist(rolled.target) < 1e-12, "{back:?}");
+        assert_eq!(aim(&s, &camera(&json!({"yaw": 0, "pitch": 0})).unwrap(), rolled, 1.5).unwrap().roll, 0.0);
     }
 
     #[test]
@@ -1359,6 +1462,11 @@ mod tests {
         assert_eq!(camera(&a.json()).unwrap(), a);
         assert_eq!(a.target, Some(Target::Bbox(Some(vec!["A".into()]))));
         assert_eq!(camera(&json!({"yaw": 0, "pitch": 0, "target": {}})).unwrap().target, Some(Target::MODEL));
+        assert_eq!(camera(&json!({"yaw": 0, "pitch": 0})).unwrap().roll, 0.0);
+        assert_eq!(camera(&json!({"yaw": 0, "pitch": 0, "roll": 270})).unwrap().roll, -90.0);
+        assert_eq!(camera(&json!({"yaw": 0, "pitch": 0, "roll": -180})).unwrap().roll, 180.0);
+        let a = camera(&json!({"yaw": 0, "pitch": 0, "roll": 30})).unwrap();
+        assert_eq!(camera(&a.json()).unwrap(), a);
         for bad in [
             json!({"yaw": 0, "pitch": 0, "target": [1, 2]}),
             json!({"yaw": 0, "pitch": 0, "target": [1, 2, "x"]}),
@@ -1374,6 +1482,7 @@ mod tests {
             json!({"yaw": 0, "pitch": 0, "fov": 179}),
             json!({"yaw": 0, "pitch": 0, "fov": "wide"}),
             json!({"yaw": 0, "pitch": 0, "zoom": 2}),
+            json!({"yaw": 0, "pitch": 0, "roll": "left"}),
             json!({"pitch": 0}),
         ] {
             assert!(camera(&bad).is_err(), "{bad}");

@@ -31,6 +31,7 @@ impl ModelApp {
     pub(crate) fn document_replaced(&mut self) {
         let tab = stage_tab(&self.session.progress());
         let results_shown = self.session.results_view.is_some();
+        let monitoring = crate::monitor::active(self);
         let ModelApp {
             // The document itself, replaced by the command.
             session: _,
@@ -68,11 +69,13 @@ impl ModelApp {
             // The units the probe was read in, followed by [`ModelApp::follow_units`].
             shown_units: _,
             reactions,
+            fluid_forces,
             xy,
             path_editor,
             reply,
             features_open,
             results_shown: shown,
+            monitor_shown,
             external_fit,
             external_bounds,
             external_clock,
@@ -88,11 +91,15 @@ impl ModelApp {
             bodies: _,
             prebuilt: _,
             prepared: _,
+            preview_cache: _,
             scene: _,
             symbols: _,
             step_glyphs: _,
             // Window and host: theme, control channel, input, files, services, jobs.
-            styled: _,
+            shown_dark: _,
+            system_dark: _,
+            appearance: _,
+            pointer_held: _,
             synthetic: _,
             synthetic_mods: _,
             synthetic_drops: _,
@@ -128,13 +135,18 @@ impl ModelApp {
             integrated_titlebar: _,
             embedded: _,
             palette_text: _,
+            // A click on the ribbon's search field, opened next frame whatever the document.
+            search_opening: _,
             tree_open,
             timeline_open,
+            last_timeline_roll,
+            timeline_menu,
             selected,
             selected_seed,
             selected_mesh,
             pick,
             capturing: _,
+            clean: _,
             // The navigation bar's mode, the user's.
             nav: _,
             layout: _,
@@ -151,6 +163,7 @@ impl ModelApp {
             #[cfg(not(target_arch = "wasm32"))]
             spacemouse,
             spacemouse_unsaved: _,
+            spacemouse_retry: _,
         } = self;
         ui.document_replaced(tab);
         *dialog = None;
@@ -167,12 +180,14 @@ impl ModelApp {
         }
         *probe = None;
         *reactions = None;
+        *fluid_forces = None;
         *xy = None;
         *path_editor = None;
         *reply = None;
         features_open.clear();
         // The new document's stage chose the workspace: results it opens with bring no tab.
         *shown = results_shown;
+        *monitor_shown = monitoring;
         *external_fit = None;
         *external_bounds = fieldcraft_render::Aabb3::EMPTY;
         *external_clock = None;
@@ -187,6 +202,8 @@ impl ModelApp {
         }
         *tree_open = TREE_OPEN.into_iter().map(str::to_string).collect();
         timeline_open.clear();
+        *last_timeline_roll = None;
+        *timeline_menu = None;
         *timeline = None;
         *mesh_rows = Default::default();
         *selected = None;
@@ -221,9 +238,11 @@ impl UiState {
             browser_eye_left: _,
             show_timeline: _,
             history_dock: _,
+            legend_anchor: _,
             status_bar: _,
             nav_preset: _,
             reverse_zoom: _,
+            navigation: _,
             workspace: _,
             tab: _,
             // The command search is the window's.
@@ -256,11 +275,18 @@ impl Viewport {
             overlays: _,
             recheck: _,
             // A drag in progress keeps its gesture; what it turns about goes.
-            drag: _,
-            orbit_pivot,
+            drag,
+            gesture_pivot,
+            scroll_orbiting,
+            marker,
             menu_target,
         } = self;
-        *orbit_pivot = None;
+        if let Some(d) = drag {
+            d.pivot = None;
+        }
+        *gesture_pivot = None;
+        *scroll_orbiting = false;
+        *marker = None;
         *menu_target = None;
     }
 }

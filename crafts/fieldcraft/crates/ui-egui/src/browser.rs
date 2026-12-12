@@ -258,7 +258,11 @@ pub enum Def {
     Contact,
     /// A tie between two surfaces (`interaction.tie`).
     Tie,
+    /// Two bodies held to each other where faces touch (`interaction.bond`).
+    Bond,
     FluidDomain,
+    /// A finite-volume fluid region (`model.fluid_region.*`).
+    FluidRegion,
     /// A datum plane, axis or point.
     Datum,
     Partition,
@@ -266,6 +270,8 @@ pub enum Def {
     Mass,
     /// A spring or dashpot (`model.spring.create`).
     Spring,
+    /// A mechanical connector (`model.connector.create`).
+    Connector,
     /// A local element size (`mesh.size.set`).
     SizeControl,
     /// Faces meshed as one (`geometry.faces.merge`), or a face absorbed into a neighbour
@@ -286,7 +292,7 @@ pub enum Def {
 }
 
 impl Def {
-    pub const ALL: [Def; 23] = [
+    pub const ALL: [Def; 26] = [
         Def::Set,
         Def::Material,
         Def::Section,
@@ -297,11 +303,14 @@ impl Def {
         Def::Coupling,
         Def::Contact,
         Def::Tie,
+        Def::Bond,
         Def::FluidDomain,
+        Def::FluidRegion,
         Def::Datum,
         Def::Partition,
         Def::Mass,
         Def::Spring,
+        Def::Connector,
         Def::SizeControl,
         Def::FaceMerge,
         Def::FaceSplit,
@@ -326,10 +335,13 @@ impl Def {
             Def::Coupling => "coupling",
             Def::Contact => "contact",
             Def::Tie => "tie",
+            Def::Bond => "bond",
             Def::FluidDomain => "fluid_domain",
+            Def::FluidRegion => return None,
             Def::Datum => "datum",
             Def::Mass => "point_mass",
             Def::Spring => "spring",
+            Def::Connector => "connector",
             Def::Partition
             | Def::SizeControl
             | Def::FaceMerge
@@ -353,14 +365,17 @@ impl Def {
             Def::Contact => Definition::Contact,
             Def::Tie => Definition::Tie,
             Def::Step => Definition::Step,
-            Def::Set
+            Def::Bond
+            | Def::Set
             | Def::Material
             | Def::Section
             | Def::FluidDomain
+            | Def::FluidRegion
             | Def::Datum
             | Def::Partition
             | Def::Mass
             | Def::Spring
+            | Def::Connector
             | Def::SizeControl
             | Def::FaceMerge
             | Def::FaceSplit
@@ -385,11 +400,14 @@ impl Def {
             Def::Coupling => Collection::Coupling,
             Def::Contact => Collection::Contact,
             Def::Tie => Collection::Tie,
+            Def::Bond => Collection::Bond,
             Def::FluidDomain => Collection::FluidDomain,
+            Def::FluidRegion => Collection::FluidRegion,
             Def::Datum => Collection::Datum,
             Def::Partition => Collection::Partition,
             Def::Mass => Collection::Mass,
             Def::Spring => Collection::Spring,
+            Def::Connector => Collection::Connector,
             Def::SizeControl => Collection::SizeControl,
             Def::FaceMerge => Collection::FaceMerge,
             Def::FaceSplit => Collection::FaceSplit,
@@ -415,11 +433,14 @@ impl Def {
             Def::Coupling => "coupling",
             Def::Contact => "contact",
             Def::Tie => "tie",
+            Def::Bond => "bond",
             Def::FluidDomain => "fluid_domain",
+            Def::FluidRegion => "fluid_region",
             Def::Datum => "datum",
             Def::Partition => "partition",
             Def::Mass => "mass",
             Def::Spring => "spring",
+            Def::Connector => "connector",
             Def::SizeControl => "size_control",
             Def::FaceMerge => "face_merge",
             Def::FaceSplit => "face_split",
@@ -443,11 +464,14 @@ impl Def {
             Def::Coupling => "Coupling",
             Def::Contact => "Contact",
             Def::Tie => "Tie",
+            Def::Bond => "Bond",
             Def::FluidDomain => "Fluid Domain",
+            Def::FluidRegion => "Fluid Region",
             Def::Datum => "Datum",
             Def::Partition => "Partition",
             Def::Mass => "Point Mass",
             Def::Spring => "Spring or Dashpot",
+            Def::Connector => "Connector",
             Def::SizeControl => "Size Control",
             Def::FaceMerge => "Face Merge",
             Def::FaceSplit => "Face Split",
@@ -472,11 +496,15 @@ impl Def {
             Def::Coupling => "model.coupling.create",
             Def::Contact => "interaction.contact.pair",
             Def::Tie => "interaction.tie",
+            Def::Bond => "interaction.bond",
             Def::FluidDomain => "model.fluid_domain.create",
+            // The region commands are listed under the fluid domain entry (no icon of their own).
+            Def::FluidRegion => "model.fluid_domain.create",
             Def::Datum => "geometry.datum",
             Def::Partition => "geometry.partition",
             Def::Mass => "model.mass.create",
             Def::Spring => "model.spring.create",
+            Def::Connector => "model.connector.create",
             Def::SizeControl => "mesh.size.set",
             Def::FaceMerge => "geometry.faces.merge",
             Def::FaceSplit => "geometry.face.split",
@@ -509,7 +537,9 @@ impl Def {
             (Def::Contact, "create") => "interaction.contact.pair".into(),
             (Def::Contact, _) => format!("interaction.contact.{verb}"),
             (Def::Tie, "create") => "interaction.tie".into(),
+            (Def::Bond, "create") => "interaction.bond".into(),
             (Def::Tie, _) => format!("interaction.tie.{verb}"),
+            (Def::Bond, _) => format!("interaction.bond.{verb}"),
             (Def::Datum | Def::Partition, "create") => self.icon().into(),
             (Def::Datum | Def::Partition, _) => format!("geometry.{}.{verb}", self.stem()),
             _ => format!("model.{}.{verb}", self.stem()),
@@ -591,15 +621,18 @@ impl Def {
             Def::Load => m.load_users(name),
             Def::ReferencePoint => m.reference_point_users(name),
             Def::FluidDomain => m.fluid_domain_users(name),
+            Def::FluidRegion => Vec::new(),
             Def::Datum => m.datum_users(name),
             Def::Section
             | Def::Step
             | Def::Coupling
             | Def::Contact
             | Def::Tie
+            | Def::Bond
             | Def::Partition
             | Def::Mass
             | Def::Spring
+            | Def::Connector
             | Def::SizeControl
             | Def::FaceMerge
             | Def::FaceSplit
@@ -624,11 +657,14 @@ impl Def {
             Def::Coupling => m.couplings().len(),
             Def::Contact => m.contacts().len(),
             Def::Tie => m.ties().len(),
+            Def::Bond => m.bonds().len(),
             Def::FluidDomain => m.fluid_domains().len(),
+            Def::FluidRegion => m.fluid_regions().len(),
             Def::Datum => m.datums().len(),
             Def::Partition => m.partitions().len(),
             Def::Mass => m.masses().len(),
             Def::Spring => m.springs().len(),
+            Def::Connector => m.connectors().len(),
             Def::SizeControl => m.size_controls().len(),
             Def::FaceMerge => m.face_merges().len(),
             Def::FaceSplit => m.face_splits().len(),
@@ -653,11 +689,14 @@ impl Def {
             Def::Coupling => m.couplings().contains_key(name),
             Def::Contact => m.contacts().contains_key(name),
             Def::Tie => m.tie(name).is_some(),
+            Def::Bond => m.bond(name).is_some(),
             Def::FluidDomain => m.fluid_domain(name).is_some(),
+            Def::FluidRegion => m.fluid_region(name).is_some(),
             Def::Datum => m.datum(name).is_some(),
             Def::Partition => m.partitions().iter().any(|p| p.name == name),
             Def::Mass => m.mass(name).is_some(),
             Def::Spring => m.spring(name).is_some(),
+            Def::Connector => m.connector(name).is_some(),
             Def::SizeControl => m.size_controls().contains_key(name),
             Def::FaceMerge => m.face_merges().iter().any(|f| f.name == name),
             Def::FaceSplit => m.face_splits().iter().any(|f| f.name == name),
@@ -682,11 +721,14 @@ impl Def {
             Def::Coupling => m.couplings().keys().cloned().collect(),
             Def::Contact => m.contacts().keys().cloned().collect(),
             Def::Tie => m.ties().keys().cloned().collect(),
+            Def::Bond => m.bonds().keys().cloned().collect(),
             Def::FluidDomain => m.fluid_domains().keys().cloned().collect(),
+            Def::FluidRegion => m.fluid_regions().keys().cloned().collect(),
             Def::Datum => m.datums().keys().cloned().collect(),
             Def::Partition => m.partitions().iter().map(|p| p.name.clone()).collect(),
             Def::Mass => m.masses().keys().cloned().collect(),
             Def::Spring => m.springs().keys().cloned().collect(),
+            Def::Connector => m.connectors().keys().cloned().collect(),
             Def::SizeControl => m.size_controls().keys().cloned().collect(),
             Def::FaceMerge => m.face_merges().iter().map(|f| f.name.clone()).collect(),
             Def::FaceSplit => m.face_splits().iter().map(|f| f.name.clone()).collect(),
@@ -712,6 +754,7 @@ pub fn definition_exists(m: &Model, kind: Def, name: &str) -> bool {
         Def::Relaxation => m.relaxation(name).is_some(),
         Def::Mass => m.mass(name).is_some(),
         Def::Spring => m.spring(name).is_some(),
+        Def::Connector => m.connector(name).is_some(),
         Def::Set => m.sets().contains_key(name),
         Def::Material => m.materials().contains_key(name),
         Def::Section => m.sections().contains_key(name),
@@ -722,7 +765,9 @@ pub fn definition_exists(m: &Model, kind: Def, name: &str) -> bool {
         Def::Coupling => m.couplings().contains_key(name),
         Def::Contact => m.contacts().contains_key(name),
         Def::Tie => m.tie(name).is_some(),
+        Def::Bond => m.bond(name).is_some(),
         Def::FluidDomain => m.fluid_domain(name).is_some(),
+        Def::FluidRegion => m.fluid_region(name).is_some(),
         Def::Datum => m.datum(name).is_some(),
         Def::Partition => m.partitions().iter().any(|p| p.name == name),
     }
@@ -756,6 +801,7 @@ pub fn definition(m: &Model, kind: Def, name: &str) -> Option<Value> {
         }
         Def::Mass => serde_json::to_value(m.mass(name)?),
         Def::Spring => serde_json::to_value(m.spring(name)?),
+        Def::Connector => serde_json::to_value(m.connector(name)?),
         Def::Set => serde_json::to_value(m.sets().get(name)?),
         Def::Material => serde_json::to_value(m.materials().get(name)?),
         Def::Section => serde_json::to_value(m.sections().get(name)?),
@@ -766,7 +812,9 @@ pub fn definition(m: &Model, kind: Def, name: &str) -> Option<Value> {
         Def::Coupling => serde_json::to_value(m.couplings().get(name)?),
         Def::Contact => serde_json::to_value(m.contacts().get(name)?),
         Def::Tie => serde_json::to_value(m.tie(name)?),
+        Def::Bond => serde_json::to_value(m.bond(name)?),
         Def::FluidDomain => serde_json::to_value(m.fluid_domain(name)?),
+        Def::FluidRegion => serde_json::to_value(m.fluid_region(name)?),
         Def::Datum => serde_json::to_value(m.datum(name)?),
         Def::Partition => serde_json::to_value(m.partitions().iter().find(|p| p.name == name)?),
     }
@@ -1001,7 +1049,7 @@ fn item_row(app: &mut ModelApp, ui: &mut egui::Ui, id: egui::Id, mut row: Row, t
         Target::Def(kind, name) => row.selected = app.selected.as_ref().is_some_and(|(k, n)| k == kind && n == name),
         Target::Seed(edge) => row.selected = app.selected_seed.as_ref() == Some(edge),
         Target::View(name) => row.selected = app.session.view.current.as_ref() == Some(name),
-        Target::Body(_) | Target::Mesh(_) | Target::Surface(_) | Target::Render(_) | Target::RigidWall { .. } => {}
+        _ => {}
     }
     let r = draw_row(app, ui, id, &row, tree);
     // A right click selects the row its menu acts on (another item's highlight would say the
@@ -1025,7 +1073,7 @@ fn item_row(app: &mut ModelApp, ui: &mut egui::Ui, id: egui::Id, mut row: Row, t
         match target {
             Target::Def(kind, name) => tree.actions.push(Act::Select(kind, name)),
             Target::Seed(edge) => tree.actions.push(Act::SelectSeed(edge)),
-            Target::Body(_) | Target::Mesh(_) | Target::Surface(_) | Target::View(_) | Target::Render(_) | Target::RigidWall { .. } => {}
+            _ => {}
         }
     }
 }
@@ -1200,14 +1248,13 @@ pub(crate) fn body(app: &mut ModelApp, ui: &mut egui::Ui) {
             Act::Focus(target) => match target {
                 Target::Def(kind, name) => app.select_definition(Some((kind, name))),
                 Target::Seed(edge) => app.select_seed(edge),
-                Target::Body(_) | Target::Mesh(_) | Target::Surface(_) | Target::View(_) | Target::Render(_) | Target::RigidWall { .. } => {
-                    app.select_definition(None)
-                }
+                _ => app.select_definition(None),
             },
             Act::Menu(target, action) => menu::apply(app, target, action),
             Act::ShowResult(step) => {
+                let (command, params) = show_result(&app.session, &step);
                 // Errors show in the status bar.
-                let _ = app.run("results.deformed", json!({"step": step}));
+                let _ = app.run(command, params);
             }
             Act::Start(command) => {
                 // A command that cannot run yet says why in the status bar.
@@ -1397,8 +1444,12 @@ const GROUPS: [(&str, &str, &[Def]); 7] = [
     ("sections", "Sections", &[Def::Section]),
     ("steps", "Steps", &[Def::Step]),
     ("loads", "Loads & BCs", &[Def::BoundaryCondition, Def::Load, Def::InitialField]),
-    ("interactions", "Interactions", &[Def::ReferencePoint, Def::Coupling, Def::Contact, Def::Tie, Def::Spring, Def::Mass]),
-    ("fluids", "Fluid Domains", &[Def::FluidDomain]),
+    (
+        "interactions",
+        "Interactions",
+        &[Def::ReferencePoint, Def::Coupling, Def::Contact, Def::Tie, Def::Bond, Def::Spring, Def::Connector, Def::Mass],
+    ),
+    ("fluids", "Fluid Domains", &[Def::FluidDomain, Def::FluidRegion]),
 ];
 
 /// What a definition group lists: its kinds' definitions, and under Interactions the rigid
@@ -1409,6 +1460,7 @@ fn group_items(m: &Model, key: &str, kinds: &[Def]) -> Vec<Item> {
         for name in kind.names(m) {
             let note = match kind {
                 Def::Spring => m.spring(&name).map(|s| s.kind().to_string()),
+                Def::Connector => m.connector(&name).map(|c| c.kind.label().to_string()),
                 Def::InitialField => m.initial_field(&name).map(|f| format!("initial {}", f.kind())),
                 _ => None,
             };
@@ -1594,7 +1646,7 @@ fn rows(app: &mut ModelApp, ui: &mut egui::Ui, tree: &mut Tree) {
                     depth: 2,
                     label: &mesh.label,
                     swatch: mesh.kind.map(|kind| t.element(kind)),
-                    icon: mesh.kind.is_none().then_some("mesh.tet.generate"),
+                    icon: mesh.kind.is_none().then_some("geometry.import.mesh"),
                     note: Some(mesh.count.to_string()),
                     ..Default::default()
                 };
@@ -1719,7 +1771,7 @@ fn rows(app: &mut ModelApp, ui: &mut egui::Ui, tree: &mut Tree) {
                     app,
                     ui,
                     egui::Id::unique(("fc_row_result", &step)),
-                    &Row { depth: 2, icon: Some("results.deformed"), label: &label, selected, dim: !current, ..Default::default() },
+                    &Row { depth: 2, icon: Some(show_result(&app.session, &step).0), label: &label, selected, dim: !current, ..Default::default() },
                     tree,
                 );
                 if r.clicked {
@@ -1752,12 +1804,53 @@ fn rows(app: &mut ModelApp, ui: &mut egui::Ui, tree: &mut Tree) {
     }
 }
 
+/// What opening a solved step's row shows: its deformed shape when the result has displacements, else its first look's
+/// contour (a flow's vorticity or speed, a heat step's temperature), as `ResultsView::for_result` picks it.
+fn show_result(session: &fieldcraft_engine::Session, step: &str) -> (&'static str, Value) {
+    match session.latest_result(step) {
+        Some((r, _)) if !r.kind().has_displacements() => {
+            let field = fieldcraft_engine::results::ResultsView::for_result(r, &session.model).contour;
+            ("results.contour", json!({"step": step, "field": field.map_or("none", |f| f.id())}))
+        }
+        _ => ("results.deformed", json!({"step": step})),
+    }
+}
 #[cfg(test)]
 pub(crate) mod tests {
     use fieldcraft_engine::Session;
 
     use super::*;
     use Status::*;
+
+    /// A fluid region is listed in the Fluid Domains group by its name, counted and edited as its own kind.
+    /// Opening a solved finite-volume step's row shows its vorticity contour, a command that runs, never the deformed
+    /// shape it has none of.
+    #[test]
+    fn a_flow_steps_row_opens_its_contour() {
+        let mut app = ModelApp::new(crate::results::tests::solved_fv_channel([8, 4, 1]));
+        let (command, params) = show_result(&app.session, "Flow");
+        assert_eq!((command, params["field"].as_str()), ("results.contour", Some("vorticity")));
+        app.run(command, params).unwrap();
+    }
+
+    #[test]
+    fn a_fluid_region_is_listed_in_the_fluid_domains_group() {
+        let mut app = ModelApp::new(Session::default());
+        let air = fieldcraft_model::Material {
+            density: Some(1.2),
+            fluid: Some(fieldcraft_model::Fluid::Newtonian { viscosity: 1.8e-5 }),
+            ..Default::default()
+        };
+        app.session.model.add_material("Air", air).unwrap();
+        let region: fieldcraft_model::FluidRegion = serde_json::from_value(json!({"material": "Air"})).unwrap();
+        app.session.model.add_fluid_region("Wake", region).unwrap();
+        assert_eq!(Def::FluidRegion.names(&app.session.model), ["Wake"]);
+        assert_eq!(Def::FluidRegion.count(&app.session.model), 1);
+        assert_eq!(Def::FluidRegion.command("edit"), "model.fluid_region.edit");
+        let (_, kinds) = GROUPS.iter().find(|(key, ..)| *key == "fluids").map(|(_, _, kinds)| ((), *kinds)).unwrap();
+        assert!(kinds.contains(&Def::FluidRegion));
+        assert_eq!(group_items(&app.session.model, "fluids", kinds).len(), 1);
+    }
 
     /// The impact sample (an explicit step with a rigid wall) holding one of every other kind
     /// the browser lists: a point mass, a spring, a size control, a face merge and an absorb, a
@@ -1771,6 +1864,8 @@ pub(crate) mod tests {
             json!({"name": "mount", "type": "spring", "stiffness": 1000, "first": {"set": "tip"}, "direction": {"dof": 1}}),
         )
         .unwrap();
+        app.run("model.connector.create", json!({"name": "pin", "kind": "bushing", "first": {"set": "tip"}, "stiffness": [100, 0, 0, 0, 0, 0]}))
+            .unwrap();
         app.run("mesh.size.set", json!({"name": "Fine", "size": 1, "box": {"min": [0, 0, 0], "max": [10, 10, 10]}})).unwrap();
         app.run("geometry.datum", json!({"name": "Mid", "by": {"type": "offset", "plane": "yz", "offset": 15}})).unwrap();
         // Merges, splits, stitches and defeatures need a design or a surface to be made by their
@@ -1831,6 +1926,7 @@ pub(crate) mod tests {
         for kind in [
             Def::Mass,
             Def::Spring,
+            Def::Connector,
             Def::SizeControl,
             Def::FaceMerge,
             Def::FaceSplit,
@@ -1862,18 +1958,20 @@ pub(crate) mod tests {
     #[test]
     fn mixed_elements_share_one_body_mesh_row_and_untagged_elements_keep_their_kind_row() {
         let mut model = Model::default();
-        for (i, xyz) in [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0.5, 0.5, 1.], [0.5, -1., 0.]].into_iter().enumerate() {
+        let points = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.], [0.5, 0.5, 2.]];
+        for (i, xyz) in points.into_iter().enumerate() {
             model.set_node(i as u32 + 1, xyz).unwrap();
         }
-        model.set_element(1, ElementKind::Tet4, vec![1, 6, 2, 5]).unwrap();
-        model.set_element(2, ElementKind::Pyramid5, vec![1, 2, 3, 4, 5]).unwrap();
+        model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        model.set_element(2, ElementKind::Pyramid5, vec![5, 6, 7, 8, 9]).unwrap();
         model.set_element(3, ElementKind::Rod2, vec![3, 4]).unwrap();
         let region = model.geometry_tag(&fieldcraft_model::GeometryRef::body("Core").unwrap()).unwrap();
         model.tag_element(1, region).unwrap();
         model.tag_element(2, region).unwrap();
         let rows = mesh_rows(&model);
         let [mixed, loose] = rows.as_slice() else { panic!("expected a body mesh and an untagged kind") };
-        assert_eq!((mixed.body.as_deref(), mixed.label.as_str(), mixed.count), (Some("Core"), "tet4 + pyramid5 · Core", 2));
+        assert_eq!((mixed.body.as_deref(), mixed.label.as_str(), mixed.count), (Some("Core"), "pyramid5 + hex8 · Core", 2));
+        assert_eq!(mixed.kind, None);
         assert_eq!((loose.body.as_deref(), loose.label.as_str(), loose.count), (None, "rod2", 1));
     }
 

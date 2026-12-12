@@ -91,6 +91,96 @@ fn box_extrudes_into_a_grid() {
     assert_eq!(m.boundary.len(), 52);
 }
 
+#[test]
+fn structured_quality_raises_the_worst_valid_hexes_and_keeps_the_skin_on_its_faces() {
+    let surface = prism(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], 0.0, 1.0);
+    let brep = Brep::new(&surface, &[]).unwrap();
+    let tree = TriangleTree::new(&surface).unwrap();
+    let mut nodes: Vec<P> = (0..27).map(|i| [(i % 3) as f64 * 0.5, ((i / 3) % 3) as f64 * 0.5, (i / 9) as f64 * 0.5]).collect();
+    nodes[13] = [0.28, 0.28, 0.5];
+    let hexes: Vec<[u32; 8]> = [0, 1, 3, 4, 9, 10, 12, 13].map(|i| [i, i + 1, i + 4, i + 3, i + 9, i + 10, i + 13, i + 12]).to_vec();
+    let before = hexes
+        .iter()
+        .map(|ids| {
+            let q = element_quality(ElementKind::Hex8, &ids.map(|n| nodes[n as usize])).unwrap();
+            assert_eq!(q.validity(), Some(crate::quality::Validity::Valid));
+            q.get(Metric::ScaledJacobian).unwrap()
+        })
+        .fold(f64::INFINITY, f64::min);
+    assert!(before < 0.3);
+    for quadratic in [false, true] {
+        let opts = HexOptions { quadratic, ..HexOptions::default() };
+        let ctx = Ctx::new(&brep, &tree, &UniformSize(0.5), &opts).unwrap();
+        let run = || {
+            let raw = Raw { nodes: nodes.clone(), hexes: hexes.clone(), description: message!["skewed cube"], optimize_volume: true };
+            finish(&Cells::one(&ctx), raw, HexMethod::Mapped).unwrap()
+        };
+        let m = run();
+        assert_eq!(m, run());
+        check(&m, 1.0);
+        assert!(m.report.min_scaled_jacobian > before + 0.1, "{}", m.report.min_scaled_jacobian);
+        for b in &m.boundary {
+            let f = brep.faces.iter().find(|f| f.id == b.brep_face).unwrap();
+            let (p, normal) = f.plane.unwrap();
+            let ids = m.element(b.element as usize).unwrap();
+            for &i in m.kind.faces()[b.face as usize - 1] {
+                assert!(dot(sub(m.nodes[ids[i] as usize], p), normal).abs() < 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn structured_quality_rejects_crossing_a_composite_member_seam() {
+    let surface = tagged_prism(&[[0.0, 0.0], [0.4, 0.0], [2.0, 0.0], [2.0, 0.125], [0.0, 0.125]], &[2, 3, 4, 5, 6], 0.0, 1.0);
+    let side = Some(Surface::Plane { point: [0.0; 3], normal: [0.0, -1.0, 0.0] });
+    let faces = [None, None, side, side];
+    let brep = Brep::composite(&surface, &faces).unwrap();
+    assert_eq!(brep.faces.len(), 6);
+    let tree = TriangleTree::new(&surface).unwrap();
+    let opts = HexOptions::default();
+    let ctx = Ctx::new(&brep, &tree, &UniformSize(1.0), &opts).unwrap();
+    let cells = Cells::one(&ctx);
+
+    let layer = [[0.0, 0.0], [0.7, 0.0], [2.0, 0.0], [0.0, 0.125], [1.0, 0.125], [2.0, 0.125]];
+    let nodes: Vec<_> = [0.0, 1.0].into_iter().flat_map(|z| layer.map(|[x, y]| [x, y, z])).collect();
+    let hexes = vec![[0, 1, 4, 3, 6, 7, 10, 9], [1, 2, 5, 4, 7, 8, 11, 10]];
+    let raw = Raw { nodes, hexes: hexes.clone(), description: message!["split prism"], optimize_volume: false };
+    let mesh = finish(&cells, raw, HexMethod::Mapped).unwrap();
+    assert!(mesh.boundary.iter().any(|b| b.element == 0 && b.face == 3 && b.brep_face == 2));
+    assert!(mesh.boundary.iter().any(|b| b.element == 1 && b.face == 3 && b.brep_face == 3));
+
+    let volume = surface.volume();
+    let measure = |nodes: &[P]| measure_mesh(nodes, &mesh.connectivity, mesh.kind, &mesh.boundary, volume, volume * crate::quality::VOLUME_TOLERANCE);
+    let before = measure(&mesh.nodes).unwrap();
+    assert!(before.min() < optimize::QUALITY_FLOOR);
+    // Both moves straighten the internal face. The left quad on y = 0 has its centre at
+    // x = 0.375 or x = 0.45, on opposite sides of the CAD seam at x = 0.4.
+    for (x, preserves) in [(0.75, true), (0.9, false)] {
+        let mut candidate = mesh.nodes.clone();
+        candidate[1][0] = x;
+        candidate[7][0] = x;
+        assert!(before.improvement(measure(&candidate)).unwrap().is_some());
+        assert_eq!(preserves_boundary_tags(&cells, &hexes, &mesh.boundary, &mesh.nodes, &candidate), preserves);
+    }
+}
+
+#[test]
+fn keeps_the_original_measurement_when_a_candidate_fails_or_does_not_improve() {
+    let s = prism(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], 0.0, 1.0);
+    let mesh = hex_mesh(&s, &[], &UniformSize(1.0), &HexOptions::default()).unwrap();
+    let measure = |nodes: &[P]| measure_mesh(nodes, &mesh.connectivity, mesh.kind, &mesh.boundary, 1.0, crate::quality::VOLUME_TOLERANCE);
+    let before = measure(&mesh.nodes).unwrap();
+    assert!(before.improvement(measure(&mesh.nodes)).unwrap().is_none());
+
+    let mut collapsed = mesh.nodes.clone();
+    collapsed.fill([0.0; 3]);
+    let invalid = measure(&collapsed);
+    assert!(invalid.is_err());
+    assert!(before.improvement(invalid).unwrap().is_none());
+    assert!(matches!(before.improvement(Err(fieldcraft_model::Error::Cancelled.into())), Err(Error::Model(fieldcraft_model::Error::Cancelled))));
+}
+
 /// Finer near the face x = 4: 0.25 within 0.5 of it, 1 elsewhere.
 struct FineAtEnd;
 
@@ -757,6 +847,57 @@ fn a_biased_seed_grades_the_edges_tied_to_it() {
     let z = along(&m.mesh, 2, all);
     assert_eq!(z.len(), 7, "{z:?}");
     assert!(z[1] - z[0] < z[6] - z[5], "{z:?}");
+}
+
+/// Cells of a slab thinner than the tessellation's chordal tolerance conform (a top face near an interface is not on the next cell's bottom).
+#[test]
+fn cells_of_a_slab_thinner_than_the_chordal_tolerance_conform() {
+    let opts = HexOptions { chordal_tolerance: 0.1, ..HexOptions::default() };
+    let pairs = boxes(&[([0.0, 2.0], [0.0, 1.0]), ([2.0, 3.0], [0.0, 1.0])], 0.01);
+    let none = vec![Vec::new(); 2];
+    let m = hex_mesh_cells(&cells_of(&pairs, &none), &UniformSize(0.25), &opts).unwrap();
+    assert_eq!(m.interfaces, 1);
+    assert_eq!(m.mesh.element_count(), 12 * 4);
+    assert_conforming(&m.mesh);
+    // A T-junction in the same slab is still refused.
+    let t = boxes(&[([0.0, 1.0], [0.0, 2.0]), ([1.0, 2.0], [0.0, 1.0]), ([1.0, 2.0], [1.0, 2.0])], 0.01);
+    let none = vec![Vec::new(); 3];
+    let e = hex_mesh_cells(&cells_of(&t, &none), &UniformSize(0.25), &opts).unwrap_err().to_string();
+    assert!(e.contains("interface") || e.contains("conform"), "{e}");
+}
+
+/// An exact seed on one edge decides its whole line of edges through the cells, coarser than the size field asks beside it.
+#[test]
+fn an_exact_seed_holds_its_line_against_the_size_field() {
+    use fieldcraft_model::SeedConstraint;
+    let pairs = boxes(&[([0.0, 2.0], [0.0, 1.0]), ([2.0, 3.0], [0.0, 1.0])], 1.0);
+    let none = vec![Vec::new(); 2];
+    // Along y on the first cell's far side: 2 divisions where the size asks for 4.
+    let seeds = vec![seed("y", vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 2, None, SeedConstraint::Exact)];
+    let m = hex_mesh_cells(&cells_of(&pairs, &none), &UniformSize(0.25), &HexOptions { seeds, ..HexOptions::default() }).unwrap();
+    assert_eq!(along(&m.mesh, 1, |_| true).len(), 3);
+    assert_eq!(m.mesh.element_count(), 12 * 2 * 4);
+    // Two exact seeds of different counts on one line are still a conflict.
+    let seeds = vec![
+        seed("near", vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 2, None, SeedConstraint::Exact),
+        seed("far", vec![[3.0, 0.0, 1.0], [3.0, 1.0, 1.0]], 3, None, SeedConstraint::Exact),
+    ];
+    let e = hex_mesh_cells(&cells_of(&pairs, &none), &UniformSize(0.25), &HexOptions { seeds, ..HexOptions::default() }).unwrap_err().to_string();
+    assert!(e.contains("exact edge seeds") && (e.contains("near (2 exact)") || e.contains("far (3 exact)")), "{e}");
+}
+
+/// The arcs of a hole split between the cells of an O-grid are divided evenly (an arc lies on the next cell's piece of the hole).
+#[test]
+fn the_arcs_of_an_o_grid_are_divided_evenly() {
+    let (surfaces, faces) = o_grid(0.5, 24, false);
+    let opts = HexOptions { chordal_tolerance: 1.0 - (std::f64::consts::PI / 48.0).cos(), ..HexOptions::default() };
+    let m = hex_mesh_cells(&cells_of(&surfaces, &faces), &UniformSize(0.5), &opts).unwrap();
+    let mut angles: Vec<f64> =
+        m.mesh.nodes.iter().filter(|p| p[2] == 0.0 && (p[0].hypot(p[1]) - 1.0).abs() < 1e-9).map(|p| p[1].atan2(p[0])).collect();
+    angles.sort_by(f64::total_cmp);
+    let steps: Vec<f64> = angles.windows(2).map(|w| w[1] - w[0]).collect();
+    let (least, most) = steps.iter().fold((f64::INFINITY, 0.0f64), |(a, b), &s| (a.min(s), b.max(s)));
+    assert!(steps.len() >= 31 && most - least < 1e-9, "{steps:?}");
 }
 
 /// Closed faces in one piece, as a kernel gives them that does not split them at their seams

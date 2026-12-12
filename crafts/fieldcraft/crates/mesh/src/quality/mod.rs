@@ -10,6 +10,8 @@
 //!   Shewchuk, *Aggressive tetrahedral mesh improvement*, IMR 2007.
 //! - Hexahedron, wedge and quadrilateral shape: Knupp, *Algebraic mesh quality metrics*, SIAM J.
 //!   Sci. Comput. 23(1):193–218, 2001.
+//! - Quadrilateral warp: Robinson, *Some new distortion measures for quadrilaterals*, Finite
+//!   Elements in Analysis and Design 3(3):183–197, 1987.
 //!
 //! Inputs are hostile: coordinates must be finite and within [`fieldcraft_model::MAX_COORD`],
 //! and every metric has a defined value on degenerate and inverted elements.
@@ -76,10 +78,15 @@ pub enum Metric {
     /// Skew of a quadrilateral: `|cos θ|` of the angle between its principal axes, in `[0, 1]`;
     /// 0 for a rectangle, 1 when degenerate.
     Skew,
+    /// Warp of a quadrilateral shell, in degrees: the angle between the normals of the two
+    /// triangles on a diagonal, the larger over its two diagonals (Robinson 1987); 0 when the
+    /// four corners are coplanar and the quadrilateral convex, 180 when a triangle has no area
+    /// or a diagonal runs outside the quadrilateral (concave or bow-tie).
+    Warp,
 }
 
 impl Metric {
-    pub const ALL: [Metric; 12] = [
+    pub const ALL: [Metric; 13] = [
         Metric::ScaledJacobian,
         Metric::JacobianRatio,
         Metric::Shape,
@@ -92,6 +99,7 @@ impl Metric {
         Metric::MinAngle,
         Metric::MaxAngle,
         Metric::Skew,
+        Metric::Warp,
     ];
 
     /// The metric named `name` ([`Metric::name`]).
@@ -113,12 +121,13 @@ impl Metric {
             Metric::MinAngle => "min_angle",
             Metric::MaxAngle => "max_angle",
             Metric::Skew => "skew",
+            Metric::Warp => "warp",
         }
     }
 
     /// Whether a larger value is a better element.
     pub fn higher_is_better(self) -> bool {
-        !matches!(self, Metric::MaxDihedral | Metric::AspectRatio | Metric::EdgeRatio | Metric::MaxAngle | Metric::Skew)
+        !matches!(self, Metric::MaxDihedral | Metric::AspectRatio | Metric::EdgeRatio | Metric::MaxAngle | Metric::Skew | Metric::Warp)
     }
 
     /// The fixed histogram range; values outside it fall in the first or last bin.
@@ -126,7 +135,7 @@ impl Metric {
         match self {
             Metric::ScaledJacobian | Metric::JacobianRatio | Metric::RadiusRatio | Metric::VolumeLength => (-1.0, 1.0),
             Metric::Shape | Metric::Skew => (0.0, 1.0),
-            Metric::MinDihedral | Metric::MaxDihedral | Metric::MinAngle | Metric::MaxAngle => (0.0, 180.0),
+            Metric::MinDihedral | Metric::MaxDihedral | Metric::MinAngle | Metric::MaxAngle | Metric::Warp => (0.0, 180.0),
             Metric::AspectRatio | Metric::EdgeRatio => (1.0, 11.0),
         }
     }
@@ -198,7 +207,21 @@ fn checked(kind: ElementKind, xyz: &[[f64; 3]], p: &[[f64; 3]]) -> Result<(Optio
     }
     let jacobian::Jacobian { columns, det } = jacobian::jacobian(kind, p)?;
     let floor = jacobian::admissible_floor(&columns);
+    let volume = if kind == ElementKind::Pyramid13 {
+        let mut weight = bernstein::Bernstein::zero(&[
+            bernstein::Factor { dim: 1, deg: 0 },
+            bernstein::Factor { dim: 1, deg: 0 },
+            bernstein::Factor { dim: 1, deg: 2 },
+        ])?;
+        weight.set([0, 0, 0], 4.0);
+        Some(det.mul(&weight)?.integral())
+    } else {
+        None
+    };
     let mut check = jacobian::certify(det, floor)?;
+    if let Some(volume) = volume {
+        check.volume = volume;
+    }
     if kind == ElementKind::Pyramid5 {
         // The determinant lives on the base's unit square; the pyramid's reference volume is 4/3
         // of it (jacobian.rs).
@@ -278,7 +301,7 @@ fn generic_quality(kind: ElementKind, xyz: &[[f64; 3]], p: &[[f64; 3]]) -> Resul
             let edges = [(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3), (0, 3), (1, 4), (2, 5)];
             vec![(Metric::ScaledJacobian, shape::wedge_scaled_jacobian(c)), (Metric::EdgeRatio, shape::edge_ratio(&c, &edges))]
         }
-        ElementKind::Pyramid5 => {
+        ElementKind::Pyramid5 | ElementKind::Pyramid13 => {
             let c: [[f64; 3]; 5] = corners(p)?;
             let edges = [(0, 1), (1, 2), (2, 3), (3, 0), (0, 4), (1, 4), (2, 4), (3, 4)];
             vec![(Metric::ScaledJacobian, shape::pyramid_scaled_jacobian(c)), (Metric::EdgeRatio, shape::edge_ratio(&c, &edges))]

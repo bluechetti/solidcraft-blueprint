@@ -11,6 +11,8 @@ use crate::schema::*;
 
 /// The smallest fan relaxation a form takes (the model takes any in (0, 1]).
 const MIN_FAN_RELAXATION: f64 = 1e-6; // unit-factors: a fraction per time step
+/// The smallest modal critical damping ratio a form takes.
+const MIN_MODAL_DAMPING: f64 = 1e-6; // unit-factors: a dimensionless damping ratio
 /// The largest merge distance a form takes: a cap on hostile input, in the display unit it is typed in.
 const MAX_MERGE: f64 = 1.0e9; // unit-factors: a cap on a typed number, not a conversion
 
@@ -45,12 +47,15 @@ pub const REFERENCE_POINT_DELETE: &[Field] = existing!("Reference point", C::Ref
 pub const COUPLING_DELETE: &[Field] = existing!("Coupling", C::Coupling);
 pub const MASS_DELETE: &[Field] = existing!("Point mass", C::Mass);
 pub const SPRING_DELETE: &[Field] = existing!("Spring", C::Spring);
+pub const CONNECTOR_DELETE: &[Field] = existing!("Connector", C::Connector);
 pub const BOUNDARY_CONDITION_DELETE: &[Field] = existing!("Boundary condition", C::BoundaryCondition);
 pub const LOAD_DELETE: &[Field] = existing!("Load", C::Load);
 pub const AMPLITUDE_DELETE: &[Field] = existing!("Amplitude", C::Amplitude);
 pub const FLUID_DOMAIN_DELETE: &[Field] = existing!("Fluid domain", C::FluidDomain);
+pub const FLUID_REGION_DELETE: &[Field] = existing!("Fluid region", C::FluidRegion);
 pub const CONTACT_DELETE: &[Field] = existing!("Contact", C::Contact);
 pub const TIE_DELETE: &[Field] = existing!("Tie", C::Tie);
+pub const BOND_DELETE: &[Field] = existing!("Bond", C::Bond);
 pub const STEP_DELETE: &[Field] = existing!("Step", C::Step);
 pub const SET_RESOLVE: &[Field] = existing!("Set", C::Set);
 
@@ -232,9 +237,11 @@ const ELECTROMAGNETIC: Field = group(
     &[
         positive("permittivity", "Relative permittivity", D::None).help("1 in vacuum and nearly so in air; PTFE ≈ 2.1, FR-4 ≈ 4.4.").hint("1"),
         positive("permeability", "Relative permeability", D::None).help("1 for almost every material but a magnetic one.").hint("1"),
+        vector("magnetization", "Magnetization", D::Of(Quantity::Magnetization), &["x", "y"])
+            .help("Remnant magnetization in the XY plane (A/m), for magnetostatic steps; zero when empty."),
     ],
 )
-.help("How the material acts on electric and magnetic fields, for cavity steps.");
+.help("How the material acts on electric and magnetic fields, for cavity and magnetostatic steps.");
 
 /// One domain's coefficients of the Tait equation (melt or solid).
 const TAIT_DOMAIN: &[Field] = &[
@@ -432,6 +439,23 @@ const PROFILE: Field = variants(
 .req()
 .def(r#"{"type": "rectangle"}"#);
 
+/// Most points a section outline (with its holes) takes, and most holes.
+const SECTION_POINTS: usize = fieldcraft_solver::section::MAX_POINTS;
+const SECTION_HOLES: usize = fieldcraft_solver::section::MAX_HOLES;
+/// One hole of a section outline.
+const SECTION_HOLE: Field = table("", "Hole", D::Length, &["y", "z"], SECTION_POINTS + 1);
+
+pub const SECTION_COMPUTE: &[Field] = &[
+    table("outline", "Outline", D::Length, &["y", "z"], SECTION_POINTS + 1)
+        .help("The section's outer boundary: three or more y, z points in order round it, in the section's local axes (y along local 1, the width).")
+        .req(),
+    list("holes", "Holes", &SECTION_HOLE, SECTION_HOLES).help("Holes in the section, each an outline of three or more y, z points."),
+    positive("size", "Element size", D::Length)
+        .help("Element size of the mesh the warping function is solved on; a second solve on twice the size estimates the error.")
+        .req(),
+    int("max_elements", "Max elements", 4, 4_000_000).help("Cap on the elements of the finer mesh.").def("400000"),
+];
+
 pub const SECTION: &[Field] = &[
     NAME,
     reference("set", "Region", C::Set).help("The set of elements the section applies to.").req(),
@@ -609,6 +633,36 @@ pub const SPRING: &[Field] = &[
     .def("\"spring\""),
 ];
 
+pub const CONNECTOR: &[Field] = &[
+    NAME,
+    choice(
+        "kind",
+        "Kind",
+        &[
+            ("rigid", "Rigid"),
+            ("hinge", "Hinge"),
+            ("slider", "Slider"),
+            ("cylindrical", "Cylindrical"),
+            ("spherical", "Spherical"),
+            ("planar", "Planar"),
+            ("bushing", "Bushing"),
+        ],
+    )
+    .help("Joint type: rigid, hinge, slider, cylindrical, spherical, planar or bushing.")
+    .req()
+    .def("\"hinge\""),
+    target("first", "First end").help("Where the connector starts: a set or a reference point.").req(),
+    target("second", "Second end").help("Where the connector ends; ground when empty.").hint("ground when empty"),
+    xyz("axis", "Primary axis", D::None).help("Local axis 1 (joint axis, or plane normal for planar); global X when empty.").hint("global X"),
+    xyz("axis2", "Secondary axis", D::None).help("Optional vector in the local 1–2 plane (requires primary axis).").hint("auto"),
+    vector("stiffness", "Stiffness", D::ConnectorStiffness, &["K1", "K2", "K3", "KR1", "KR2", "KR3"])
+        .help("Optional local stiffness: three translational and three rotational values on unconstrained DOFs.")
+        .hint("none"),
+    vector("damping", "Damping", D::ConnectorDamping, &["C1", "C2", "C3", "CR1", "CR2", "CR3"])
+        .help("Optional local damping: three translational and three rotational values on unconstrained DOFs.")
+        .hint("none"),
+];
+
 /// The target of a boundary condition, force, moment or temperature.
 const TARGET: Field = target("target", "Target").help("Where it applies: a set or a reference point.").req();
 
@@ -643,6 +697,16 @@ pub const BOUNDARY_CONDITION: &[Field] = &[
                 ],
             ),
             variant("temperature", "Temperature", &[TARGET, num("value", "Temperature", D::Temperature).help("The prescribed temperature.").req()]),
+            variant(
+                "magnetic_potential",
+                "Magnetic potential",
+                &[
+                    TARGET,
+                    num("value", "Az", D::Of(Quantity::MagneticVectorPotential))
+                        .help("The prescribed out-of-plane magnetic vector potential A_z (T·m). The far-field box of a magnetostatic step is usually 0.")
+                        .req(),
+                ],
+            ),
             variant(
                 "perfect_conductor",
                 "Perfect conductor",
@@ -690,11 +754,31 @@ pub const BOUNDARY_CONDITION: &[Field] = &[
                     num("tangential", "Tangential", D::Length)
                         .help("The displacement around the axis, along the axis direction × radial; empty leaves it free.")
                         .hint("empty: free"),
+            ],
+            ),
+            variant(
+                "absorbing",
+                "Absorbing boundary",
+                &[target("target", "Faces")
+                    .help("A set of element faces on the model's outer boundary: a wave leaving there is absorbed, as by open space (driven steps). It is exact for a wave that meets it head-on from far away, so keep it well clear of the sources and scatterers.")
+                    .req()],
+            ),
+            variant(
+                "matched_layer",
+                "Matched layer",
+                &[
+                    target("target", "Elements")
+                        .help("A set of elements: a shell a few elements thick around the rest of the model's box, in which waves decay without reflection (driven steps). Its outer faces are a perfect conductor or an absorbing boundary.")
+                        .req(),
+                    between("reflection", "Reflection", D::None, 0.0, 1.0)
+                        .help("What a wave at normal incidence keeps after crossing the layer and back: 1e-6 is −120 dB. The mesh adds a reflection of its own, which a thicker layer of more elements lowers.")
+                        .req()
+                        .def("1e-6"),
                 ],
             ),
         ],
     )
-    .help("What is held: everything fixed, given displacements, a symmetry plane, a temperature, a perfect conductor, a conductor, a waveguide port, a frictionless support or a cylindrical support.")
+    .help("What is held: everything fixed, given displacements, a symmetry plane, a temperature, a magnetic potential, a perfect conductor, a conductor, a waveguide port, an absorbing boundary, a matched layer, a frictionless support or a cylindrical support.")
     .req()
     .def("\"fixed\""),
     reference("amplitude", "Amplitude", C::Amplitude)
@@ -784,6 +868,45 @@ pub const LOAD: &[Field] = &[
                 ],
             ),
             variant(
+                "hydrostatic_pressure",
+                "Hydrostatic pressure",
+                &[
+                    reference("set", "Region", C::Set).help("The wetted element faces.").req(),
+                    positive("density", "Liquid density", D::Density).help("The density of the liquid at rest. Water ≈ 1000 kg/m³.").req(),
+                    num("level", "Free-surface level", D::Length)
+                        .help("Height of the free surface along the up direction, measured from the origin. Below it the pressure is ρ g × depth; above it, zero.")
+                        .req(),
+                    positive("gravity", "Gravity", D::Acceleration)
+                        .help("Magnitude of gravity. Empty takes the model's gravity load.")
+                        .hint("the model's gravity"),
+                    xyz("up", "Up direction", D::None)
+                        .help("The direction opposite to gravity, any length. Empty takes the model's gravity load.")
+                        .hint("opposite to gravity"),
+                ],
+            ),
+            variant(
+                "bearing_load",
+                "Bearing load",
+                &[
+                    reference("set", "Region", C::Set).help("The cylindrical element faces: a bore, or a pin.").req(),
+                    xyz("origin", "Point on axis", D::Length).help("A point on the cylinder's axis.").req().def("[0, 0, 0]"),
+                    xyz("axis", "Axis", D::None).help("Direction of the cylinder's axis.").req().def("[0, 0, 1]"),
+                    xyz("force", "Force", D::Force)
+                        .help("The bearing force, normal to the axis: a cosine pressure on the half of the faces it points to, whose resultant is this force.")
+                        .req(),
+                ],
+            ),
+            variant(
+                "remote_load",
+                "Remote load",
+                &[
+                    reference("set", "Region", C::Set).help("The faces, edges or nodes the remote point is connected to.").req(),
+                    xyz("point", "Remote point", D::Length).help("Where the force and moment act.").req(),
+                    xyz("force", "Force", D::Force).help("The force at the remote point; empty is zero.").def("[0, 0, 0]"),
+                    xyz("moment", "Moment", D::Moment).help("The moment at the remote point; empty is zero.").def("[0, 0, 0]"),
+                ],
+            ),
+            variant(
                 "centrifugal",
                 "Centrifugal",
                 &[
@@ -827,10 +950,40 @@ pub const LOAD: &[Field] = &[
                 "Heat source",
                 &[LOAD_SET, num("power", "Power per volume", D::HeatGeneration).help("Heat generated per unit volume.").req()],
             ),
+            variant(
+                "current_density",
+                "Current density",
+                &[
+                    LOAD_SET,
+                    num("density", "Jz", D::Of(Quantity::ElectricCurrentDensity))
+                        .help("Uniform out-of-plane current density J_z (A/m²) in the set's plane elements, for magnetostatic steps.")
+                        .req(),
+                ],
+            ),
             variant("temperature", "Temperature", &[TARGET, num("value", "Temperature", D::Temperature).help("The prescribed temperature.").req()]),
+            variant(
+                "dipole",
+                "Dipole",
+                &[
+                    xyz("point", "Point", D::Length).help("Where the dipole is (driven steps).").req().def("[0, 0, 0]"),
+                    xyz("moment", "Moment", D::None).help("Its current moment I·l in A·m, along the dipole: a short wire carrying current I over length l.").req().def("[0, 0, 0.001]").hint("A·m"),
+                ],
+            ),
+            variant(
+                "plane_wave",
+                "Plane wave",
+                &[
+                    xyz("direction", "Direction", D::None).help("The way the wave travels (driven steps).").req().def("[1, 0, 0]"),
+                    xyz("field", "Electric field", D::None)
+                        .help("Its electric field E₀ in V/m (peak) at the origin, normal to the direction. The step solves for the field the model scatters.")
+                        .req()
+                        .def("[0, 0, 1]")
+                        .hint("V/m"),
+                ],
+            ),
         ],
     )
-    .help("What kind of load: forces, pressures, gravity, heat and more.")
+    .help("What kind of load: forces, pressures, gravity, hydrostatic, bearing and remote loads, heat, electromagnetic sources and more.")
     .req()
     .def("\"force\""),
     reference("amplitude", "Amplitude", C::Amplitude)
@@ -1118,6 +1271,19 @@ const FAN: &[Field] = &[
         .hint("0.01"),
 ];
 
+const ACTUATOR_DISK: &[Field] = &[
+    text("name", "Name").help("The actuator disk's name, unique across zones of the domain.").req(),
+    xyz("center", "Center", D::Length).help("Center of the cylindrical actuator disk.").req(),
+    xyz("axis", "Thrust axis", D::None).help("Direction of positive axial thrust (normalised by the solver).").req().def("[1, 0, 0]"),
+    above_zero("radius", "Outer radius", D::Length).help("Outer radius of the disk.").req(),
+    positive("hub_radius", "Hub radius", D::Length)
+        .help("Optional inner hub cutout radius (0 for a full disk, smaller than outer radius).")
+        .hint("0"),
+    above_zero("thickness", "Thickness", D::Length).help("Axial thickness of the disk along its thrust axis (at least one cell size).").req(),
+    num("thrust", "Thrust", D::Force).help("Total axial thrust force along the axis (negative opposes the axis).").req(),
+    num("torque", "Swirl torque", D::Moment).help("Optional shaft swirl torque about the thrust axis (right-hand rule).").hint("0"),
+];
+
 const LIQUID_REGION: &[Field] = &[
     xyz("min", "Box min", D::Length).help("The region's corner with the smallest coordinates.").req(),
     xyz("max", "Box max", D::Length).help("The region's corner with the largest coordinates; it holds the cells whose centres it contains.").req(),
@@ -1130,6 +1296,76 @@ const FREE_SURFACE: Field = group(
         .help("The regions that hold liquid at the start; the rest of the box is gas. Velocity inlets inject liquid, so a filling can start empty.")],
 )
 .help("Liquid in part of the box and gas elsewhere: the liquid moves through the gas (a filling cavity, a collapsing column, a wave). The gas is at rest at zero gauge pressure; surface tension is not modelled.");
+
+/// What a boundary row of a finite-volume fluid region does to its faces.
+const REGION_CONDITION: &[Variant] = &[
+    variant("wall", "Wall", &[]),
+    variant("moving_wall", "Moving wall", &[xyz("velocity", "Velocity", D::Velocity).help("The wall's sliding velocity.").req()]),
+    variant(
+        "rotating_wall",
+        "Rotating wall",
+        &[
+            xyz("spin", "Spin", D::AngularVelocity).help("The angular velocity along its axis (right-hand rule).").req(),
+            xyz("about", "About", D::Length).help("A point on the rotation axis.").req(),
+        ],
+    ),
+    variant(
+        "inflow",
+        "Inflow",
+        &[
+            xyz("velocity", "Velocity", D::Velocity).help("The uniform inflow velocity, raised over the start-up ramp.").req(),
+            above("gust", "Start-up gust", D::None, 0.0, 0.5)
+                .help("A sideways kick of this fraction of the speed during the start-up ramp, so a symmetric flow starts shedding; empty for none."),
+        ],
+    ),
+    variant("outflow", "Outflow", &[num("pressure", "Pressure", D::Stress).help("The gauge pressure the flow leaves at.").def("0")]),
+];
+
+pub const FLUID_REGION: &[Field] = &[
+    NAME,
+    reference("material", "Fluid", C::Material).help("The fluid: a density and a viscosity.").req(),
+    references("bodies", "Bodies", C::Body).help("The bodies whose hex and wedge elements are the cells.").hint("every hex and wedge element"),
+    rows(
+        "boundaries",
+        "Boundaries",
+        &[
+            face_rows("faces", "Faces").help("The faces this condition applies to.").req(),
+            variants("condition", "Condition", REGION_CONDITION).help("What the flow does at those faces.").req().def(r#"{"type": "wall"}"#),
+        ],
+    )
+    .help("Conditions on faces of the cells; faces not listed are walls at rest.")
+    .hint("walls by default"),
+    rows(
+        "periodic",
+        "Periodic pairs",
+        &[
+            face_rows("a", "Side A").help("The faces of one side of the pair.").req(),
+            face_rows("b", "Side B").help("The faces of the other side, matched to side A by a translation.").req(),
+        ],
+    )
+    .help("Two face groups whose cells are matched across a translation."),
+    choice("depth", "Depth", &[("auto", "Auto: one cell deep is 2D"), ("three_dimensional", "Three-dimensional")])
+        .help("Auto pairs the two plane faces of a mesh one cell deep periodic, which makes it two-dimensional.")
+        .def("\"auto\""),
+    xyz("initial_velocity", "Initial velocity", D::Velocity).help("The fluid's velocity at the start."),
+    xyz("acceleration", "Acceleration", D::Acceleration).help("A body acceleration on the fluid, such as gravity."),
+    above("mach", "Mach number", D::None, 0.0, 0.3)
+        .help("The artificial sound speed's Mach number: lower is closer to incompressible and lengthens the start-up.")
+        .hint("0.01"),
+];
+
+/// A boundary row of a fluid region: its faces and their condition.
+pub const FLUID_REGION_BOUNDARY: &[Field] = &[
+    reference("region", "Region", C::FluidRegion).help("The fluid region to change.").req(),
+    face_rows("faces", "Faces").help("Pick faces in the view, then Use selection.").req(),
+    variants("condition", "Condition", REGION_CONDITION).help("What the flow does at those faces.").req(),
+];
+
+/// The region numbers check: a finite-volume step, or else a region.
+pub const FLUID_REGION_CHECK: &[Field] = &[
+    reference("step", "Step", C::Step).help("A finite-volume step to check.").hint("the first finite-volume step"),
+    reference("region", "Region", C::FluidRegion).help("The region whose first finite-volume step to check."),
+];
 
 pub const FLUID_DOMAIN: &[Field] = &[
     NAME,
@@ -1172,6 +1408,8 @@ pub const FLUID_DOMAIN: &[Field] = &[
     rows("porous", "Vents and filters", POROUS_ZONE)
         .help("Porous resistance zones: vents, grilles, filters and perforated plates without resolving every hole."),
     rows("fans", "Fans", FAN).help("Fans: zones that raise the pressure by their pressure–flow curve; the solve finds the operating point."),
+    rows("actuator_disks", "Actuator disks", ACTUATOR_DISK)
+        .help("Cylindrical propeller and rotor momentum-source zones applying uniform axial thrust and optional swirl torque (CPU only)."),
     rows(
         "baffles",
         "Thin walls",
@@ -1240,6 +1478,21 @@ pub const FLUID_ABSORBING_LAYER: &[Field] = &[
     flag("remove", "Remove").help("Clear this face's absorbing layer; the other fields are then left out."),
 ];
 
+pub const FLUID_ACTUATOR_DISK: &[Field] = &[
+    reference("domain", "Domain", C::FluidDomain).help("The fluid domain to add or edit the actuator disk on.").req(),
+    text("name", "Name").help("The actuator disk's name, unique across zones of the domain.").req(),
+    xyz("center", "Center", D::Length).help("Center of the cylindrical actuator disk.").req(),
+    xyz("axis", "Thrust axis", D::None).help("Direction of positive axial thrust (normalised by the solver).").req().def("[1, 0, 0]"),
+    above_zero("radius", "Outer radius", D::Length).help("Outer radius of the disk.").req(),
+    positive("hub_radius", "Hub radius", D::Length)
+        .help("Optional inner hub cutout radius (0 for a full disk, smaller than outer radius).")
+        .hint("0"),
+    above_zero("thickness", "Thickness", D::Length).help("Axial thickness of the disk along its thrust axis (at least one cell size).").req(),
+    num("thrust", "Thrust", D::Force).help("Total axial thrust force along the axis (negative opposes the axis).").req(),
+    num("torque", "Swirl torque", D::Moment).help("Optional shaft swirl torque about the thrust axis (right-hand rule).").hint("0"),
+    flag("remove", "Remove").help("Remove the named actuator disk from the domain; the other fields are then left out."),
+];
+
 pub const FLUID_COMPONENT_LIMIT: &[Field] = &[
     reference("domain", "Domain", C::FluidDomain).help("The fluid domain whose conducting solid it is.").req(),
     reference("body", "Body", C::Body).help("A conducting solid of the domain.").req(),
@@ -1271,6 +1524,9 @@ const PROCEDURE: Field = variants(
                 flag("nonlinear_geometry", "Nonlinear geometry")
                     .help("Account for large displacements and rotations. Needed for buckling-like and large-deflection problems.")
                     .def("true"),
+                reference("continues_from", "Continues from", C::Step)
+                    .help("An earlier nonlinear static step whose final displacements, stresses, plastic history and contact state this step starts from.")
+                    .hint("undeformed when empty"),
                 range("initial_increment", "Initial increment", D::None, 0.0, 1.0)
                     .help("First increment, as a fraction of the step (0.1 = 10 %).")
                     .def("0.1"),
@@ -1418,6 +1674,41 @@ const PROCEDURE: Field = variants(
             ],
         ),
         variant(
+            "implicit_dynamic",
+            "Dynamic, implicit",
+            &[
+                positive("end_time", "End time", D::Time).help("Duration of the step.").req(),
+                above_zero("increment", "Time increment", D::Time)
+                    .help("The constant time step: the step is divided into whole increments of at most this. Twenty increments per period of the highest mode of interest keep its period within 1 %.")
+                    .req(),
+                range("hht_alpha", "HHT α", D::None, fieldcraft_model::steps::MIN_HHT_ALPHA, 0.0)
+                    .help("Numerical damping of the modes the increment does not resolve, −1/3 to 0: 0 (Newmark's average acceleration) damps nothing; −0.05 to −0.1 removes high-frequency noise.")
+                    .hint("0"),
+                group(
+                    "damping",
+                    "Rayleigh damping",
+                    &[
+                        positive("alpha", "Rayleigh α", D::StrainRate).help("Mass-proportional damping αM: a mode at ω is damped by ζ = α/(2ω).").hint("0"),
+                        positive("beta", "Rayleigh β", D::Time).help("Stiffness-proportional damping βK: a mode at ω is damped by ζ = βω/2.").hint("0"),
+                    ],
+                )
+                .help("Damping besides the model's dashpots; undamped when empty.")
+                .hint("undamped"),
+                positive("output_interval", "Field output every", D::Time).help("Time between saved result frames; twenty frames over the step when empty."),
+                positive("history_interval", "History every", D::Time).help("Time between history samples; a thousand over the step when empty."),
+                reference("history_nodes", "History nodes", C::Set).help("The nodes whose displacements are recorded over time."),
+                rows(
+                    "initial_velocities",
+                    "Initial velocities",
+                    &[
+                        reference("set", "Set", C::Set).help("The set given the velocity.").req(),
+                        xyz("velocity", "Velocity", D::Velocity).help("Its starting velocity.").req(),
+                    ],
+                )
+                .help("Starting velocities of sets; the step starts at rest otherwise."),
+            ],
+        ),
+        variant(
             "heat_transfer",
             "Heat transfer",
             &[group(
@@ -1434,6 +1725,7 @@ const PROCEDURE: Field = variants(
             .hint("steady state when off")],
         ),
         variant("coupled_temperature_displacement", "Coupled temperature–displacement", &[]),
+        variant("magnetostatic", "Magnetostatic (2D)", &[]),
         variant(
             "cavity",
             "Electromagnetic cavity",
@@ -1456,6 +1748,43 @@ const PROCEDURE: Field = variants(
                 int("order", "Element order", 1, 2)
                     .help("The Nédélec edge elements' order: 1 (6 unknowns per tetrahedron) or 2 (20), far more accurate on the same mesh.")
                     .def("2"),
+            ],
+        ),
+        variant(
+            "harmonic",
+            "Harmonic response",
+            &[
+                above_zero("start_hz", "Start frequency", D::Hertz).help("The sweep's first frequency.").req(),
+                above_zero("stop_hz", "Stop frequency", D::Hertz).help("The sweep's last frequency, at or above the start.").req(),
+                int("points", "Points", 1, 10_000)
+                    .help("Frequencies from start to stop, both included (at least 2 when they differ); each is one factorization.")
+                    .def("1"),
+                choice("spacing", "Spacing", &[("linear", "Linear"), ("log", "Logarithmic")])
+                    .help("Linear: evenly in frequency. Logarithmic: a constant ratio from one frequency to the next.")
+                    .def("\"linear\""),
+                group(
+                    "damping",
+                    "Damping",
+                    &[
+                        positive("alpha", "Rayleigh α", D::StrainRate).help("Mass-proportional damping αM: a mode at ω is damped by ζ = α/(2ω).").hint("0"),
+                        positive("beta", "Rayleigh β", D::Time).help("Stiffness-proportional damping βK: a mode at ω is damped by ζ = βω/2.").hint("0"),
+                        positive("structural", "Structural η", D::None)
+                            .help("The loss factor η of hysteretic damping K(1 + iη): ζ = η/2 at a resonance.")
+                            .hint("0"),
+                    ],
+                )
+                .help("Damping besides the model's dashpots; undamped when empty.")
+                .hint("undamped"),
+                rows(
+                    "phases",
+                    "Load phases",
+                    &[
+                        reference("load", "Load", C::Load).help("A load of the step.").req(),
+                        num("phase", "Phase", D::Of(Quantity::Angle)).help("The load acts as F cos(ωt + phase).").req(),
+                    ],
+                )
+                .help("Loads that lead or lag the others; a load not listed acts at phase 0.")
+                .hint("every load at phase 0"),
             ],
         ),
         variant(
@@ -1508,9 +1837,38 @@ const PROCEDURE: Field = variants(
                 .hint("runs its full length when off"),
             ],
         ),
+        variant(
+            "fluid_fv",
+            "Fluid (finite volume)",
+            &[
+                reference("domain", "Region", C::FluidRegion).help("The fluid region to solve.").req(),
+                positive("end_time", "End time", D::Time).help("Simulated flow time.").req(),
+                positive("time_step", "Time step", D::Time).help("The largest stable time step when empty.").hint("the largest stable"),
+                int("frames", "Frames", 1, 1000).help("How many result frames to keep.").def("10"),
+                num("frames_from", "Frames from", D::Time).help("The time of the first frame; the frames then spread evenly to the end.").hint("0"),
+                positive("ramp", "Start-up ramp", D::Time).help("The time an inflow rises over, from rest.").hint("nine acoustic periods"),
+                positive("vorticity_range", "Saved vorticity range", D::None)
+                    .help("The vorticity contour range, ± this multiple of U/D (the reference's speed over its length).")
+                    .hint("the automatic range"),
+                group(
+                    "reference",
+                    "Force coefficients",
+                    &[
+                        positive("speed", "Speed", D::Velocity).help("The reference speed U of the coefficients.").req(),
+                        positive("length", "Length", D::Length).help("The reference length L of the coefficients.").req(),
+                        positive("depth", "Depth", D::Length).help("The depth D the force is spread over, for a two-dimensional case.").req(),
+                    ],
+                )
+                .help("The speed, length and depth the force coefficients are taken against.")
+                .hint("from the inflow and the walls (2D)"),
+                points("probes", "Probe points", D::Length, fieldcraft_model::fluid_regions::MAX_FV_PROBES)
+                    .help("Points where the flow is sampled over time.")
+                    .hint("none"),
+            ],
+        ),
     ],
 )
-.help("What the step solves: linear or nonlinear static, buckling, frequencies, explicit dynamics, heat transfer or flow.");
+.help("What the step solves: linear or nonlinear static, buckling, frequencies, harmonic response, implicit or explicit dynamics, heat transfer, magnetostatics or flow.");
 
 const OUTPUT: Field = multi(
     "output",
@@ -1522,6 +1880,8 @@ const OUTPUT: Field = multi(
         ("\"strain\"", "Strain"),
         ("\"temperature\"", "Temperature"),
         ("\"heat_flux\"", "Heat flux"),
+        ("\"magnetic_potential\"", "Magnetic potential"),
+        ("\"magnetic_field\"", "Magnetic field"),
     ],
 )
 .help("Which results to keep; by procedure when none is ticked.")
@@ -1575,6 +1935,7 @@ pub const RENAME: &[Field] = &[
             ("tie", "Tie"),
             ("point_mass", "Point mass"),
             ("spring", "Spring"),
+            ("connector", "Connector"),
             ("fluid_domain", "Fluid domain"),
             ("datum", "Datum"),
             ("amplitude", "Amplitude"),
@@ -1593,7 +1954,9 @@ const UNIT_OVERRIDES: &[Field] = &[
     text("length", "Length").help("Shows and takes length values in this unit.").hint("m in SI"),
     text("area", "Area").help("Shows and takes area values in this unit.").hint("m² in SI"),
     text("volume", "Volume").help("Shows and takes volume values in this unit.").hint("m³ in SI"),
+    text("section_modulus", "Section modulus").help("Shows and takes section modulus values in this unit.").hint("m³ in SI"),
     text("second_moment_of_area", "Second moment of area").help("Shows and takes second moment of area values in this unit.").hint("m⁴ in SI"),
+    text("warping_constant", "Warping constant").help("Shows and takes warping constant values in this unit.").hint("m⁶ in SI"),
     text("inverse_length", "Inverse length").help("Shows and takes inverse length values in this unit.").hint("1/m in SI"),
     text("mass", "Mass").help("Shows and takes mass values in this unit.").hint("kg in SI"),
     text("rotary_inertia", "Rotary inertia").help("Shows and takes rotary inertia values in this unit.").hint("kg·m² in SI"),
@@ -1610,6 +1973,9 @@ const UNIT_OVERRIDES: &[Field] = &[
     text("velocity", "Velocity").help("Shows and takes velocity values in this unit.").hint("m/s in SI"),
     text("inverse_velocity", "Inverse velocity").help("Shows and takes inverse velocity values in this unit.").hint("s/m in SI"),
     text("acceleration", "Acceleration").help("Shows and takes acceleration values in this unit.").hint("m/s² in SI"),
+    text("acceleration_psd", "Acceleration PSD")
+        .help("Shows and takes acceleration power spectral density values in this unit.")
+        .hint("(m/s²)²/Hz in SI"),
     text("volume_flow", "Volume flow").help("Shows and takes volume flow values in this unit.").hint("m³/s in SI"),
     text("mass_flow", "Mass flow").help("Shows and takes mass flow values in this unit.").hint("kg/s in SI"),
     text("momentum", "Momentum").help("Shows and takes momentum values in this unit.").hint("N·s in SI"),
@@ -1645,6 +2011,14 @@ const UNIT_OVERRIDES: &[Field] = &[
     text("heat_flux", "Heat flux").help("Shows and takes heat flux values in this unit.").hint("W/m² in SI"),
     text("heat_generation", "Heat generation").help("Shows and takes heat generation values in this unit.").hint("W/m³ in SI"),
     text("electrical_conductivity", "Electrical conductivity").help("Shows and takes electrical conductivity values in this unit.").hint("S/m in SI"),
+    text("electric_current_density", "Electric current density")
+        .help("Shows and takes electric current density values in this unit.")
+        .hint("A/m² in SI"),
+    text("magnetization", "Magnetization").help("Shows and takes magnetization values in this unit.").hint("A/m in SI"),
+    text("magnetic_flux_density", "Magnetic flux density").help("Shows and takes magnetic flux density values in this unit.").hint("T in SI"),
+    text("magnetic_vector_potential", "Magnetic vector potential")
+        .help("Shows and takes magnetic vector potential values in this unit.")
+        .hint("T·m in SI"),
 ];
 
 pub const UNITS: &[Field] = &[
@@ -1756,6 +2130,36 @@ pub const TIE_EDIT: &[Field] = &[
     positive("position_tolerance", "Position tolerance", D::Length)
         .help("Secondary nodes farther than this from the main surface are left untied.")
         .hint("half the main element's thickness"),
+];
+/// How two bonded bodies hold each other.
+const GRIP: Field = choice("grip", "Grip", &[("bonded", "Bonded"), ("sliding", "Sliding")])
+    .help("Bonded: the faces move together, as if glued. Sliding: they slide on each other without friction, and neither part nor press in.")
+    .def("\"bonded\"");
+const BOND_TOLERANCE: Field =
+    above_zero("tolerance", "Tolerance", D::Length).help("Faces farther apart than this do not count as touching.").hint("from the solver's cells");
+pub const BOND: &[Field] = &[
+    NAME,
+    reference("first", "First faces", C::Set).help("Faces of one body.").req(),
+    reference("second", "Second faces", C::Set).help("The faces of another body they lie on.").req(),
+    GRIP,
+    BOND_TOLERANCE,
+];
+pub const BOND_EDIT: &[Field] = &[
+    reference("name", "Bond", C::Bond).help("The bond to change.").req(),
+    reference("first", "First faces", C::Set).help("Faces of one body.").req(),
+    reference("second", "Second faces", C::Set).help("The faces of another body they lie on.").req(),
+    GRIP,
+    BOND_TOLERANCE,
+];
+pub const BOND_FIND: &[Field] = &[
+    references("bodies", "Bodies", C::Body)
+        .help("The bodies whose faces may touch each other; every body of the design but the cells of a partitioned body when empty.")
+        .hint("every body"),
+    above_zero("tolerance", "Tolerance", D::Length)
+        .help("Faces farther apart than this do not count as touching.")
+        .hint("twice the bodies' chordal tolerance"),
+    flag("create", "Create bonds").help("Also create a bond, with a set of each side's faces, for each pair of bodies that touch.").def("false"),
+    GRIP,
 ];
 pub const CONTACT_FIND: &[Field] = &[
     positive("tolerance", "Tolerance", D::Length).help("Faces closer than this count as touching.").hint("a tenth of the mean face size"),
@@ -2129,7 +2533,7 @@ const fn face_rows(key: &'static str, label: &'static str) -> Field {
 
 pub const HEX_EXTRUDE: &[Field] = &[
     face_rows("source", "Source")
-        .help("The section: faces already meshed (by this body or a neighbour, whose nodes are shared), or one planar face meshed here. Pick it, then Use as source.")
+        .help("The section: faces already meshed (by this body or a neighbour, whose nodes are shared), or one face meshed here (planar or curved). Pick it, then Use as source.")
         .hint("pick the source face"),
     reference("source_set", "Source set", C::Set).help("Instead of Source: a set of quadrilaterals (a 2D mesh, or hex element faces)."),
     face_rows("to_surface", "Target surface")
@@ -2245,6 +2649,20 @@ pub const PLANAR: &[Field] = &[
     int("max_elements", "Max elements", 1, 4_000_000).help("Cap on the elements created."),
 ];
 
+pub const SHELL: &[Field] = &[
+    positive("size", "Element size", D::Length).help("Target element edge length.").req(),
+    choice("kind", "Elements", &[("tri3", "Triangles (tri3)"), ("quad4", "Quadrilaterals (quad4)")])
+        .help("Quadrilaterals: the triangles remeshed at twice the size, recombined in pairs and split once.")
+        .def("\"tri3\""),
+    BODY,
+    TOLERANCE.hint("size/20, at most 1e-3 of the diagonal; at most size/4"),
+    range("corner_angle", "Corner angle", D::Degree, 1.0, 180.0)
+        .help("Where a face boundary turns more than this, a node stays at the turn.")
+        .hint("30"),
+    int("passes", "Passes", 1, fieldcraft_mesh::shell::MAX_PASSES as i64).help("Remeshing passes: split, collapse, flip and smooth.").hint("8"),
+    int("max_elements", "Max elements", 1, super::shell::MAX_SHELL_ELEMENTS as i64).help("Cap on the elements created.").hint("1000000"),
+];
+
 pub const QUALITY: &[Field] = &[
     labels("elements", "Elements", LabelOf::Element).help("The elements to measure; all when empty.").hint("all"),
     int("bins", "Histogram bins", 1, 1000).help("Number of bars in the quality histogram.").def("10"),
@@ -2262,7 +2680,9 @@ const QUALITY_LIMITS: Field = group(
         num("max_dihedral", "Max dihedral at most", D::Degree).help("Tetrahedra with a larger dihedral angle are marked.").hint("165"),
         num("aspect_ratio", "Aspect ratio at most", D::None).help("Elements with a larger aspect ratio are marked.").hint("10"),
         num("min_angle", "Min angle at least", D::Degree).help("Shells with a smaller corner angle are marked.").hint("15"),
-        num("max_angle", "Max angle at most", D::Degree).help("Shells with a larger corner angle are marked.").hint("165"),
+        num("max_angle", "Max angle at most", D::Degree)
+            .help("Shells with a larger corner angle are marked. A concave quadrilateral's inward corner is over 180°, so the default marks it.")
+            .hint("165"),
     ],
 )
 .help("Elements worse than a limit are marked; a limit left empty keeps its default.");
@@ -2310,6 +2730,7 @@ pub const ELEMENT_ADD: &[Field] = &[
             ("tet10", "tet10"),
             ("wedge6", "wedge6"),
             ("pyramid5", "pyramid5"),
+            ("pyramid13", "pyramid13"),
             ("hex8", "hex8"),
             ("hex20", "hex20"),
         ],
@@ -2726,6 +3147,11 @@ const CAMERA_CENTRE: &[Field] = &[
         .hint("mass"),
     references("bodies", "Bodies", C::Body).help("The bodies whose centre it looks at.").hint("every body drawn"),
 ];
+// A box the picture fits: its centre is looked at, and the frame fits it at the viewport's aspect.
+const CAMERA_BOX: &[Field] = &[
+    xyz("min", "Min", D::Length).help("The corner below the others in every axis."),
+    xyz("max", "Max", D::Length).help("The corner above the others in every axis."),
+];
 const CAMERA: &[Field] = &[
     num("yaw", "Yaw", D::Degree).help("The turn about the vertical (z) axis.").req(),
     num("pitch", "Pitch", D::Degree).help("The elevation above the horizontal plane.").req(),
@@ -2734,9 +3160,11 @@ const CAMERA: &[Field] = &[
         .help("What the camera looks at: a point, or the centre of bodies.")
         .hint("the model's centre of mass"),
     flag("fit", "Fit").help("The target's bodies fill the frame (not with a distance)."),
+    group("box", "Box", CAMERA_BOX).help("A box the frame fits (alone: not with a target, distance or fit)."),
     range("fov", "Field of view", D::Degree, 0.0, crate::view::Aim::MAX_FOV)
         .help("The vertical field of view; 0 is orthographic.")
         .hint("the camera's"),
+    num("roll", "Roll", D::Degree).help("The turn of the picture about the line of sight.").hint("0, upright"),
 ];
 pub const VIEW_SECTION: &[Field] = &[
     choice("plane", "Plane", &[("x", "Normal to X"), ("y", "Normal to Y"), ("z", "Normal to Z")])
@@ -2990,6 +3418,22 @@ pub const MESH_PLAN_APPLY: &[Field] = &[
     text("name", "Save as").help("The name a plan given as an object is saved under.").hint("Plan-<body>"),
 ];
 pub const MESH_PLAN_DELETE: &[Field] = existing!("Mesh plan", C::MeshPlan);
+pub const ASSEMBLY_INSTANCE: &[Field] = &[
+    text("component", "Component").help("Only instances of this component or source part.").hint("every component"),
+    flag("visible_only", "Visible only").help("Leave out instances marked hidden in the design.").def("false"),
+    flag("include_suppressed", "Include suppressed").help("Include suppressed pattern copies and suppressed parts.").def("true"),
+];
+pub const ASSEMBLY_INSTANCE_SET: &[Field] = &[
+    NAME,
+    reference("instance", "Instance", C::Instance)
+        .help("An instance by id, hierarchical path or unique display name.")
+        .hint("or choose Component below"),
+    text("component", "Component")
+        .help("Create the set from every active instance of this component instead of one instance.")
+        .hint("optional when Instance is set"),
+    flag("include_children", "Include sub-assembly parts").help("Include bodies of child instances when Instance names a sub-assembly.").def("true"),
+    flag("include_hidden", "Include hidden instances").help("Include instances marked hidden in the design.").def("false"),
+];
 pub const FEATURES: &[Field] = &[reference("body", "Body", C::Body).help("Only this body's features.").hint("every body")];
 pub const GEOMETRY_CHECK: &[Field] = &[
     reference("body", "Body", C::Body).help("The body to check; every body when empty.").hint("every body"),
@@ -3076,6 +3520,7 @@ pub const SAMPLE: &[Field] = &[choice(
         ("cooling-heat-sink", "Heat sink in forced air"),
         ("cooling-enclosure", "Sealed enclosure cooling"),
         ("cooling-aio", "AIO cooler radiator"),
+        ("cylinder-wake", "Cylinder wake (Re 100)"),
         ("heated-bracket", "Heated bracket"),
         ("bracket-hex", "Hex-meshed bracket"),
         ("crank-arm", "Bicycle crank arm"),
@@ -3086,6 +3531,12 @@ pub const SAMPLE: &[Field] = &[choice(
 .req()
 .def("\"cantilever\"")];
 pub const COUNT: &[Field] = &[int("count", "Count", 1, 1_000_000).help("How many steps.").def("1")];
+pub const ROLL: &[Field] =
+    &[int("to", "Step", 0, super::edit::MAX_JOURNAL_STEP).req().help("Journal step count to roll the model to (0..=journal + redo).")];
+pub const EDIT_JOURNAL_STEP: &[Field] = &[
+    int("index", "Step", 0, super::edit::MAX_JOURNAL_STEP).req().help("0-based journal index of the step to edit."),
+    group("params", "Parameters", &[]).req().help("Replacement parameters for that step, in the session's input units (display units interactively, or the script header's units inside a script)."),
+];
 
 pub const DECK: &[Field] = &[
     choice("format", "Format", &[("abaqus", "Abaqus input (.inp)"), ("nastran", "Nastran bulk data (.bdf)"), ("lsdyna", "LS-DYNA keyword (.k)")])
@@ -3216,6 +3667,48 @@ const MAX_FACTOR: Field = int("max_factor_entries", "Max factor entries", 1, sup
 const THREADS: Field = int("threads", "Threads", 1, 256).help("Threads to use; the session's setting when empty.").hint("the session's");
 
 pub const SOLVE_STATIC: &[Field] = &[STEP, MAX_DOFS, MAX_FACTOR, THREADS];
+/// The degrees and the levels of refinement the finite cell solver takes.
+const GRID_DEGREES: i64 = fieldcraft_fcm::MAX_DEGREE as i64;
+const GRID_LEVELS: i64 = fieldcraft_fcm::MAX_REFINE as i64;
+pub const SOLVE_STATIC_GRID: &[Field] = &[
+    STEP,
+    reference("body", "Body", C::Body).help("One body to solve; leave it empty to solve the bodies below.").hint("the bodies below"),
+    references("bodies", "Bodies", C::Body)
+        .help("The bodies to solve, held to each other by their bonds; the only body, or every body with a section, when both are empty.")
+        .hint("every body with a section"),
+    above_zero("cell_size", "Cell size", D::Length)
+        .help("The size of the grid's cubic cells; a twentieth of the body's bounding-box diagonal when empty. Smaller cells resolve more and cost more.")
+        .hint("automatic"),
+    int("degree", "Degree", 1, GRID_DEGREES).help("The polynomial degree of the shape functions of every cell. A higher degree resolves more on the same cells.").def("3"),
+    choice("basis", "Shape functions", &[("tensor", "Full"), ("trunk", "Reduced")])
+        .help("Full: every product of the polynomials along the three axes. Reduced: those of total degree up to the degree only, with fewer unknowns a cell and less accuracy degree for degree.")
+        .def("\"tensor\""),
+    int("refine", "Refinement levels", 0, GRID_LEVELS)
+        .help("How often a cell is halved where the surface in it is curved more tightly than its degree resolves: at fillets and holes.")
+        .def("1"),
+    int("adapt", "Adaptive rounds", 0, GRID_LEVELS)
+        .help("Rounds of solving, dividing the cells the solution is least resolved in, and solving again. Each round is a whole solve.")
+        .def("0"),
+    range("settle", "Settled within", D::None, 0.0, 1.0)
+        .help("The adaptive rounds end once one changes the strain energy U by no more than this: √|ΔU/U|. At 0 every round runs but one that changes nothing.")
+        .def("0"),
+    choice("gaps", "Narrow gaps", &[("open", "Open"), ("joined", "Joined")])
+        .help("Open: material on the two sides of a gap narrower than a cell stays apart, as in the part. Joined: such a gap is closed wherever a cell reaches across it.")
+        .def("\"open\""),
+    int("gap_levels", "Levels where gaps end", 0, GRID_LEVELS)
+        .help("How often the cells at the end of a narrow gap are halved, so that the cell there holds the two sides together over a shorter length.")
+        .def("0"),
+    choice("solver", "Solver", &[("auto", "Automatic"), ("factor", "Factorization"), ("iterate", "Iteration")])
+        .help("Automatic: factored where the factor fits its cap, iterated on where it does not. A factorization is exact to rounding; the iteration takes less memory.")
+        .def("\"auto\""),
+    above_zero("tolerance", "Chordal tolerance", D::Length)
+        .help("How far the triangles of the body's surface may lie from its curved faces. When empty, fine enough for the smallest cells: facets a fifth of them where the surface is curved as tightly as those cells resolve.")
+        .hint("automatic"),
+    points("at", "Points", D::Length, fieldcraft_fcm_step::MAX_AT).help("Points of the body at which the reply gives the displacement and the stress."),
+    MAX_DOFS,
+    MAX_FACTOR,
+    THREADS,
+];
 pub const SOLVE_NONLINEAR: &[Field] = &[
     STEP,
     MAX_DOFS,
@@ -3234,9 +3727,63 @@ pub const SOLVE_FREQUENCY: &[Field] = &[
     int("max_iterations", "Max Lanczos vectors", 1, 3000).help("Cap on the Lanczos vectors.").hint("3000"),
     THREADS,
 ];
+pub const SOLVE_HARMONIC: &[Field] = &[
+    STEP,
+    choice("mass", "Mass matrix", &[("consistent", "Consistent"), ("lumped", "Lumped")])
+        .help("Consistent is more accurate; lumped is cheaper.")
+        .def("\"consistent\""),
+    MAX_DOFS,
+    MAX_FACTOR,
+    int("max_result_values", "Max result values", 1, 50_000_000)
+        .help("Cap on the result values kept: real and imaginary parts per node and frequency.")
+        .hint("50000000"),
+    THREADS,
+];
+const DAMPING_ITEM: Field = range("", "ζ", D::None, MIN_MODAL_DAMPING, 0.999_999);
+pub const SOLVE_PSD: &[Field] = &[
+    SOLVED,
+    xyz("direction", "Base direction", D::None).req().help("Base-excitation direction vector (normalized internally)."),
+    range("damping", "Modal damping ζ", D::None, MIN_MODAL_DAMPING, 0.999_999)
+        .help("Uniform critical modal damping ratio ζ ∈ (0, 1); omit when passing `modal_damping`.")
+        .hint("0.02"),
+    list("modal_damping", "Per-mode damping", &DAMPING_ITEM, 10_000).help("Optional array of critical damping ratios ζ_i, one per mode."),
+    table("psd", "Base PSD", D::PsdCurve, &["frequency", "spectral density"], fieldcraft_solver::psd::MAX_PSD_POINTS)
+        .req()
+        .help("One-sided base-acceleration PSD table: ascending [frequency, spectral density] pairs in display units or with explicit units such as `G²/Hz`."),
+    choice("interpolation", "Interpolation", &[("\"log_log\"", "Log–log"), ("\"linear\"", "Linear")])
+        .help("Interpolation law between PSD breakpoints.")
+        .def("\"log_log\""),
+    int("max_modes", "Max modes", 1, 10_000).help("Optional cap on the number of modes from the frequency step to superpose."),
+    labels("nodes", "Nodes", LabelOf::Node).help("Optional node labels for detailed 1σ/3σ displacement and stress output."),
+    MAX_DOFS,
+    MAX_FACTOR,
+    int("max_iterations", "Max Lanczos vectors", 1, 3000).help("Cap on the Lanczos vectors.").hint("3000"),
+    int("max_newton_iterations", "Max Newton iterations", 1, 500).help("Cap on Newton iterations.").hint("50"),
+    int("max_result_values", "Max result values", 1, 50_000_000).help("Cap on the modal stress values held: modes × surfaces × nodes × 6.").hint("50000000"),
+];
 pub const SOLVE_CAVITY: &[Field] =
     &[STEP, MAX_DOFS, MAX_FACTOR, int("max_iterations", "Max Lanczos vectors", 1, 3000).help("Cap on the Lanczos vectors.").hint("3000"), THREADS];
-pub const SOLVE_DRIVEN: &[Field] = &[STEP, MAX_DOFS, MAX_FACTOR, THREADS];
+const FAR_FIELD: &[Field] = &[
+    xyz("min", "Box from", D::Length)
+        .help("A corner of the Huygens box: round the sources and scatterers, inside the model and clear of its matched layer.")
+        .req(),
+    xyz("max", "Box to", D::Length).help("The opposite corner of the box.").req(),
+    // Whole numbers, so that a count edited in the form reaches the solver as one.
+    tuple("panels", "Panels", &["x", "y", "z"], 3, true)
+        .help("Panels along x, y and z on each face of the box, each integrated by Gauss points: about one panel per element.")
+        .def("[4, 4, 4]"),
+    int("points", "Points", 1, fieldcraft_fem::quadrature::MAX_LEGENDRE as i64).help("Gauss points along each side of a panel.").def("4"),
+    table("angles", "Directions", D::Degree, &["theta", "phi"], fieldcraft_solver::driven::MAX_ANGLES)
+        .help("The directions of the far field: θ from +Z, φ from +X towards +Y, in degrees.")
+        .req(),
+];
+pub const SOLVE_DRIVEN: &[Field] = &[
+    STEP,
+    group("far_field", "Far field", FAR_FIELD).help("For a step driven by sources: the far field from a box round them, in the given directions."),
+    MAX_DOFS,
+    MAX_FACTOR,
+    THREADS,
+];
 pub const SOLVE_BUCKLE: &[Field] =
     &[STEP, MAX_DOFS, MAX_FACTOR, int("max_iterations", "Max Lanczos vectors", 1, 3000).help("Cap on the Lanczos vectors.").hint("3000"), THREADS];
 pub const SOLVE_EXPLICIT: &[Field] = &[
@@ -3245,6 +3792,18 @@ pub const SOLVE_EXPLICIT: &[Field] = &[
     int("max_increments", "Max increments", 1, 1_000_000_000).help("Cap on the time increments.").hint("1000000000"),
     int("max_output_values", "Max output values", 1, 50_000_000).help("Cap on the result values kept.").hint("50000000"),
     int("max_contact_faces", "Max contact faces", 1, 10_000_000).help("Cap on the faces in contact search.").hint("10000000"),
+    THREADS,
+];
+pub const SOLVE_IMPLICIT_DYNAMIC: &[Field] = &[
+    STEP,
+    choice("mass", "Mass matrix", &[("consistent", "Consistent"), ("lumped", "Lumped")])
+        .help("Consistent is more accurate; lumped is cheaper.")
+        .def("\"consistent\""),
+    MAX_DOFS,
+    MAX_FACTOR,
+    int("max_output_values", "Max output values", 1, 50_000_000)
+        .help("Cap on the result values kept: the frames' and the histories'.")
+        .hint("50000000"),
     THREADS,
 ];
 pub const SOLVE_HISTORY: &[Field] = &[
@@ -3371,6 +3930,10 @@ const CONTOUR_FIELDS: &[(&str, &str)] = &[
     ("displacement_y", "Displacement Y"),
     ("displacement_z", "Displacement Z"),
     ("velocity", "Velocity magnitude"),
+    ("velocity_x", "Velocity X"),
+    ("velocity_y", "Velocity Y"),
+    ("velocity_z", "Velocity Z"),
+    ("vorticity", "Vorticity"),
     ("pressure", "Pressure (fluid)"),
     ("temperature", "Temperature"),
     ("heat_flux", "Heat flux"),
@@ -3393,6 +3956,21 @@ const CONTOUR_FIELDS: &[(&str, &str)] = &[
     ("electric_field_x", "Electric field X"),
     ("electric_field_y", "Electric field Y"),
     ("electric_field_z", "Electric field Z"),
+    ("amplitude", "Displacement amplitude (harmonic)"),
+    ("amplitude_x", "Amplitude X"),
+    ("amplitude_y", "Amplitude Y"),
+    ("amplitude_z", "Amplitude Z"),
+    ("phase_x", "Phase X"),
+    ("phase_y", "Phase Y"),
+    ("phase_z", "Phase Z"),
+    ("displacement_imag_x", "Imaginary displacement X"),
+    ("displacement_imag_y", "Imaginary displacement Y"),
+    ("displacement_imag_z", "Imaginary displacement Z"),
+    ("magnetic_potential", "Magnetic potential Az"),
+    ("magnetic_field", "Magnetic field magnitude"),
+    ("magnetic_field_x", "Magnetic field X"),
+    ("magnetic_field_y", "Magnetic field Y"),
+    ("magnetic_field_z", "Magnetic field Z"),
     ("none", "None"),
 ];
 /// The nodal fields, without "none": what a path plot or an XY series reads.
@@ -3448,6 +4026,13 @@ pub const FLOW_SURFACE: &[Field] = &[
     .hint("the field shown"),
     FLUID_FRAME,
 ];
+/// A finite-volume force group's name (`fluid_forces`' walls).
+const FV_WALL: Field = text("", "Wall").help("A wall group of the finite-volume step (its name as the step's results list it).").req();
+pub const FLUID_FORCES: &[Field] = &[
+    SOLVED,
+    num("from", "From", D::Time).help("Start of the statistics; empty: the end of the start-up ramp."),
+    list("walls", "Walls", &FV_WALL, 64).help("Wall groups to report; all when empty."),
+];
 pub const FLUID_MEASURE: &[Field] = &[
     SOLVED,
     int("frame", "Frame", 0, 1_000_000_000).help("Saved frame to measure; defaults to the last frame."),
@@ -3472,12 +4057,17 @@ pub const STREAMLINES: &[Field] = &[
     FLUID_FRAME,
 ];
 pub const EXPORT_CSV: &[Field] = &[
-    choice("what", "Export", &[("reactions", "Reaction sums"), ("probe", "Probed nodes")]).help("What to write.").req().def("\"reactions\""),
+    choice("what", "Export", &[("reactions", "Reaction sums"), ("probe", "Probed nodes or cells"), ("forces", "Fluid forces (finite volume)")])
+        .help("What to write.")
+        .req()
+        .def("\"reactions\""),
     path("path", "File", true).help("The CSV file to write.").req(),
     SOLVED,
     references("sets", "Sets", C::Set).help("Reactions: the sets to sum; the step's BC sets when empty.").hint("the step's BC sets"),
     xyz("about", "About point", D::Length).help("Reactions: the point moments are taken about."),
     labels("nodes", "Nodes", LabelOf::Node).help("Probe: the node labels."),
+    list("walls", "Walls", &FV_WALL, 64).help("Fluid forces: the wall groups; all when empty."),
+    int("probe", "Probe", 0, 1_000_000).help("Finite-volume probe: the probe index from 0; all probes when empty."),
     reference("set", "Set", C::Set).help("Probe: a set whose nodes to read."),
     points("at", "Points", D::Length, 10_000).help("Probe: points to read at the nearest nodes."),
     int("mode", "Mode", 1, 1_000_000).help("Probe: the mode to read, for frequency and buckling steps."),
@@ -3534,6 +4124,8 @@ const XY_SERIES: &[Field] = &[
     choice("quantity", "Quantity", XY_NODE_QUANTITIES).help("What of the history node to plot."),
     reference("reaction", "Reaction set", C::Set).help("Nonlinear static: the reaction sum on this set per frame; with Component."),
     choice("component", "Component", XY_COMPONENTS).help("The reaction's component."),
+    int("probe", "Probe", 0, 1_000_000).help("A finite-volume step's probe, from 0; with Field."),
+    text("wall", "Wall").help("A finite-volume step's wall group; with History (c_d, c_l, force_x, force_y, force_z)."),
 ];
 
 pub const RESULTS_XY: &[Field] = &[
@@ -3541,9 +4133,13 @@ pub const RESULTS_XY: &[Field] = &[
     name_or("y", "Quantity", &XY_MODAL, "A series", XY_SERIES)
         .help("What to plot: a nodal field at a node, an explicit energy or history, a history node's quantity, a set's reaction, or a modal series.")
         .req(),
-    choice("x", "Against", &[("auto", "The step's own axis"), ("load_factor", "Load factor"), ("time", "Time"), ("mode", "Mode")])
-        .help("The x axis: the load factor (nonlinear static), time (explicit, heat) or mode number (frequency).")
-        .def("\"auto\""),
+    choice(
+        "x",
+        "Against",
+        &[("auto", "The step's own axis"), ("load_factor", "Load factor"), ("time", "Time"), ("mode", "Mode"), ("frequency", "Frequency")],
+    )
+    .help("The x axis: the load factor (nonlinear static), time (explicit, heat), mode number (frequency) or frequency (harmonic).")
+    .def("\"auto\""),
     int("every", "Keep one in", 1, 1_000_000_000).help("Keep one point in this many; by default enough to fit 100000 points."),
     path("path", "CSV file", true).help("Also write the series as a two-column CSV."),
 ];
@@ -3617,6 +4213,11 @@ pub const INITIAL_FIELD_MAP: &[Field] = &[
 ];
 pub const INITIAL_FIELD_DELETE: &[Field] = &[reference("name", "Initial field", C::InitialField).req().help("The initial field to remove, by name.")];
 
+const DRIVEN_STEP: Field =
+    reference("step", "Step", C::SolvedStep).help("The solved driven step; the driven step shown when empty.").hint("the step shown");
+pub const RESULTS_SPARAMETERS: &[Field] = &[DRIVEN_STEP];
+pub const RESULTS_PORT_MODES: &[Field] = &[DRIVEN_STEP];
+pub const RESULTS_FAR_FIELD: &[Field] = &[DRIVEN_STEP];
 pub const REACTIONS: &[Field] = &[
     SOLVED,
     references("sets", "Sets", C::Set)
@@ -3636,6 +4237,16 @@ mod tests {
     use super::*;
     use crate::{EngineError, Session};
 
+    /// The far field's panel counts are whole numbers in the form, which writes them as
+    /// integers, so an edited count reaches the solver's counts.
+    #[test]
+    fn far_field_panels_are_whole_numbers() {
+        let panels = field_at(SOLVE_DRIVEN, "far_field/panels").map(|f| f.kind);
+        assert!(matches!(panels, Some(Kind::Tuple { whole: true, min_len: 3, .. })), "{panels:?}");
+        let half = json!({"min": [0, 0, 0], "max": [1, 1, 1], "panels": [4.5, 4, 4], "angles": [[90, 0]]});
+        assert!(!crate::schema::problems(SOLVE_DRIVEN, &json!({"far_field": half})).is_empty());
+    }
+
     /// The form's starting parameters (and those with the required names and references filled
     /// in from the model) are accepted, or refused only for a required field still empty; never
     /// for a value the form put there itself. Errors other than parameter errors (no design, no
@@ -3645,7 +4256,7 @@ mod tests {
         let (mut checked, mut failures) = (0, Vec::new());
         for c in crate::commands() {
             let Some(form) = c.form else { continue };
-            if c.id.starts_with("file.") && c.id != "file.save_as" || c.id == "edit.undo" || c.id == "edit.redo" {
+            if c.id.starts_with("file.") && c.id != "file.save_as" || c.id.starts_with("edit.") {
                 continue; // they replace or write the session's model; their forms are paths and counts
             }
             for fill_refs in [false, true] {
@@ -3763,6 +4374,7 @@ mod tests {
         "`boundary_conditions` or `loads`",
         "give one of",
         "is not an explicit",
+        "is not a finite-volume step",
         "is neither an explicit dynamic nor a nonlinear static step",
         "has no explicit dynamics step",
         "has a result",
@@ -3946,7 +4558,7 @@ mod tests {
         for form in [VIEW_SAVE, IMAGE_SAVE] {
             for camera in [
                 json!({"yaw": -70, "pitch": 18, "fit": true}),
-                json!({"yaw": 0, "pitch": 0, "distance": 300, "target": [1, 2, 3], "fov": 30}),
+                json!({"yaw": 0, "pitch": 0, "distance": 300, "target": [1, 2, 3], "fov": 30, "roll": 15}),
                 json!({"yaw": 0, "pitch": 0, "target": {"center_of": "bbox", "bodies": ["Base"]}}),
             ] {
                 let p = json!({"name": "V", "path": "v.png", "camera": camera});
