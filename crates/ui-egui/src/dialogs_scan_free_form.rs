@@ -13,10 +13,13 @@
 //! Merge Surfaces (`scan.merge_surfaces`): choose the surfaces (or none, for every one); the sides
 //! that will be made one are drawn over the picture. OK makes them meet and sews them together.
 
+// Some of the calls are in its tests alone.
+#[cfg_attr(not(test), allow(unused_imports))]
+use cad_geom::det::DetMath as _;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::cmd::scan::free_form::{self, Fit, Fitting, Made, Merged, Wrap, Wrapped};
 use solidcraft_engine::geom::prelude::*;
 
@@ -348,6 +351,7 @@ pub(crate) fn painting(app: &SolveApp) -> Option<crate::scan_paint::Painting> {
 
 /// The dialog's rows.
 pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut NewFreeForm) -> bool {
+    crate::dialogs_scan_surface_modes::shape_row(ui, 0);
     let modes = [tr("ui.scan_free_form_four"), tr("ui.scan_free_form_two"), tr("ui.scan_free_form_curves")];
     let before = k.corners_mode;
     choice_row(ui, tr("ui.scan_free_form_corners"), "scan_free_form_corners", &mut k.corners_mode, &modes);
@@ -551,6 +555,19 @@ impl NewFreeForm {
     pub(crate) fn corners_clicked(&self) -> &[Vec3] {
         &self.clicks
     }
+
+    /// What the dialog's own clicks have placed: the corners and the curves taken as sides.
+    pub(crate) fn placed(&self) -> String {
+        format!("{:?}{:?}", self.clicks, self.curves)
+    }
+
+    /// The corners and curves clicked dropped, OK not pressed yet. Whether there were any.
+    pub(crate) fn drop_placed(&mut self) -> bool {
+        let any = !self.clicks.is_empty() || !self.curves.is_empty();
+        self.clicks.clear();
+        self.curves.clear();
+        any
+    }
 }
 
 /// Whether the dialog takes clicks in the view as corners.
@@ -748,6 +765,7 @@ fn wrap(app: &SolveApp, k: &mut WrapSurface, inputs: &[crate::selection::SelInpu
 
 /// The Wrap Surface dialog's rows (after the point input).
 pub fn wrap_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut WrapSurface, inputs: &[crate::selection::SelInput]) -> bool {
+    crate::dialogs_scan_surface_modes::shape_row(ui, 1);
     crate::scan_area::row(app, ui, "scan_wrap_area", &mut k.area);
     wrap(app, k, inputs);
     let details = [tr("ui.scan_wrap_low"), tr("ui.scan_wrap_medium"), tr("ui.scan_wrap_fine")];
@@ -952,7 +970,7 @@ mod tests {
 
     /// A dome scanned as a grid, `n` squares a side over 60 mm, as an STL.
     fn dome_stl(n: u32) -> String {
-        let z = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+        let z = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
         let at = |i: u32, j: u32| {
             let (x, y) = (60.0 * f64::from(i) / f64::from(n), 60.0 * f64::from(j) / f64::from(n));
             [x, y, z(x, y)]
@@ -988,7 +1006,7 @@ mod tests {
             "opened: {:?}",
             h.app.dialog.as_ref().map(|d| d.error.clone())
         );
-        let z = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+        let z = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
         // Near the middle, clear of the panels round the view.
         for [x, y] in [[22.0, 22.0], [38.0, 22.0], [38.0, 38.0], [22.0, 38.0]] {
             h.step(&json!({"click": {"world": [x, y, z(x, y)]}})).unwrap();
@@ -1025,7 +1043,7 @@ mod tests {
         h.step(&json!({"view_anim": "top"})).unwrap();
         h.app.start("scan.free_form");
         h.frames(2);
-        let z = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+        let z = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
         let mut under_way = false;
         for [x, y] in [[22.0, 22.0], [38.0, 22.0], [38.0, 38.0], [22.0, 38.0]] {
             h.step(&json!({"click": {"world": [x, y, z(x, y)]}})).unwrap();
@@ -1070,7 +1088,7 @@ mod tests {
         h.step(&json!({"view_anim": "top"})).unwrap();
         h.app.start("scan.free_form");
         h.frames(2);
-        let z = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+        let z = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
         for [x, y] in [[16.0, 16.0], [44.0, 16.0], [44.0, 44.0], [16.0, 44.0]] {
             h.step(&json!({"click": {"world": [x, y, z(x, y)]}})).unwrap();
             h.frames(2);
@@ -1144,6 +1162,42 @@ mod tests {
     /// Two corners make the panel they are the ends of, whatever the view: seen from above, and
     /// from the corner (where the diagonal runs level across the screen, which used to leave a
     /// sliver 8 mm wide in the air). The second click is a corner of it.
+    /// The first Esc drops the corners clicked and keeps New Free Form open, and Undo puts them
+    /// back; the next Esc closes it, as in every dialog that gathers places (it closed at once,
+    /// the corners lost). Undo and Backspace take a corner back one at a time.
+    #[test]
+    fn the_first_esc_drops_the_corners_and_the_second_closes() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("dome.stl");
+        std::fs::write(&path, dome_stl(40)).unwrap();
+        h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+        h.step(&json!({"view_anim": "top"})).unwrap();
+        h.app.start("scan.free_form");
+        h.frames(2);
+        let z = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
+        for [x, y] in [[16.0, 16.0], [44.0, 16.0], [44.0, 44.0]] {
+            h.step(&json!({"click": {"world": [x, y, z(x, y)]}})).unwrap();
+            h.frames(2);
+        }
+        let clicked = |h: &crate::scenario::Harness| free_form_of(h).clicks.len();
+        assert_eq!(clicked(&h), 3);
+        h.step(&json!({"key": "Backspace"})).unwrap();
+        h.frames(1);
+        assert_eq!(clicked(&h), 2, "Backspace took the last corner back");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(1);
+        assert!(h.app.dialog.is_some(), "the first Esc keeps the dialog open");
+        assert_eq!(clicked(&h), 0, "and drops the corners");
+        h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+        h.frames(1);
+        assert_eq!(clicked(&h), 2, "Undo puts them back");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(1);
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(1);
+        assert!(h.app.dialog.is_none(), "the second Esc closes it");
+    }
+
     #[test]
     fn two_corners_make_the_panel_whatever_the_view() {
         for view in ["top", "iso"] {
@@ -1206,7 +1260,7 @@ mod tests {
     fn half_tube_stl(n: u32) -> String {
         let at = |i: u32, j: u32| {
             let a = std::f64::consts::PI * f64::from(i) / f64::from(n);
-            [20.0 * a.cos(), 40.0 * f64::from(j) / f64::from(n), 20.0 * a.sin()]
+            [20.0 * a.det_cos(), 40.0 * f64::from(j) / f64::from(n), 20.0 * a.det_sin()]
         };
         let mut stl = String::from("solid t\n");
         for i in 0..n {

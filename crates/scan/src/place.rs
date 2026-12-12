@@ -2,6 +2,7 @@
 //! origin, lay it along its own axes. Each is a turn about the world origin followed by a shift,
 //! which is how a Move feature moves a body, so the engine hands it over as one.
 
+use cad_geom::det::DetMath as _;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 
@@ -23,7 +24,7 @@ impl Rigid {
 
     /// The turn by `angle` radians about the unit `axis` through the origin (right-handed).
     pub fn turn(axis: Vec3, angle: f64) -> Self {
-        let (s, c) = angle.sin_cos();
+        let (s, c) = angle.det_sin_cos();
         let t = 1.0 - c;
         let Vec3 { x, y, z } = axis;
         Rigid {
@@ -110,7 +111,7 @@ impl Rigid {
         };
         let v = Vec3::new(x, y, z);
         let sin_half = v.len();
-        let angle = 2.0 * sin_half.atan2(w);
+        let angle = 2.0 * sin_half.det_atan2(w);
         if !(angle.is_finite() && sin_half > 0.0) {
             return None;
         }
@@ -132,7 +133,7 @@ pub(crate) fn turn_onto(from: Vec3, to: Vec3) -> Rigid {
     let cross = from.cross(to);
     let cos = from.dot(to).clamp(-1.0, 1.0);
     match cross.normalized() {
-        Some(axis) if cross.len() > 1e-12 => Rigid::turn(axis, cross.len().atan2(cos)),
+        Some(axis) if cross.len() > 1e-12 => Rigid::turn(axis, cross.len().det_atan2(cos)),
         _ if cos > 0.0 => Rigid::shift(Vec3::ZERO),
         _ => Rigid::turn(from.any_perp().normalized().unwrap_or(Vec3::X), std::f64::consts::PI),
     }
@@ -284,12 +285,12 @@ fn turned_to_least_box(sample: &[Vec3], centre: Vec3, frame: [Vec3; 3], k: usize
 /// As [`turned_to_least_box`]; `exactly` goes on twice more, each a hundredth of the step before
 /// (to 2e-6 of a degree), for a frame that starts anywhere about the axis: a fiftieth of a degree
 /// across an 80 mm part is 0.007 mm on its box, where a start from the part's own spread, as
-/// Quick Align by the box has, is already on a cuboid's faces.
+/// Align to Own Axes by the box has, is already on a cuboid's faces.
 fn turned_to_least_box_to(sample: &[Vec3], centre: Vec3, mut frame: [Vec3; 3], k: usize, exactly: bool) -> Option<[Vec3; 3]> {
     let (a, b) = ((k + 1) % 3, (k + 2) % 3);
     let points: Vec<(f64, f64)> = sample.iter().map(|p| *p - centre).map(|d| (d.dot(frame[a]), d.dot(frame[b]))).collect();
     let area = |angle: f64| {
-        let (sn, cs) = angle.sin_cos();
+        let (sn, cs) = angle.det_sin_cos();
         let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         for (u, v) in &points {
             let (x, y) = (cs * u + sn * v, -sn * u + cs * v);
@@ -315,7 +316,7 @@ fn turned_to_least_box_to(sample: &[Vec3], centre: Vec3, mut frame: [Vec3; 3], k
     if fine.abs() < 1e-12 {
         return Some(frame);
     }
-    let (sn, cs) = fine.sin_cos();
+    let (sn, cs) = fine.det_sin_cos();
     let (u, v) = (frame[a], frame[b]);
     frame[a] = (u * cs + v * sn).normalized()?;
     frame[b] = (v * cs - u * sn).normalized()?;
@@ -354,12 +355,12 @@ pub fn square_to_face(scan: &Scan, normal: Vec3) -> Option<Rigid> {
     laid(scan, if x.x < 0.0 { -x } else { x }, z)
 }
 
-/// The least share of a scan's area its largest flat face must be for Quick Align to lay the scan
+/// The least share of a scan's area its largest flat face must be for Align to Own Axes to lay the scan
 /// on it unasked (what `base::flat_faces` asks of a face too): a smaller one is a detail of the
 /// part, not the face it is made from.
 const DATUM_FACE_SHARE: f64 = 0.03;
 
-/// Quick Align as it runs unasked: square to the scan's largest flat face ([`square_to_face`]),
+/// Align to Own Axes as it runs unasked: square to the scan's largest flat face ([`square_to_face`]),
 /// wherever that lies, when the scan has one of [`DATUM_FACE_SHARE`] of its area or more; else
 /// by its spread and box ([`quick_align`]). A part is drawn from the face it is machined or
 /// mounted on, and its box follows whatever stands on that face (a boss, a rib, an impeller).
@@ -479,7 +480,7 @@ mod tests {
         let moved = turned(&positions, axis, angle, shift);
         let plate_normal = turned(&[Vec3::Z], axis, angle, Vec3::ZERO)[0];
         let scan = Scan::new(&moved, &triangles);
-        let off = |by: &Rigid| (by.turned(plate_normal).dot(Vec3::Z).abs().min(1.0)).acos().to_degrees();
+        let off = |by: &Rigid| (by.turned(plate_normal).dot(Vec3::Z).abs().min(1.0)).det_acos().to_degrees();
         let boxed = quick_align(&scan).unwrap();
         assert!(off(&boxed) > 1.0, "laid by its box, the plate is {}° off", off(&boxed));
         let face = crate::base::planes_anywhere(&scan, scan.extent())[0];
@@ -487,7 +488,7 @@ mod tests {
         assert!(off(&squared) < 0.1, "the plate {}° off", off(&squared));
         let lowest = moved.iter().map(|p| squared.apply(*p).z).fold(f64::INFINITY, f64::min);
         assert!(lowest.abs() < 1e-6, "resting on the grid: {lowest}");
-        // Unasked, Quick Align takes that face too; a part with no flat face is laid as its box
+        // Unasked, Align to Own Axes takes that face too; a part with no flat face is laid as its box
         // lays it, not on a facet.
         let unasked = quick_align_to_face(&scan).unwrap();
         assert!(off(&unasked) < 0.1, "unasked, the plate {}° off", off(&unasked));
@@ -500,7 +501,8 @@ mod tests {
         let (lo, hi) = slab.iter().map(|p| lay.apply(*p)).fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
         assert!(((hi - lo) - Vec3::new(80.0, 50.0, 10.0)).len() < 1e-5, "the slab's box: {:?}", hi - lo);
         // An egg (a ball's box has no longest way to lay along X), turned anywhere.
-        let egg: Vec<[f64; 2]> = (0..=32).map(|i| f64::from(i) * std::f64::consts::PI / 32.0).map(|a| [-45.0 * a.cos(), 30.0 * a.sin()]).collect();
+        let egg: Vec<[f64; 2]> =
+            (0..=32).map(|i| f64::from(i) * std::f64::consts::PI / 32.0).map(|a| [-45.0 * a.det_cos(), 30.0 * a.det_sin()]).collect();
         let (egg, ball_triangles) = crate::test_meshes::revolved(&egg, 48, false);
         let egg = turned(&egg, axis, angle, shift);
         let ball = Scan::new(&egg, &ball_triangles);

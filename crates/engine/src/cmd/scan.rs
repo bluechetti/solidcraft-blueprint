@@ -6,6 +6,7 @@
 //! other working tools (Insert Mesh, Insert Point Cloud, Convert Mesh, Fit Curves to Mesh Section,
 //! Section Analysis, Compare Bodies) live with their own areas.
 
+use cad_geom::det::DetMath as _;
 use serde_json::{Value, json};
 use solidcraft_geom::Vec3Geom as _;
 use solidcraft_scan::Scan;
@@ -23,8 +24,8 @@ use super::CommandSpec;
 use crate::params::{bad, str_};
 use crate::schema::scan::{
     ScanAddFaceParams, ScanAddFaceResult, ScanBase, ScanBasesParams, ScanBasesResult, ScanCloseSurfaceParams, ScanCloseSurfaceResult,
-    ScanCompleteParams, ScanCompleteResult, ScanCurveParams, ScanCurveResult, ScanDeviationClearance, ScanDeviationParams, ScanDeviationPin,
-    ScanDeviationPinParams, ScanDeviationPinResult, ScanDeviationRegion, ScanDeviationResult, ScanEditNetParams, ScanEditNetResult,
+    ScanCompleteParams, ScanCompleteResult, ScanCurveParams, ScanCurveResult, ScanDeviationClearance, ScanDeviationMeshOff, ScanDeviationParams,
+    ScanDeviationPin, ScanDeviationPinParams, ScanDeviationPinResult, ScanDeviationRegion, ScanDeviationResult, ScanEditNetParams, ScanEditNetResult,
     ScanEditSurfaceParams, ScanEditSurfaceResult, ScanFitMake, ScanFitParams, ScanFitResult, ScanFitSurfaceParams, ScanFitSurfaceResult,
     ScanFittedCone, ScanFittedCylinder, ScanFittedPlane, ScanFittedSphere, ScanFittedTorus, ScanFloatingParams, ScanFloatingResult,
     ScanFreeFormParams, ScanFreeFormResult, ScanHolesParams, ScanHolesResult, ScanMarkersParams, ScanMarkersResult, ScanMeasureLineParams,
@@ -37,7 +38,7 @@ use crate::schema::scan::{
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Sel, Session};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 const BASES_CONTRACT: TypedContract<ScanBasesParams> = TypedContract::new();
 const PLACE_CONTRACT: TypedContract<ScanPlaceParams> = TypedContract::new();
@@ -148,7 +149,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLACE_CONTRACT)
         .output(output_schema_for::<ScanPlaceResult>)
         .params("body?: mesh body (default: the selected mesh body, else the design's only one): sideways until the middle of its box is over the origin, its height kept → body, moved, feature (the Move)"),
-    CommandSpec::new("scan.quick_align", "Quick Align", crate::checked!("scan.quick_align", quick_align))
+    CommandSpec::new("scan.quick_align", "Align to Own Axes", crate::checked!("scan.quick_align", quick_align))
         .at("SCAN", "ALIGN")
         .icon("axis")
         .contract(&QUICK_ALIGN_CONTRACT)
@@ -213,7 +214,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface")
         .contract(&SURFACE_CONTRACT)
         .output(output_schema_for::<ScanFitSurfaceResult>)
-        .params("body?: mesh body (default: the picked scan's, else the selected or only mesh body); point?: [x,y,z] on the scan, the middle of the area (default: what is selected on the scan, else the point picked on it); or a region chosen by hand, fitted as it is: triangles?: [indices] | saved?: a kept selection; radius?: length (default a tenth of the scan's size); controls?: 4…30 control points each way (default 8, or with tolerance as many as bring it within half of it); smoothing?: 0…1 (default 0.1); tolerance?: length (how close it must come: with no controls, they are chosen for it); trim?: bool (default false: the surface spans the area's bounding rectangle; true: trimmed to the area's outline, the piece under the point kept); whole_face?: bool (default false: the area within `radius`; true: no radius, the area grows until the surface turns away): a smooth B-spline surface over the area, fitted in all three directions (each point moved to its foot on it between rounds), kept as a surface body (one undo step); an area that wraps round is refused; a surface that folds, pinches or passes through itself is kept and said so (warning) → body, surface, rms, max, points, controls, folds, pinches, crossings, warning?, feature, trimmed?, trim_outline? {attempt, looser, inlets_filled} (the outline it was trimmed along: attempt 1 is the area's outline as read; a later one has inlets filled or is thinned looser, and `warning` says so), trim_refusals? [{attempt, looser, inlets_filled, why}] (each outline the kernel refused first, in its own words)"),
+        .params("body?: mesh body (default: the picked scan's, else the selected or only mesh body); point?: [x,y,z] on the scan, the middle of the area (default: what is selected on the scan, else the point picked on it); or a region chosen by hand, fitted as it is: triangles?: [indices] | saved?: a kept selection; radius?: length (default a tenth of the scan's size); controls?: 4…30 control points each way (default 8, or with tolerance as many as bring it within half of it); smoothing?: 0…1 (default 0.1); tolerance?: length (how close it must come: with no controls, they are chosen for it); trim?: bool (default false: the surface spans the area's bounding rectangle; true: trimmed to the area's outline, the piece under the point kept); trim_in_uv?: bool (default false; with trim: the area's edge is carried to the surface's own (u, v) and given to the kernel as the face's trim loops, the sheet kept already trimmed, no sketch and no Trim feature; `trimmed` is then {route: \"uv\", smooth, corners, holes, holes_filled, loops_cut, largest_cut_mm (small loops the outline made over itself, cut off, and the largest one's size), gap_mm, area_mm2}, `trim_outline.looser` the tolerances the outline was thinned within and `trim_refusals` each try refused; refused every way, the sheet is kept untrimmed and `warning` says why); whole_face?: bool (default false: the area within `radius`; true: no radius, the area grows until the surface turns away): a smooth B-spline surface over the area, fitted in all three directions (each point moved to its foot on it between rounds), kept as a surface body (one undo step); an area that wraps round is refused; a surface that folds, pinches or passes through itself is kept and said so (warning) → body, surface, rms, max, points, controls, folds, pinches, crossings, warning?, feature, trimmed?, trim_outline? {attempt, looser, inlets_filled} (the outline it was trimmed along: attempt 1 is the area's outline as read; a later one has inlets filled or is thinned looser, and `warning` says so), trim_refusals? [{attempt, looser, inlets_filled, why}] (each outline the kernel refused first, in its own words)"),
     CommandSpec::new("scan.edit_surface", "Edit Surface", crate::checked!("scan.edit_surface", surface::edit_surface))
         .at("SCAN", "FREEFORM")
         .icon("scan_edit_surface")
@@ -231,7 +232,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("fit_section")
         .contract(&SECTION_CONTRACT)
         .output(output_schema_for::<ScanSectionResult>)
-        .params("body?: mesh body (default: the selected or only one); plane?: as sketch.create's (default XY; used when no sketch is being edited, else that sketch's plane); offset?: length; tolerance?: how far a piece may stray from the cut (default: three times the cut's noise, at least 0.1 mm and at most 1 % of the cut's size): where the plane cuts the scan, as lines, arcs and circles each fitted to its points (the noise averaged, not traced), end to end, smooth joins tangent, in the sketch being edited or a new sketch `Section` (one undo step); loops?: all (default) | main (the largest closed loop and its holes: what shows through a hole, and loops apart from it, left out) | [[x,y,z], ...] (the smallest loop round each point, and its holes); dimensions?: bool (default true): a new sketch is finished dimensioned from its origin, each dimension a parameter → body, sketch, outlines, lines, arcs, circles, tangents, tolerance, dof?"),
+        .params("body?: mesh body (default: the selected or only one); plane?: as sketch.create's (default XY; used when no sketch is being edited, else that sketch's plane); offset?: length; tolerance?: how far a piece may stray from the cut (default: three times the cut's noise, at least 0.1 mm and at most 1 % of the cut's size): where the plane cuts the scan, as lines, arcs and circles each fitted to its points (the noise averaged, not traced), end to end, smooth joins tangent, in the sketch being edited or a new sketch `Section` (one undo step); loops?: all (default) | main (the largest closed loop and its holes: what shows through a hole, and loops apart from it, left out) | [[x,y,z], ...] (the smallest loop round each point, and its holes); between?: [degrees] (with axis and angle, a spoked wheel: the hub and web from the cut at `angle`, the barrel from the cuts at these angles between the spokes, joined at the barrel's inner skin); part?: whole|hub|barrel (with between: one part of that profile; hub needs within?: mm, how far from the axis it is kept); dimensions?: bool (default true): a new sketch is finished dimensioned from its origin, each dimension a parameter → body, sketch, outlines, lines, arcs, circles, tangents, tolerance, dof?"),
     CommandSpec::new("scan.sections_along_curve", "Sections Along Curve", crate::checked!("scan.sections_along_curve", section::sections_along_curve))
         .at("SCAN", "SKETCH")
         .icon("loft")
@@ -254,8 +255,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MIRROR_FREE_FORM_CONTRACT)
         .output(output_schema_for::<ScanMirrorFreeFormResult>)
         .params("plane: YZ|XZ|XY | a construction plane's name (Find Symmetry's `Symmetry Plane`) | {point, normal}; gap?: length (how far from the plane an edge may be to be put onto it, default a tenth of the net's size, at least 1 mm); surface?: the Free Form (default: the selected one, else the one made last): a half modelled on one side of the plane mirrored and joined to its image on the plane, its edges within the gap put onto it, one Free Form that Edit Surface's Symmetry keeps a mirror image (the design keeps the plane: later edits and Add Face make every change on both sides); one that is a mirror image already is left as it is (how: already); one on both sides that is not, or none of whose edges reaches the plane, is refused (one undo step) → surface, faces, how, added, onto, pairs, on_plane, kink, feature"),
+    // No ribbon place of its own: Free Form's Shape *tube*, found by name in command search (the
+    // surface tools as two entries, the user's choice 2026-12-11).
     CommandSpec::new("scan.wrap_surface", "Wrap Surface", crate::checked!("scan.wrap_surface", free_form::wrap_surface))
-        .at("SCAN", "FREEFORM")
         .icon("surface_revolve")
         .contract(&WRAP_SURFACE_CONTRACT)
         .output(output_schema_for::<ScanWrapSurfaceResult>)
@@ -313,7 +315,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&DEVIATION_CONTRACT)
         .output(output_schema_for::<ScanDeviationResult>)
-        .params("selected?: bool (true: `region` in the reply, the part of the scan selected read alone: its size, the shapes it lies on, the deviation on it); scan?: mesh body (default: the selected or only one); body?: the model: a solid or surface body, or a mesh body (a CAD model that came as an STL) (default: the selected or only solid or surface body, else with none the only other mesh body); tolerance?: length (default: the scan's, see scan.tolerance, else 0.1 mm); limit?: length (default 0.5 mm, at least five tolerances); auto_limit?: bool (default false: true reads the limit from the scan, the distance 99 % of its measured points lie within; not with limit); bands?: 0 | 2–12 (default 0, a smooth scale: the colours in that many steps each side of within); pins?: [[x, y, z]] (places labelled with their distance, each read at the scan point nearest it); show?: bool (false takes the map away): colours the scan by its distance from the model in the viewport, its largest distance above and below labelled, a view and not an undo step; the model is measured against the scan too, since material the scan does not have (a hole filled, a boss made up) shows only that way round → shown, scan, body, rms, mean, max_above, max_below, max_above_at, max_below_at, within (of the points within reach), within_all (of all the scan's points), measured, unmatched, model_within, model_covered, model_max, model_farthest_at, far (three tolerances, at most the limit), far_off, model_far_off (the shares farther apart than `far`), passes (both ways: 95 % within the tolerance, and no more than 0.1 % far off), why_not?, tolerance, limit, bands, pins"),
+        .params("selected?: bool (true: `region` in the reply, the part of the scan selected read alone: its size, the shapes it lies on, the deviation on it); scan?: mesh body (default: the selected or only one); body?: the model: a solid or surface body, or a mesh body (a CAD model that came as an STL) (default: the selected or only solid or surface body, else with none the only other mesh body); tolerance?: length (default: the scan's, see scan.tolerance: the one kept, else three times its noise, at least 0.1 mm); limit?: length (default 0.5 mm, at least five tolerances); auto_limit?: bool (default false: true reads the limit from the scan, the distance 99 % of its measured points lie within; not with limit); bands?: 0 | 2–12 (default 0, a smooth scale: the colours in that many steps each side of within); pins?: [[x, y, z]] (places labelled with their distance, each read at the scan point nearest it); form?: bool (default false: true adds `form`, why the scan is off the model, against a solid or surface body); show?: bool (false takes the map away): colours the scan by its distance from the model in the viewport, its largest distance above and below labelled, a view and not an undo step; the model is measured against the scan too, since material the scan does not have (a hole filled, a boss made up) shows only that way round → shown, scan, body, rms, mean, max_above, max_below, max_above_at, max_below_at, within (of the points within reach), within_all (of all the scan's points), measured, unmatched, model_within, model_covered, model_max, model_farthest_at, far (three tolerances, at most the limit), far_off, model_far_off (the shares farther apart than `far`), form? {within, model_off, extent_off, shape_off, shape_far_off, unread, unmatched, faces [{face, kind, area, at, off, radius?, model_radius?, half_angle?, model_half_angle?, tilt?}], model {within, near_off, far_off, no_scan, unchecked, features [{feature, faces, near_off, far_off, no_scan}], faces [{face, kind, feature?, near_off, far_off, no_scan, at, off}]}} (shares of the scan's area that add up to 1, each point read against the model face nearest it and the best plane, cylinder, cone, sphere or torus of that face's kind on the scan: model_off is beyond the tolerance of the model and within it of that best shape, so the model's face is misplaced or missized, `faces` saying which; extent_off is on the model face's own surface past its edge, so the face ends short there; shape_off and shape_far_off are beyond even that shape, within `far` and past it: the part is off the shape, or the model's face is of another kind or lacks a feature; unread is on a face with no such shape; `model` is the other way round, the model's surface by how the scan bears it out, shares that add up to 1: near_off the scan beyond the tolerance and no farther than `far`, far_off farther but within reach, no_scan none within reach, unchecked past the scan's open rim, with the features and the faces that hold the most of it), passes (the fit both ways: `needs` within the tolerance, no more than 0.1 % far off, no region a feature wide beyond it), needs (the plan's target share, 0.90 with no plan), why_not?, tolerance_source (given|kept|from_noise|default), model_mesh_off? {faces, worst, share} (the model's faces whose mesh lies farther off than a quarter of the tolerance: distances on them are that far out), tolerance, limit, bands, pins"),
     CommandSpec::new("scan.deviation_pin", "Pin Deviation", crate::checked!("scan.deviation_pin", deviation_pin))
         .at("SCAN", "CHECK")
         .icon("curvature_map")
@@ -862,7 +864,7 @@ pub fn symmetry_preview(s: &Session, body: Option<&str>, guide: Option<[Vec3; 3]
 /// An origin plane (XY, XZ, YZ) or a construction plane by name: a point of it and its normal, the
 /// mirror plane a Symmetry dialog uses exactly when one is picked, instead of searching.
 pub fn named_plane(s: &Session, name: &str) -> Option<(Vec3, Vec3)> {
-    super::measure_sel::plane_named(s, name)
+    super::measure_sel::plane_named(s, name, None)
 }
 
 /// How well the scan matches its reflection in the plane through `point` square to `normal`, for
@@ -927,6 +929,7 @@ fn complete_by_mirroring(s: &mut Session, p: &Value) -> Result<Value> {
         triangles: fill.triangles.iter().flatten().copied().collect::<Vec<u32>>().into(),
         corner_normals: Default::default(),
         color: Some(FILL_COLOR),
+        fan_diagonals: Default::default(),
     };
     let kind = solidcraft_doc::FeatureKind::MeshImport { file: format!("{} (mirror fill)", mesh.body), meshes: vec![data] };
     let feature = super::features::add_feature(s, &json!({ "body_name": name, "name": "Complete by Mirroring" }), kind)?;
@@ -1200,6 +1203,8 @@ pub struct DeviationMap {
     pub limit: f64,
     pub rms: f64,
     pub within: f64,
+    /// The share that had to be within the tolerance, each way, to pass: the plan's target.
+    pub needs: f64,
     /// Why the scan and the model do not agree both ways, in words; `None` when they do.
     pub why_not: Option<String>,
     /// The colour steps each side of within, 0 for a smooth scale.
@@ -1216,18 +1221,21 @@ pub struct DeviationMap {
 /// The most labels a map keeps; a further one takes the place of the oldest.
 pub const MOST_PINS: usize = 50;
 
-/// The share of measured points that must lie within the tolerance for a fit to pass.
-pub const PASS_SHARE: f64 = 0.95;
+/// The share of the scan under a fitted surface that must lie within the tolerance for a Scan-tab
+/// tool's own result (Free Form, Fit Patches, Edit Surface, Flat Template) to read as faithful. A
+/// model of the scan is held to the plan's target instead ([`plan::target_of`]), by Scan
+/// Deviation and Model vs Scan Check alike.
+pub const SURFACE_FIT_SHARE: f64 = 0.95;
 /// The most of a scan, or of a model's surface, that may be far off (three tolerances) from the other
 /// for a fit to pass: a stray speck is let be, a hole or a boss is not.
 pub const STRAY_SHARE: f64 = 0.001;
 /// How many tolerances apart counts as far off.
 const FAR_TOLERANCES: f64 = 3.0;
 /// A region of the scan beyond the tolerance this many of its triangles' edges wide (as a square)
-/// is a feature the model has wrong, not noise ([`why_not`]).
-const FEATURE_EDGES: f64 = 5.0;
-/// The coarsest a model is meshed to be measured against, mm.
-const FINE_CHORD: f64 = 0.001;
+/// is a feature the model has wrong, not noise ([`why_not`]): the budget's.
+const FEATURE_EDGES: f64 = solidcraft_scan::budget::FEATURE_EDGES;
+/// How closely a model is meshed to be measured against, as a share of the tolerance: the budget's.
+const CHORD_OF_TOLERANCE: f64 = solidcraft_scan::budget::CHORD_OF_TOLERANCE;
 
 impl DeviationMap {
     /// Whether the fit passes, both ways: the scan on the model and the model on the scan.
@@ -1342,12 +1350,15 @@ fn read_deviation(s: &mut Session, p: &Value, clearance: bool) -> Result<Value> 
         within_all: None,
         model_within: None,
         model_covered: None,
+        model_unchecked: None,
         model_max: None,
         model_farthest_at: None,
         far: None,
         far_off: None,
         model_far_off: None,
         passes: None,
+        needs: None,
+        tolerance_source: None,
         why_not: None,
         rolled_back: None,
         measured: None,
@@ -1362,12 +1373,14 @@ fn read_deviation(s: &mut Session, p: &Value, clearance: bool) -> Result<Value> 
         volume_above: None,
         regions: Vec::new(),
         clearance: None,
+        model_mesh_off: None,
         regions_found: None,
         bands: None,
         pins: Vec::new(),
         unseen: None,
         warning: None,
         region: None,
+        form: None,
         param_warnings: Vec::new(),
     };
     if crate::params::bool_(p, "show") == Some(false) {
@@ -1377,7 +1390,11 @@ fn read_deviation(s: &mut Session, p: &Value, clearance: bool) -> Result<Value> 
     let scan_name = str_(p, "scan").filter(|b| !b.trim().is_empty()).map(str::to_owned).or_else(|| scan_beside_its_cad(s));
     let mesh = mesh(s, &json!({ "body": scan_name }), cmd)?;
     // The tolerance the design keeps for this scan, unless one is given.
-    let tolerance = length(s, p, "tolerance", tolerance::of(s, &mesh.body), cmd)?;
+    let scans = tolerance::resolved(s, &mesh.body);
+    let tolerance = length(s, p, "tolerance", scans.mm, cmd)?;
+    let tolerance_source = if crate::params::expr(p, "tolerance").is_some() { tolerance::Source::Given } else { scans.source };
+    // The share that must be within it, each way: the plan's target, as the verdict reads it.
+    let needs = plan::target_of(s, &mesh.body);
     let auto_limit = crate::params::bool_(p, "auto_limit") == Some(true);
     if auto_limit && crate::params::expr(p, "limit").is_some() {
         return Err(bad(cmd, "give `limit` or `auto_limit`, not both"));
@@ -1400,7 +1417,8 @@ fn read_deviation(s: &mut Session, p: &Value, clearance: bool) -> Result<Value> 
     };
     // With `auto_limit` the scan is measured as far as the default limit would reach, then the limit
     // read from what was measured.
-    let limit = if auto_limit { 0.5_f64.max(5.0 * tolerance) } else { length(s, p, "limit", 0.5_f64.max(5.0 * tolerance), cmd)? };
+    let explained = solidcraft_scan::budget::Budget::new(tolerance).explained();
+    let limit = if auto_limit { explained } else { length(s, p, "limit", explained, cmd)? };
     if !(limit > tolerance) {
         return Err(bad(cmd, "`limit` must be more than `tolerance`"));
     }
@@ -1449,19 +1467,30 @@ fn read_deviation(s: &mut Session, p: &Value, clearance: bool) -> Result<Value> 
     }
     let model = state.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?;
     // A mesh body (the model as an STL) is measured against as it is, its triangles shared. A
-    // solid or surface is meshed within a quarter of the tolerance and no coarser than a micron,
-    // so the distances read are the surface's to a thousandth of a millimetre.
-    let chord = (tolerance / 4.0).min(FINE_CHORD);
+    // solid or surface is meshed within a tenth of the tolerance: the distances read are the
+    // surface's to that, and the mesh is as fine as the question asked needs (a micron whatever
+    // the tolerance was 55 million triangles and 9 GB for a wrap 5.5 m long, where a tenth of 0.1 mm
+    // reads the same shares in 5.7). A face whose refinement stopped at its cap of points lies
+    // farther off: those past a quarter of the tolerance are named (`model_mesh_off`).
+    let chord = tolerance * CHORD_OF_TOLERANCE;
+    let mut meshed_off = Vec::new();
     let surface: std::sync::Arc<solidcraft_geom::Mesh> = match model.body.display_mesh().filter(|_| model.body.is_mesh()) {
         Some(triangles) => triangles,
-        None => std::sync::Arc::new(
-            model.body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).map_err(|e| bad(cmd, format!("`{model_name}`: {e}")))?,
-        ),
+        None => {
+            let (made, off) =
+                model.body.mesh_measured(&solidcraft_kernel::MeshTolerance::chord(chord)).map_err(|e| bad(cmd, format!("`{model_name}`: {e}")))?;
+            meshed_off = off;
+            std::sync::Arc::new(made)
+        }
     };
-    let d = solidcraft_scan::deviation::measure_over(&mesh.positions, &surface, tolerance, 4.0 * limit);
+    let model_mesh_off = mesh_off(&surface, &meshed_off, tolerance);
+    // One tree of the model, searched for the nearest surface and for the face each point faces.
+    let against = solidcraft_scan::deviation::Model::new(surface.clone());
+    let (d, nearest_faces) = solidcraft_scan::deviation::measure_on_faces(&mesh.positions, &against, tolerance, 4.0 * limit);
     // For what was worn off or added, each point's distance to the model face it faces (beside a
     // wall the nearest surface is the wall, not the face the material left).
-    let faced = solidcraft_scan::deviation::facing(&mesh.positions, &mesh.triangles, &surface, &d.values, tolerance, 4.0 * limit);
+    let faced = solidcraft_scan::deviation::facing_on(&mesh.positions, &mesh.triangles, &against, &d.values, tolerance, 4.0 * limit);
+    drop(against);
     if d.measured == 0 {
         return Err(bad(cmd, format!("the scan is nowhere near `{model_name}`: no point is within {:.3} mm of it", 4.0 * limit)));
     }
@@ -1474,11 +1503,20 @@ fn read_deviation(s: &mut Session, p: &Value, clearance: bool) -> Result<Value> 
     // three times the scan's noise or more, so noise does not reach it and a feature that is
     // missing, made up or of another shape does, however wide the colour scale's limit is.
     let far = (FAR_TOLERANCES * tolerance).min(limit);
+    // Why it is off, face by face of the model: against a solid or surface, whose faces have shapes.
+    let mut form = (crate::params::bool_(p, "form") == Some(true) && !model.body.is_mesh())
+        .then(|| form::read(&model.body, &mesh.positions, &mesh.triangles, &d.values, &nearest_faces, tolerance, far));
+    drop(nearest_faces);
+    // And the other way round, by the features that made the model's faces.
+    if let (Some(form), Some(scan)) = (form.as_mut(), shown_mesh(s, &mesh.body)) {
+        let feature_name = |id: u64| s.doc.features.iter().find(|f| f.id == id).map(|f| f.name.clone());
+        form.model = Some(form::model_side(model, &feature_name, &surface, &scan, tolerance, far, 4.0 * limit));
+    }
     // The other way round: the model's surface against the scan, which alone shows material the
     // scan does not have.
     let borne = shown_mesh(s, &mesh.body).map(|scan| {
         let places = solidcraft_scan::deviation::places(&surface, solidcraft_scan::deviation::MOST_PLACES);
-        solidcraft_scan::deviation::borne_out(&places, &select::scan_tree(&scan), tolerance, far, 4.0 * limit)
+        select::borne_out(&scan, &places, tolerance, far, 4.0 * limit)
     });
     // By area, each point a third of its triangles' (counted point by point, a CAD mesh's slivers
     // weighed as a fine round's points).
@@ -1495,10 +1533,10 @@ fn read_deviation(s: &mut Session, p: &Value, clearance: bool) -> Result<Value> 
     let wide = beyond
         .regions
         .iter()
-        .filter(|r| r.area > (FEATURE_EDGES * edge).powi(2))
+        .filter(|r| r.area > (FEATURE_EDGES * edge).det_powi(2))
         .max_by(|a, b| a.area.total_cmp(&b.area))
         .and_then(|r| Some((r.area, *mesh.positions.get(r.at)?)));
-    let why_not = why_not(within_all, far_off, d.unmatched, d.measured + d.unmatched, borne.as_ref(), far, wide, &model_name);
+    let why_not = why_not(within_all, far_off, d.unmatched, d.measured + d.unmatched, borne.as_ref(), far, wide, &model_name, needs);
     let at = |i: Option<usize>| i.and_then(|i| Some((*mesh.positions.get(i)?, *d.values.get(i)?)));
     let (max_above_at, max_below_at) = (at(d.max_above_at), at(d.max_below_at));
     let regions: Vec<ScanDeviationRegion> = beyond
@@ -1530,6 +1568,7 @@ fn read_deviation(s: &mut Session, p: &Value, clearance: bool) -> Result<Value> 
         limit,
         rms: d.rms,
         within: shares.within,
+        needs,
         why_not: why_not.clone(),
         bands,
         auto_limit,
@@ -1553,12 +1592,15 @@ fn read_deviation(s: &mut Session, p: &Value, clearance: bool) -> Result<Value> 
         within_all: Some(within_all),
         model_within: borne.as_ref().map(|b| b.within),
         model_covered: borne.as_ref().map(|b| b.covered),
+        model_unchecked: borne.as_ref().map(|b| b.unchecked).filter(|u| *u > 0.0),
         model_max: borne.as_ref().map(|b| b.max),
         model_farthest_at: borne.as_ref().and_then(|b| b.farthest_at).map(|q| [q.x, q.y, q.z]),
         far: Some(far),
         far_off: Some(far_off),
         model_far_off: borne.as_ref().map(|b| b.beyond),
         passes: Some(why_not.is_none()),
+        needs: Some(needs),
+        tolerance_source: Some(tolerance_source.name().into()),
         why_not,
         rolled_back: super::file::rolled_back_note(s),
         measured: Some(d.measured),
@@ -1574,17 +1616,19 @@ fn read_deviation(s: &mut Session, p: &Value, clearance: bool) -> Result<Value> 
         regions_found: Some(beyond.regions.len()),
         regions,
         clearance,
+        model_mesh_off,
         bands: Some(bands),
         pins: shown_pins,
         unseen: unseen_share,
         warning: unseen_share.and_then(|share| unseen::warning(share, "of the scan measured")),
         region,
+        form,
         ..empty
     })
 }
 
 /// Why a scan and its model do not agree both ways, in words; `None` when they do: at least
-/// [`PASS_SHARE`] of all the scan's points within the tolerance of the model and as much of the
+/// `needs` (the plan's target) of all the scan's points within the tolerance of the model and as much of the
 /// model's surface with the scan within the tolerance of it, and no more than [`STRAY_SHARE`] of
 /// either farther than `far` from the other.
 #[allow(clippy::too_many_arguments)]
@@ -1597,6 +1641,7 @@ fn why_not(
     far: f64,
     wide: Option<(f64, Vec3)>,
     model: &str,
+    needs: f64,
 ) -> Option<String> {
     let percent = |share: f64| format!("{:.1} %", 100.0 * share);
     let mut why = Vec::new();
@@ -1606,9 +1651,9 @@ fn why_not(
             at.x, at.y, at.z
         ));
     }
-    if !(within_all >= PASS_SHARE) {
+    if !(within_all >= needs) {
         let far = unmatched as f64 / points.max(1) as f64;
-        why.push(if far > 1.0 - PASS_SHARE {
+        why.push(if far > 1.0 - needs {
             format!("{} of the scan is too far from `{model}` to measure: the model is missing what the scan has there", percent(far))
         } else {
             format!("only {} of the scan is within the tolerance of `{model}`", percent(within_all))
@@ -1620,7 +1665,7 @@ fn why_not(
         ));
     }
     match borne {
-        Some(b) if !(b.within >= PASS_SHARE) => why.push(if 1.0 - b.covered > 1.0 - PASS_SHARE {
+        Some(b) if !(b.within >= needs) => why.push(if 1.0 - b.covered - b.unchecked > 1.0 - needs {
             format!(
                 "{} of `{model}` has no scan near it: the scan does not cover it, or the model has material the scan does not (see model_farthest_at)",
                 percent(1.0 - b.covered)
@@ -1642,6 +1687,17 @@ fn why_not(
 const CLEARANCE_EXACT: usize = 32;
 /// The most scan points too far off to be measured that are asked whether they are in the solid.
 const CLEARANCE_FAR: usize = 2_000;
+
+/// The faces of `off` whose mesh lies farther from the face than a quarter of `tolerance` (what the
+/// model is meshed within to be measured against), with their share of `surface`'s area.
+fn mesh_off(surface: &solidcraft_geom::Mesh, off: &[solidcraft_kernel::MeshedOff], tolerance: f64) -> Option<ScanDeviationMeshOff> {
+    let far: std::collections::HashMap<u32, f64> = off.iter().filter(|o| o.sag > tolerance / 4.0).map(|o| (o.face, o.sag)).collect();
+    if far.is_empty() {
+        return None;
+    }
+    let share = solidcraft_scan::deviation::share_on_faces(surface, |face| far.contains_key(&face));
+    Some(ScanDeviationMeshOff { faces: far.len(), worst: far.values().copied().fold(0.0, f64::max), share })
+}
 
 /// Whether the scan (`positions`, each with its distance from the model's mesh in `values`: below
 /// 0 inside it, not a number when too far off to be measured) clears the solid `model`: the
@@ -1790,6 +1846,7 @@ fn fit_surface(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let trim = crate::params::bool_(p, "trim").unwrap_or(false);
     let whole_face = crate::params::bool_(p, "whole_face").unwrap_or(false);
+    let trim_in_uv = crate::params::bool_(p, "trim_in_uv").unwrap_or(false);
     let smoothing = match p.get("smoothing").filter(|v| !v.is_null()) {
         Some(v) => v.as_f64().filter(|x| (0.0..=1.0).contains(x)).ok_or_else(|| bad(cmd, "`smoothing` must be a number from 0 to 1"))?,
         None => 0.1,
@@ -1823,14 +1880,59 @@ fn fit_surface(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     .map_err(|e| bad(cmd, e.to_string()))?;
-    // The surface as a sheet, kept as STEP in a Scan Surface feature: the design reopens anywhere.
-    let (name, feature) = surface::keep_surface(s, &fitted.surface, "Surface", "Fit Surface", &format!("{} (fitted surface)", mesh.body), None, cmd)?;
-    // Trimmed to the area: its outline, seen square to the way the area faces, cuts the sheet,
-    // and the piece under the point picked is kept.
+    let within = tolerance.unwrap_or_else(|| fit::tolerance(scan.extent()));
+    let file = format!("{} (fitted surface)", mesh.body);
+    // `trim_in_uv`: the area's edge carried to the surface's own (u, v) and given to the kernel
+    // as the face's trim loops, the sheet kept already trimmed. Refused every way it is tried,
+    // the sheet is kept untrimmed and the warning says why (the outline route is not then tried:
+    // the two are measured side by side).
     let mut untrimmed = None;
     let (mut trim_outline, mut trim_refusals) = (None, Vec::new());
-    let trimmed = if trim {
-        let within = tolerance.unwrap_or_else(|| fit::tolerance(scan.extent()));
+    let mut in_uv = None;
+    let mut kept = None;
+    if trim && trim_in_uv {
+        let (made, refused) = fit_face::trimmed_in_uv(&mesh, &fitted.region, &fitted.surface, within, |body| {
+            let step = solidcraft_kernel::step_export(&[body], "SolidCraft").map_err(|e| e.to_string())?;
+            kept = Some(surface::keep_step(s, step, "Surface", "Fit Surface", &file, None).map_err(|e| e.to_string())?);
+            Ok(())
+        });
+        trim_refusals = refused
+            .into_iter()
+            .map(|(attempt, thinned, smooth, why)| ScanTrimRefusal {
+                attempt,
+                looser: thinned,
+                inlets_filled: 0.0,
+                why: format!("in (u, v), {}: {why}", if smooth { "smooth loops" } else { "corners kept" }),
+            })
+            .collect();
+        match made {
+            Some(t) => {
+                trim_outline = Some(ScanTrimOutline { attempt: t.attempt, looser: t.thinned, inlets_filled: 0.0 });
+                in_uv = Some(json!({
+                    "route": "uv", "smooth": t.smooth, "corners": t.corners, "holes": t.holes, "holes_filled": t.holes_filled,
+                    "loops_cut": t.loops_cut, "largest_cut_mm": t.largest_cut,
+                    "gap_mm": t.gap, "area_mm2": t.area,
+                }));
+            }
+            None => {
+                let first = trim_refusals.first().map(|r| r.why.clone()).unwrap_or_default();
+                untrimmed = Some(format!(
+                    "kept untrimmed: it could not be trimmed to the area in (u, v) (the first of {} tries: {first})",
+                    trim_refusals.len()
+                ));
+            }
+        }
+    }
+    // The surface as a sheet, kept as STEP in a Scan Surface feature: the design reopens anywhere.
+    let (name, feature) = match kept {
+        Some(k) => k,
+        None => surface::keep_surface(s, &fitted.surface, "Surface", "Fit Surface", &file, None, cmd)?,
+    };
+    // Trimmed to the area: its outline, seen square to the way the area faces, cuts the sheet,
+    // and the piece under the point picked is kept.
+    let trimmed = if trim_in_uv && trim {
+        in_uv
+    } else if trim {
         // Under the point; for a region chosen by hand, its triangle nearest its middle (on the
         // region even where the region is a ring).
         let mids: Vec<Vec3> = fitted.region.iter().filter_map(|&t| scan.corners(t)).map(|[a, b, c]| (a + b + c) / 3.0).collect();
@@ -2479,6 +2581,85 @@ fn keep_shape(s: &mut Session, fitted: &Fitted, extent: f64) -> Result<Value> {
     }
 }
 
+/// How well a feature's new shape (`model`, as a preview builds it) and the scan (`scan`) agree,
+/// both ways, as the verdict reads a model: the scan's points beside the new shape (within
+/// `reach` of it) against it, and points spread over the new shape's surface against the scan
+/// (within `far` of it: a face 3 mm short of the scan counts as off). `cut`: the new shape is a
+/// cut's tool, part of which stands out of the material, and only the first way is read. The
+/// share within `tolerance` (the less of the two), the larger root mean square, and how many
+/// points were read. A feature dialog's live line beside a scan (RE-UX research 2026-12-10).
+pub fn near_fit(
+    scan: &std::sync::Arc<solidcraft_geom::Mesh>,
+    model: &solidcraft_geom::Mesh,
+    tolerance: f64,
+    reach: f64,
+    far: f64,
+    cut: bool,
+) -> Option<(f64, f64, usize)> {
+    use solidcraft_scan::deviation;
+    let first = model.positions.first().copied()?;
+    let (lo, hi) = model.positions.iter().fold((first, first), |(lo, hi), q| (lo.min(*q), hi.max(*q)));
+    let (lo, hi) = (lo - Vec3::new(reach, reach, reach), hi + Vec3::new(reach, reach, reach));
+    let inside = |q: &Vec3| q.x >= lo.x && q.y >= lo.y && q.z >= lo.z && q.x <= hi.x && q.y <= hi.y && q.z <= hi.z;
+    let near: Vec<Vec3> = scan.positions.iter().copied().filter(inside).collect();
+    let scan_side = deviation::measure(&near, model, tolerance, reach);
+    let mut read = vec![(scan_side.within, scan_side.rms, scan_side.measured)];
+    if !cut {
+        let samples = spread_over(model, NEAR_FIT_SAMPLES);
+        let tree = scan_model(scan);
+        let model_side = deviation::measure_on(&samples, &tree, tolerance, far);
+        read.push((model_side.within, model_side.rms, model_side.measured));
+    }
+    read.retain(|r| r.2 > 0);
+    let within = read.iter().map(|r| r.0).reduce(f64::min)?;
+    let rms = read.iter().map(|r| r.1).fold(0.0, f64::max);
+    Some((within, rms, read.iter().map(|r| r.2).sum()))
+}
+
+/// How many points [`near_fit`] spreads over a new shape's surface.
+const NEAR_FIT_SAMPLES: usize = 4000;
+
+/// About `count` points spread evenly by area over `mesh`'s triangles (each triangle's share by its
+/// area, at fixed places inside it: the same points each time).
+fn spread_over(mesh: &solidcraft_geom::Mesh, count: usize) -> Vec<Vec3> {
+    let tris: Vec<[Vec3; 3]> = mesh.triangles.iter().filter_map(|t| mesh.tri(t)).collect();
+    let area = |[a, b, c]: &[Vec3; 3]| 0.5 * (*b - *a).cross(*c - *a).len();
+    let total: f64 = tris.iter().map(area).sum();
+    if !(total > 0.0) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count + tris.len());
+    for t in &tris {
+        let k = ((area(t) / total) * count as f64).ceil().max(1.0) as usize;
+        let side = (k as f64).sqrt().ceil() as usize;
+        for i in 0..side {
+            for j in 0..side - i {
+                let (u, v) = ((i as f64 + 1.0 / 3.0) / side as f64, (j as f64 + 1.0 / 3.0) / side as f64);
+                out.push(t[0] + (t[1] - t[0]) * u + (t[2] - t[0]) * v);
+            }
+        }
+    }
+    out
+}
+
+/// The scan's triangles sorted for nearest-point reads, kept for the scan last asked about: a
+/// preview reads it again at each change of a dialog's values.
+fn scan_model(scan: &std::sync::Arc<solidcraft_geom::Mesh>) -> std::sync::Arc<solidcraft_scan::deviation::Model> {
+    type Kept = Option<(std::sync::Weak<solidcraft_geom::Mesh>, std::sync::Arc<solidcraft_scan::deviation::Model>)>;
+    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(None);
+    if let Ok(kept) = KEPT.lock()
+        && let Some((mesh, model)) = kept.as_ref()
+        && mesh.upgrade().is_some_and(|m| std::sync::Arc::ptr_eq(&m, scan))
+    {
+        return model.clone();
+    }
+    let model = std::sync::Arc::new(solidcraft_scan::deviation::Model::new(scan.clone()));
+    if let Ok(mut kept) = KEPT.lock() {
+        *kept = Some((std::sync::Arc::downgrade(scan), model.clone()));
+    }
+    model
+}
+
 #[path = "scan_align_passes.rs"]
 pub mod align;
 
@@ -2500,8 +2681,14 @@ pub mod fillet;
 #[path = "scan_fit_face.rs"]
 mod fit_face;
 
+#[path = "scan_fit_features.rs"]
+pub mod fit_features;
+
 #[path = "scan_flatten.rs"]
 pub mod flatten;
+
+#[path = "scan_form.rs"]
+mod form;
 
 #[path = "scan_free_form.rs"]
 pub mod free_form;

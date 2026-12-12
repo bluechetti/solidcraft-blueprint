@@ -15,8 +15,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_scan::Scan;
 use solidcraft_scan::curve::{self, Laid};
 use solidcraft_scan::selection::{Topology, View};
@@ -49,7 +49,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("select")
         .contract(&SELECT_CONTRACT)
         .output(output_schema_for::<ScanSelectResult>)
-        .params("body?: the scan (default: the one selected on, else the selected or only one); mode?: replace|add|remove (default replace); and one of: cloud?: a point cloud's name or id (select its points instead: one of brush, polygon (as below: the points it sees inside it, or all through it with through), region: {point, angle?, until?} (as below, the points joined to the one nearest point by their neighbours while the cloud faces within the angle of the way it faces there, or with crease while it turns less than the angle from one point to the next; the way a point faces is read from its twelve nearest), box: {min, max}, saved: name (a selection kept of the cloud), all, none, invert, grow, shrink (rings as wide as step, a length, default twice the cloud's point spacing; shrinking does not eat in from the cloud's edge); mode as below; fit_* with the same cloud and no point take them; a view, not drawn); brush: {points: [[x,y,z], …], radius: length} (the triangles within the radius of each place, reached across the scan from the one under it); polygon: {points: [[x,y,z], …] (its corners as the view draws them), direction: [x,y,z] (the way the view looks), eye?: [x,y,z] (a perspective view's), through?: bool (default false: only what is seen)}; region: {point, angle?: degrees (default 30), until?: facing|crease} (facing, the default: grown while the scan faces within the angle of the way it faces there, a face up to where its rounds turn away; crease: grown while it turns less than the angle from one triangle to the next, up to its creases, a whole hole wall or a fillet with the faces it runs into); shape: n | {point, like?: bool} (a shape Find All found; with like, every shape like it: cylinders and spheres of its radius, cones of its half angle, tori of its radii, planes facing its way); saved: name (a kept selection); triangles: [n, …]; all: true; none: true; invert: true; grow: rings; shrink: rings; unexplained: solid | {body: solid, piece?: n (default 0, the largest), grow?: rings} (the part of the scan the solid built from it does not explain yet: its triangles farther from the solid than five times the scan's tolerance, at least 0.5 mm, in pieces of 50 triangles or more; one piece selected, nothing when the solid explains the whole scan; read it with scan.reconstruct_selection to build what is missing). A view of the scan, not an undo step → body, triangles, area, of, changed, pieces? [{piece, triangles, area, side: missing|extra, deepest, point}], limit?"),
+        .params("body?: the scan (default: the one selected on, else the selected or only one); mode?: replace|add|remove (default replace); and one of: cloud?: a point cloud's name or id (select its points instead: one of brush, polygon (as below: the points it sees inside it, or all through it with through), region: {point, angle?, until?} (as below, the points joined to the one nearest point by their neighbours while the cloud faces within the angle of the way it faces there, or with crease while it turns less than the angle from one point to the next; the way a point faces is read from its twelve nearest), box: {min, max}, saved: name (a selection kept of the cloud), all, none, invert, grow, shrink (rings as wide as step, a length, default twice the cloud's point spacing; shrinking does not eat in from the cloud's edge); mode as below; fit_* with the same cloud and no point take them; a view, not drawn); brush: {points: [[x,y,z], …], radius: length} (the triangles within the radius of each place, reached across the scan from the one under it); polygon: {points: [[x,y,z], …] (its corners as the view draws them), direction: [x,y,z] (the way the view looks), eye?: [x,y,z] (a perspective view's), through?: bool (default false: only what is seen)}; region: {point, angle?: degrees (default 30), until?: facing|crease} (facing, the default: grown while the scan faces within the angle of the way it faces there, a face up to where its rounds turn away; crease: grown while it turns less than the angle from one triangle to the next, up to its creases, a whole hole wall or a fillet with the faces it runs into); shape: n | {point, like?: bool} (a shape Find All found; with like, every shape like it: cylinders and spheres of its radius, cones of its half angle, tori of its radii, planes facing its way); saved: name (a kept selection); triangles: [n, …]; all: true; none: true; invert: true; grow: rings; shrink: rings; unexplained: solid | {body: solid, piece?: n (default 0, the largest), grow?: rings} (the part of the scan the solid built from it does not explain yet: its triangles farther from the solid than five times the scan's tolerance (at least 0.5 mm), and those beyond the tolerance on one side over a patch a feature wide (five of the scan's triangles' edges; noise and the round of a sharp edge are narrower), in pieces of 50 triangles or more; one piece selected, nothing when the solid explains the whole scan; read it with scan.reconstruct_selection to build what is missing). A view of the scan, not an undo step → body, triangles, area, of, changed, pieces? [{piece, triangles, area, side: missing|extra, deepest, point}], limit?"),
     CommandSpec::new("scan.select_inside_curve", "Select Inside Curve", crate::checked!("scan.select_inside_curve", select_inside))
         .icon("boundary_fill")
         .contract(&INSIDE_CONTRACT)
@@ -158,6 +158,37 @@ fn mesh_key(positions: &[Vec3], triangles: &[[u32; 3]]) -> u64 {
 /// scan, and each built its own).
 #[allow(clippy::type_complexity)]
 static TREE: Mutex<Option<([usize; 4], Arc<solidcraft_geom::compare::TriangleTree>)>> = Mutex::new(None);
+
+/// The last scan's open rim, kept while its mesh is alive and the same.
+#[allow(clippy::type_complexity)]
+static RIM: Mutex<Option<(std::sync::Weak<solidcraft_geom::Mesh>, Arc<solidcraft_scan::deviation::Rim>)>> = Mutex::new(None);
+
+/// The open rim of a scan's `mesh` (as its body keeps it), read once while the mesh is the same.
+pub fn scan_rim(mesh: &Arc<solidcraft_geom::Mesh>) -> Arc<solidcraft_scan::deviation::Rim> {
+    if let Ok(cache) = RIM.lock()
+        && let Some((_, rim)) = cache.as_ref().filter(|(of, _)| of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, mesh)))
+    {
+        return rim.clone();
+    }
+    let read = Arc::new(solidcraft_scan::deviation::Rim::of_mesh(mesh));
+    if let Ok(mut cache) = RIM.lock() {
+        *cache = Some((Arc::downgrade(mesh), read.clone()));
+    }
+    read
+}
+
+/// A model's surface (`places`) measured to the scan `mesh`: [`solidcraft_scan::deviation::borne_out`]
+/// against its tree and its open rim, however it is asked (Deviation, the verdict, the step gate).
+pub fn borne_out(
+    mesh: &Arc<solidcraft_geom::Mesh>,
+    places: &[(Vec3, f64)],
+    tolerance: f64,
+    limit: f64,
+    reach: f64,
+) -> solidcraft_scan::deviation::Borne {
+    let (tree, rim) = (scan_tree(mesh), scan_rim(mesh));
+    solidcraft_scan::deviation::borne_out(places, solidcraft_scan::deviation::Against::of(mesh, &tree, &rim), tolerance, limit, reach)
+}
 
 /// The triangle tree over a scan's `mesh` (as its body keeps it), built once while the mesh is
 /// the same, reading its corners from the mesh rather than a copy of its own.
@@ -445,8 +476,9 @@ pub(super) fn select(s: &mut Session, p: &Value) -> Result<Value> {
 /// sharp edge's rounding or a stray speck, too little for Reconstruct to read.
 const LEAST_PIECE: usize = 50;
 
-/// The triangles of `scan` the solid `v` names does not explain (their middles farther from it
-/// than [`super::step_fit::limit`]), in pieces largest first; the piece asked for (the largest
+/// The triangles of `scan` the solid `v` names does not explain (as the scan's budget reads their
+/// middles' distances from it: [`solidcraft_scan::budget::Budget::unexplained`]), in pieces
+/// largest first; the piece asked for (the largest
 /// by default), grown by the rings asked for, is what is selected. Nothing is selected when the
 /// solid explains the whole scan.
 fn unexplained(s: &Session, scan: &str, v: &Value, topology: &Topology, cmd: &str) -> Result<(Vec<bool>, Vec<ScanUnexplainedPiece>, f64)> {
@@ -468,8 +500,8 @@ fn unexplained(s: &Session, scan: &str, v: &Value, topology: &Topology, cmd: &st
     if solid == scan {
         return Err(bad(cmd, "`unexplained` names the solid built from the scan, not the scan itself"));
     }
-    let tolerance = super::tolerance::of(s, scan);
-    let limit = super::step_fit::limit(tolerance);
+    let budget = super::tolerance::budget(s, scan);
+    let (tolerance, limit) = (budget.tolerance, budget.explained());
     let surface = {
         let state = s.model.state();
         let model = state.body(&solid).ok_or_else(|| bad(cmd, format!("there is no body `{solid}`")))?;
@@ -478,13 +510,13 @@ fn unexplained(s: &Session, scan: &str, v: &Value, topology: &Topology, cmd: &st
         }
         model
             .body
-            .mesh(&solidcraft_kernel::MeshTolerance::chord(tolerance / 4.0))
+            .mesh(&solidcraft_kernel::MeshTolerance::chord(budget.chord()))
             .map_err(|e| bad(cmd, format!("`{solid}` cannot be measured against the scan: {e}")))?
     };
     let count = topology.triangle_count();
     let middles: Vec<Vec3> = (0..count).map(|t| topology.middle(t)).collect();
     let distances = solidcraft_scan::deviation::measure(&middles, &surface, tolerance, f64::INFINITY).values;
-    let off: Vec<bool> = distances.iter().map(|d| !(f64::from(d.abs()) <= limit)).collect();
+    let off = budget.unexplained(topology, &distances);
     let pieces: Vec<Vec<usize>> = topology.pieces(&off).into_iter().filter(|p| p.len() >= LEAST_PIECE).collect();
     let described = pieces
         .iter()
@@ -601,6 +633,60 @@ pub(super) fn keep(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let reply = ScanKeepSelectionResult { name, body: k.scan.clone(), triangles, points: None, replaced, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// The scans that have kept selections, each with its mesh as it is now: read before a command
+/// runs, so [`carry_kept`] can lay the selections on what the command leaves.
+pub(crate) fn kept_scans(s: &Session) -> Vec<(String, std::sync::Arc<solidcraft_geom::Mesh>)> {
+    let state = s.model.state();
+    let mut out: Vec<(String, std::sync::Arc<solidcraft_geom::Mesh>)> = Vec::new();
+    for k in &s.doc.scan_selections {
+        if out.iter().any(|(name, _)| *name == k.body) {
+            continue;
+        }
+        if let Some(mesh) = state.body(&k.body).and_then(|b| b.body.kept_mesh()) {
+            out.push((k.body.clone(), mesh));
+        }
+    }
+    out
+}
+
+/// A kept selection stays on the part of the scan it was kept of when a command changes the
+/// scan's triangles (a clean-up, a reduction, a remesh, part of it deleted, a clean step edited
+/// or taken away in the timeline): each selection of a scan in `before` (as [`kept_scans`] read
+/// it) that fitted the scan then is laid on the scan as it is now
+/// ([`solidcraft_scan::selection::carried`]), in the command's own undo step. One that can't be
+/// (the scan is gone, nothing of the selection is left, too many runs to keep) stays as it was,
+/// and what reads it says it no longer fits.
+pub(crate) fn carry_kept(s: &mut Session, before: &[(String, std::sync::Arc<solidcraft_geom::Mesh>)]) {
+    let mut carried: Vec<(usize, solidcraft_doc::scan_selection::ScanSelection)> = Vec::new();
+    {
+        let state = s.model.state();
+        for (body, was) in before {
+            let Some(now) = state.body(body).and_then(|b| b.body.kept_mesh()) else { continue };
+            // The same triangles (the scan untouched, moved or scaled): the numbers still mean them.
+            if std::sync::Arc::ptr_eq(was, &now) || was.triangles == now.triangles {
+                continue;
+            }
+            let (old, new) = (solidcraft_scan::Scan::new(&was.positions, &was.triangles), solidcraft_scan::Scan::new(&now.positions, &now.triangles));
+            for (i, k) in s.doc.scan_selections.iter().enumerate().filter(|(_, k)| k.body == *body && k.of() == was.triangles.len()) {
+                let Some(flags) = solidcraft_scan::selection::carried(&old, &k.flags(), &new) else { continue };
+                let kept = solidcraft_doc::scan_selection::ScanSelection::from_flags(&k.name, body, &flags);
+                if kept.count() > 0 && kept.runs.len() <= solidcraft_doc::scan_selection::MAX_RUNS {
+                    carried.push((i, kept));
+                }
+            }
+        }
+    }
+    if carried.is_empty() {
+        return;
+    }
+    let doc = s.doc_mut();
+    for (i, kept) in carried {
+        if let Some(slot) = doc.scan_selections.get_mut(i) {
+            *slot = kept;
+        }
+    }
 }
 
 pub(super) fn delete(s: &mut Session, p: &Value) -> Result<Value> {

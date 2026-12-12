@@ -8,6 +8,7 @@
 //! even steps along it cut the scan, each section drawn the same way in a sketch of its own on its
 //! plane, in order along the curve, ready to loft.
 
+use cad_geom::det::DetMath as _;
 use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 use solidcraft_scan::Scan;
@@ -70,16 +71,19 @@ pub fn noise_tolerance(runs: &[solidcraft_scan::section::Run]) -> f64 {
     let Some(first) = points.next() else { return TOLERANCE };
     let (lo, hi) =
         points.fold(((first.x, first.y), (first.x, first.y)), |(lo, hi), p| ((lo.0.min(p.x), lo.1.min(p.y)), (hi.0.max(p.x), hi.1.max(p.y))));
-    let size = (hi.0 - lo.0).hypot(hi.1 - lo.1);
+    let size = (hi.0 - lo.0).det_hypot(hi.1 - lo.1);
     cut_noise(runs).map_or(TOLERANCE, |noise| (NOISE_TIMES * noise).min(MOST_SHARE * size).max(TOLERANCE))
 }
 
 /// The tolerance a cut of `scan` is fitted at when the call gives none: the scan's own tolerance
-/// when one is set for it (`scan.tolerance`, the accuracy the user asked for), never finer than
-/// the cut's noise ([`noise_tolerance`]), else that. A fused scan is smooth to the touch but wavy
-/// at its accuracy: fitted at its noise, a straight side came out as a dozen arcs.
+/// (`scan.tolerance`: the one kept for it, else the one read off its noise, as Scan Section and
+/// every other Scan tool use it), never finer than the cut's noise ([`noise_tolerance`]). A fused
+/// scan is smooth to the touch but wavy at its accuracy: fitted at its noise, a straight side
+/// came out as a dozen arcs. Unset, it was the cut's noise alone: on a plate with 0.3 mm of
+/// noise, 185 lines and 104 arcs where Scan Section, at the scan's 0.88, read 4 lines and 2
+/// circles (RE-UX research 2026-12-10).
 fn cut_tolerance(s: &Session, scan: &str, noise: f64) -> f64 {
-    if super::tolerance::is_set(s, scan) { super::tolerance::of(s, scan).max(noise) } else { noise }
+    super::tolerance::of(s, scan).max(noise)
 }
 
 /// The tolerance `p` asks for (`tolerance`), `None` when it leaves it to the cut.
@@ -99,11 +103,11 @@ const OUTLINE_SHARE: f64 = 0.002;
 const OUTLINE_SAMPLE: usize = 50_000;
 
 /// A fitted outline as a ring of points, each arc as sixteen chords.
-fn ring_of(outline: &Outline) -> Vec<solidcore_record::Vec2> {
-    use solidcore_record::Vec2;
+fn ring_of(outline: &Outline) -> Vec<cad_values::Vec2> {
+    use cad_values::Vec2;
     match outline {
         Outline::Circle { center, radius } => {
-            (0..64).map(|k| std::f64::consts::TAU * f64::from(k) / 64.0).map(|a| *center + Vec2::new(a.cos(), a.sin()) * *radius).collect()
+            (0..64).map(|k| std::f64::consts::TAU * f64::from(k) / 64.0).map(|a| *center + Vec2::new(a.det_cos(), a.det_sin()) * *radius).collect()
         }
         Outline::Chain(pieces) => pieces
             .iter()
@@ -111,7 +115,7 @@ fn ring_of(outline: &Outline) -> Vec<solidcore_record::Vec2> {
                 Piece::Line { from, .. } => vec![from],
                 Piece::Arc { center, from, to, ccw, .. } => {
                     let (u, v) = (from - center, to - center);
-                    let mut turn = u.cross(v).atan2(u.dot(v));
+                    let mut turn = u.cross(v).det_atan2(u.dot(v));
                     if ccw && turn <= 0.0 {
                         turn += std::f64::consts::TAU;
                     } else if !ccw && turn >= 0.0 {
@@ -120,7 +124,7 @@ fn ring_of(outline: &Outline) -> Vec<solidcore_record::Vec2> {
                     (0..16)
                         .map(|k| {
                             let a = turn * f64::from(k) / 16.0;
-                            center + Vec2::new(u.x * a.cos() - u.y * a.sin(), u.x * a.sin() + u.y * a.cos())
+                            center + Vec2::new(u.x * a.det_cos() - u.y * a.det_sin(), u.x * a.det_sin() + u.y * a.det_cos())
                         })
                         .collect()
                 }
@@ -136,7 +140,7 @@ fn ring_of(outline: &Outline) -> Vec<solidcore_record::Vec2> {
 /// straight.
 fn held_to_axis(outline: &mut Outline, reach: f64) {
     let Outline::Chain(pieces) = outline else { return };
-    let onto = |p: &mut solidcore_record::Vec2| {
+    let onto = |p: &mut cad_values::Vec2| {
         if p.y <= reach {
             p.y = 0.0;
         }
@@ -152,7 +156,7 @@ fn held_to_axis(outline: &mut Outline, reach: f64) {
     for piece in pieces.iter_mut() {
         let Piece::Arc { center, from, to, ccw, .. } = *piece else { continue };
         let (u, v) = (from - center, to - center);
-        let mut turn = u.cross(v).atan2(u.dot(v));
+        let mut turn = u.cross(v).det_atan2(u.dot(v));
         if ccw && turn <= 0.0 {
             turn += std::f64::consts::TAU;
         } else if !ccw && turn >= 0.0 {
@@ -160,7 +164,7 @@ fn held_to_axis(outline: &mut Outline, reach: f64) {
         }
         let dips = (1..16).any(|k| {
             let a = turn * f64::from(k) / 16.0;
-            center.y + u.x * a.sin() + u.y * a.cos() < -1e-9
+            center.y + u.x * a.det_sin() + u.y * a.det_cos() < -1e-9
         });
         if dips {
             *piece = Piece::Line { from, to };
@@ -180,12 +184,23 @@ pub const SECTIONS: usize = 8;
 /// How near the curve a cut must come to be kept, as a share of the scan's size.
 const ALONG_REACH: f64 = 0.1;
 
+/// A turned part's half profile is fitted again to the part within this many of the cut's
+/// tolerances of it. The cut is fitted at half the scan's tolerance, and a profile read off a few
+/// cuts stands up to three of the scan's from where the whole part puts it (a car rim's barrel:
+/// its rounds 0.7 mm off at 0.2).
+const REFIT_REACH: f64 = 6.0;
+
 /// Joins whose directions differ by less than this are held tangent.
 const SMOOTH: f64 = 3.0 * std::f64::consts::PI / 180.0;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Result<Value> {
     super::super::find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?.run_nested(s, &p)
 }
+
+/// How far the end of a sketch's longest line may move for the line to be held level or upright,
+/// where no rounding distance is given (mm), and the least angle that is held (degrees).
+const LEVEL_MOVE: f64 = 0.02;
+const LEVEL_LEAST: f64 = 0.001;
 
 /// How [`finish_dimensioned`] left the sketch.
 #[derive(Debug, Default)]
@@ -208,10 +223,34 @@ pub(super) fn finish_dimensioned(s: &mut Session, dimensions: bool, round: Optio
         run(s, "sketch.finish", json!({}))?;
         return Ok(Finished::default());
     }
-    let asked = match round {
+    let mut asked = match round {
         Some(reach) => json!({"round": reach}),
         None => json!({}),
     };
+    // A line is held level or upright only where that moves its ends no farther than a size is
+    // rounded: AutoConstrain holds any line within 1° of level, whatever its length, and a wheel
+    // barrel's 0.7° cone 24 mm long was drawn a cylinder, the 100 mm cone joined to it 0.2 to
+    // 0.3 mm inside the scan all the way up (2026-12-07: the barrel's skin 71 % within 0.2 mm
+    // there, where the scan is round to 100 %).
+    let longest = super::super::sketch_store::active(s).and_then(|id| {
+        let mut longest = 0.0f64;
+        super::super::sketch_store::update(s, id, |_, _, sk| {
+            for curve in &sk.curves {
+                if let solidcraft_sketch::CurveKind::Line { a, b } = curve.kind
+                    && let (Some(from), Some(to)) = (sk.point(a), sk.point(b))
+                {
+                    longest = longest.max(from.dist(to));
+                }
+            }
+            Ok(())
+        })
+        .ok()?;
+        (longest > 0.0).then_some(longest)
+    });
+    if let Some(longest) = longest {
+        let level = (round.unwrap_or(LEVEL_MOVE) / longest).det_atan().to_degrees().clamp(LEVEL_LEAST, 1.0);
+        asked["angle_tolerance"] = json!(level);
+    }
     let why = match run(s, "sketch.finish_auto_constrain", asked) {
         Ok(reply) => return Ok(Finished { dof: reply.get("dof").and_then(Value::as_u64).and_then(|d| usize::try_from(d).ok()), warning: None }),
         Err(e) => e.to_string(),
@@ -279,7 +318,7 @@ fn add_chain(sk: &mut Sketch, pieces: &[Piece], closed: bool, added: &mut Added)
         let (here, there) = (&pieces[k], &pieces[next]);
         let arcy = matches!(here, Piece::Arc { .. }) || matches!(there, Piece::Arc { .. });
         if let (true, Some(u), Some(v)) = (arcy, here.direction(true), there.direction(false))
-            && u.dot(v).clamp(-1.0, 1.0).acos() < SMOOTH
+            && u.dot(v).clamp(-1.0, 1.0).det_acos() < SMOOTH
             && sk.add_constraint(ConstraintKind::Tangent { a: curves[k], b: curves[next] }, None).is_ok()
         {
             added.tangents += 1;
@@ -363,7 +402,7 @@ fn unfold(sk: &mut Sketch, from: usize) -> usize {
 /// what lies inside those (a pump's impeller, seen through its opening), loops apart from it (its
 /// bosses) and runs that do not close are left out (2026-11-29: a pump's adaptor plate came out
 /// with its impeller as a solid disc in the opening and five stray bodies).
-pub(super) fn kept_loops(runs: Vec<solidcraft_scan::section::Run>, picks: Option<&[solidcore_record::Vec2]>) -> Vec<solidcraft_scan::section::Run> {
+pub(super) fn kept_loops(runs: Vec<solidcraft_scan::section::Run>, picks: Option<&[cad_values::Vec2]>) -> Vec<solidcraft_scan::section::Run> {
     use solidcraft_scan::profile::{area, contains};
     // The closed runs, by their place in `runs`, with their areas.
     let closed: Vec<(usize, f64)> =
@@ -444,9 +483,9 @@ fn half_plane(s: &Session, p: &Value, cmd: &str) -> Result<Option<(Value, f64)>>
         None => 0.0,
     };
     // Square to the axis and as level as that allows; for an upright axis, along the world's X.
-    let level = solidcore_record::Vec3::Z.cross(along).normalized().unwrap_or(solidcore_record::Vec3::X);
-    let across = level * angle.cos() + along.cross(level) * angle.sin();
-    let at = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+    let level = cad_values::Vec3::Z.cross(along).normalized().unwrap_or(cad_values::Vec3::X);
+    let across = level * angle.det_cos() + along.cross(level) * angle.det_sin();
+    let at = |v: cad_values::Vec3| [v.x, v.y, v.z];
     Ok(Some((json!({"origin": at(origin), "x_dir": at(along), "y_dir": at(across)}), side)))
 }
 
@@ -517,8 +556,66 @@ pub(super) fn section_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         (runs, None)
     };
     let tolerance = outline_tolerance.unwrap_or_else(|| asked.unwrap_or_else(|| cut_tolerance(s, &scan, noise_tolerance(&runs))));
+    // A wheel's half profile spliced: the cut through the spoke up to the barrel, the barrel from
+    // the cuts between the spokes.
+    let between: Option<Vec<f64>> = match p.get("between").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(
+            v.as_array()
+                .and_then(|a| a.iter().map(|t| t.as_f64().filter(|t| t.is_finite() && t.abs() <= 360.0)).collect::<Option<Vec<f64>>>())
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| bad(cmd, "`between` is a list of angles in degrees, each at most 360"))?,
+        ),
+    };
+    if between.is_some() && half.is_none() {
+        return Err(bad(cmd, "`between` goes with `axis` (a spoked wheel's half profile)"));
+    }
+    if between.is_none() && ["part", "within"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null())) {
+        return Err(bad(cmd, "`part` and `within` go with `between` (a part of a spoked wheel's spliced half profile)"));
+    }
+    let spliced = match (&between, &half) {
+        (Some(between), Some((_, side))) => {
+            let state = s.model.state();
+            let plane = state.sketch(sketch).map(|ss| ss.plane).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
+            let angle = p.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
+            let turns: Vec<f64> = between.iter().map(|b| (b - angle).to_radians()).collect();
+            let plane = cad_values::Plane { origin: plane.origin, x: plane.x, y: plane.y * *side };
+            // The whole spliced profile, or one part of it: a wheel whose spokes are lofted is
+            // turned as its hub and its barrel apart.
+            let part = match crate::params::str_(p, "part").map(str::trim) {
+                None | Some("whole") => None,
+                Some("hub") => {
+                    let within = p.get("within").and_then(Value::as_f64).filter(|w| w.is_finite() && *w > 0.0);
+                    Some(Some(within.ok_or_else(|| bad(cmd, "`part: hub` needs `within`: how far from the axis the hub is kept, in mm"))?))
+                }
+                Some("barrel") => Some(None),
+                Some(_) => return Err(bad(cmd, "`part` is whole, hub or barrel")),
+            };
+            let ring = super::with_shown(s, &scan, |p, t| {
+                let splice = solidcraft_scan::wheel::splice(&Scan::new(p, t), &plane, &turns, tolerance)?;
+                match part {
+                    None => splice.whole(),
+                    Some(Some(within)) => splice.hub(within),
+                    Some(None) => splice.barrel(),
+                }
+            })
+            .unwrap_or(Err("the body is not a scan"));
+            let points = match ring {
+                Ok(points) => points,
+                Err(why) => {
+                    if made {
+                        run(s, "sketch.cancel", json!({}))?;
+                    }
+                    return Err(bad(cmd, format!("the half profile could not be spliced: {why}")));
+                }
+            };
+            Some(solidcraft_scan::section::Run { triangles: vec![0; points.len()], points, closed: true })
+        }
+        _ => None,
+    };
     // About an axis: one side of the cut, closed along the axis where it comes down to it.
     let (runs, sides) = match &half {
+        Some(_) if spliced.is_some() => (spliced.into_iter().collect(), Some((1, 0))),
         Some((_, side)) => {
             let kept = solidcraft_scan::section::half(&runs, *side, 2.0 * tolerance);
             let (closed, open) = (kept.iter().filter(|k| k.1).count(), kept.iter().filter(|k| !k.1).count());
@@ -533,7 +630,7 @@ pub(super) fn section_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         None => (runs, None),
         Some(v) if v.as_str() == Some("all") => (runs, None),
         Some(v) => {
-            let picks: Option<Vec<solidcore_record::Vec2>> = if v.as_str() == Some("main") {
+            let picks: Option<Vec<cad_values::Vec2>> = if v.as_str() == Some("main") {
                 None
             } else {
                 let state = s.model.state();
@@ -548,7 +645,7 @@ pub(super) fn section_sketch(s: &mut Session, p: &Value) -> Result<Value> {
                         .into_iter()
                         .map(|q| {
                             let d = q - plane.origin;
-                            solidcore_record::Vec2::new(d.dot(plane.x), d.dot(plane.y))
+                            cad_values::Vec2::new(d.dot(plane.x), d.dot(plane.y))
                         })
                         .collect(),
                 )
@@ -560,6 +657,36 @@ pub(super) fn section_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let mut outlines = fitted(&runs, tolerance);
+    // A turned part's half profile, read off a cut or two, fitted again to the whole part folded
+    // about its axis: kept where it holds more of the part ([`solidcraft_scan::turned_fit`]).
+    let mut refits: Vec<String> = Vec::new();
+    if let Some((_, side)) = &half {
+        let plane = s.model.state().sketch(sketch).map(|ss| ss.plane);
+        if let Some(plane) = plane {
+            for (outline, closed) in &mut outlines {
+                let again = super::with_shown(s, &scan, |p, t| {
+                    solidcraft_scan::turned_fit::refit_said(
+                        &Scan::new(p, t),
+                        plane.origin,
+                        plane.x,
+                        *side,
+                        outline,
+                        *closed,
+                        tolerance,
+                        REFIT_REACH * tolerance,
+                    )
+                });
+                match again {
+                    Some(Ok((fitted, said))) => {
+                        *outline = fitted;
+                        refits.push(said);
+                    }
+                    Some(Err(why)) => refits.push(format!("as cut ({why})")),
+                    None => {}
+                }
+            }
+        }
+    }
     if half.is_some() {
         for (outline, _) in &mut outlines {
             held_to_axis(outline, tolerance);
@@ -582,16 +709,16 @@ pub(super) fn section_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         .then(|| {
             let state = s.model.state();
             let plane = state.sketch(sketch).map(|ss| ss.plane)?;
-            let rings: Vec<Vec<solidcore_record::Vec2>> = outlines.iter().map(|(o, _)| ring_of(o)).collect();
+            let rings: Vec<Vec<cad_values::Vec2>> = outlines.iter().map(|(o, _)| ring_of(o)).collect();
             let outer = rings.first()?;
             super::with_shown(s, &scan, |p, _| {
                 let step = (p.len() / OUTLINE_SAMPLE).max(1);
-                let flat: Vec<solidcore_record::Vec2> = p
+                let flat: Vec<cad_values::Vec2> = p
                     .iter()
                     .step_by(step)
                     .map(|q| {
                         let d = *q - plane.origin;
-                        solidcore_record::Vec2::new(d.dot(plane.x), d.dot(plane.y))
+                        cad_values::Vec2::new(d.dot(plane.x), d.dot(plane.y))
                     })
                     // A scrap beside the part has an outline of its own: its points are in that one.
                     .filter(|q| !rings.iter().skip(1).any(|r| solidcraft_scan::profile::area(r) > 0.0 && solidcraft_scan::profile::contains(r, *q)))
@@ -609,7 +736,7 @@ pub(super) fn section_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(e);
     }
     // Sizes within a quarter of the cut's tolerance of a round size are read as designed, as
-    // Hole It reads a hole's.
+    // Hole from Scan reads a hole's.
     let finished = finish(s, solidcraft_scan::hole_form::SNAP_SHARE * tolerance)?;
     let reply = ScanSectionResult {
         body: scan,
@@ -626,6 +753,7 @@ pub(super) fn section_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         closed_on_axis: sides.map(|(closed, _)| closed),
         left_open: sides.map(|(_, open)| open),
         left_out,
+        refit: refits,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
@@ -634,7 +762,7 @@ pub(super) fn section_sketch(s: &mut Session, p: &Value) -> Result<Value> {
 /// The curve Sections Along Curve follows: the 3D sketch (`sketch`, by id or name; default the
 /// design's last `Scan Curves`), the curves (`curves`; default its last), and their points end to
 /// end, each turned round to run on from the one before.
-pub fn along_path(s: &Session, sketch: Option<&Value>, curves: &[String], cmd: &str) -> Result<(u64, Vec<String>, Vec<solidcore_record::Vec3>)> {
+pub fn along_path(s: &Session, sketch: Option<&Value>, curves: &[String], cmd: &str) -> Result<(u64, Vec<String>, Vec<cad_values::Vec3>)> {
     let sketch = match sketch.filter(|v| !v.is_null()) {
         Some(v) => super::super::features::sketch_id(s, Some(v), cmd, "sketch")?,
         None => s
@@ -657,7 +785,7 @@ pub fn along_path(s: &Session, sketch: Option<&Value>, curves: &[String], cmd: &
     if curves.len() > 1000 {
         return Err(bad(cmd, "`curves` lists at most 1000 curves"));
     }
-    let mut path: Vec<solidcore_record::Vec3> = Vec::new();
+    let mut path: Vec<cad_values::Vec3> = Vec::new();
     for id in &curves {
         let wire = wires.iter().find(|w| w.id == *id).ok_or_else(|| bad(cmd, format!("no 3D curve `{id}` in the sketch")))?;
         let mut pts = wire.pts.clone();
@@ -676,7 +804,7 @@ pub fn along_path(s: &Session, sketch: Option<&Value>, curves: &[String], cmd: &
 }
 
 /// The sections of the scan `body` along `path`, as Sections Along Curve cuts them.
-pub fn along_cut(s: &Session, body: &str, path: &[solidcore_record::Vec3], count: usize, every: bool, cmd: &str) -> Result<Vec<Along>> {
+pub fn along_cut(s: &Session, body: &str, path: &[cad_values::Vec3], count: usize, every: bool, cmd: &str) -> Result<Vec<Along>> {
     super::with_shown(s, body, |p, t| {
         let scan = Scan::new(p, t);
         solidcraft_scan::section::along(&scan, path, count, every, ALONG_REACH * scan.extent())
@@ -694,7 +822,7 @@ pub fn along_preview(
     count: usize,
     every: bool,
     tolerance: Option<f64>,
-) -> Result<(String, Vec<solidcore_record::Vec3>, Vec<(Along, Vec<Outline>)>, f64)> {
+) -> Result<(String, Vec<cad_values::Vec3>, Vec<(Along, Vec<Outline>)>, f64)> {
     let cmd = "scan.sections_along_curve";
     let scan = mesh_name(s, &json!({ "body": body }), cmd)?;
     let (_, _, path) = along_path(s, sketch.map(|id| json!(id)).as_ref(), curves, cmd)?;
@@ -733,7 +861,7 @@ pub(super) fn sections_along_curve(s: &mut Session, p: &Value) -> Result<Value> 
     let length_along: f64 = path.windows(2).map(|w| w[0].dist(w[1])).sum();
     let sections = along_cut(s, &scan, &path, count, every, cmd)?;
     let tolerance = asked.unwrap_or_else(|| cut_tolerance(s, &scan, along_tolerance(&sections)));
-    let planned: Vec<(solidcore_record::Plane, Vec<(Outline, bool)>)> =
+    let planned: Vec<(cad_values::Plane, Vec<(Outline, bool)>)> =
         sections.iter().map(|a| (a.station.plane, fitted(&a.runs, tolerance))).filter(|(_, o)| !o.is_empty()).collect();
     if planned.is_empty() {
         return Err(bad(cmd, "no plane square to the curve cuts the scan near it: put the curve on the scan, or through the middle of the part"));
@@ -752,7 +880,7 @@ pub(super) fn sections_along_curve(s: &mut Session, p: &Value) -> Result<Value> 
     }
     let mut added = Added::default();
     let mut sketches = Vec::with_capacity(planned.len());
-    let at = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+    let at = |v: cad_values::Vec3| [v.x, v.y, v.z];
     for ((plane, outlines), name) in planned.iter().zip(&names) {
         let create = json!({"plane": {"origin": at(plane.origin), "x_dir": at(plane.x), "y_dir": at(plane.y)}, "name": name});
         let made = super::new_sketch(s, create)?;
@@ -785,8 +913,8 @@ pub(super) fn sections_along_curve(s: &mut Session, p: &Value) -> Result<Value> 
 
 /// The plane `sketch.create` makes for "XY", "XZ" or "YZ" moved `offset` along its normal (XY:
 /// x, y along +X, +Y; XZ: +X, −Z; YZ: +Y, +Z), for a dialog to preview the cut on.
-pub fn standard_plane(name: &str, offset: f64) -> Option<solidcore_record::Plane> {
-    use solidcore_record::{Plane, Vec3};
+pub fn standard_plane(name: &str, offset: f64) -> Option<cad_values::Plane> {
+    use cad_values::{Plane, Vec3};
     let plane = match name {
         "XY" => Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y },
         "XZ" => Plane { origin: Vec3::ZERO, x: Vec3::X, y: -Vec3::Z },
@@ -801,9 +929,9 @@ pub fn standard_plane(name: &str, offset: f64) -> Option<solidcore_record::Plane
 pub fn preview(
     s: &Session,
     body: Option<&str>,
-    plane: solidcore_record::Plane,
+    plane: cad_values::Plane,
     tolerance: Option<f64>,
-) -> Result<(String, solidcore_record::Plane, Vec<Outline>, f64)> {
+) -> Result<(String, cad_values::Plane, Vec<Outline>, f64)> {
     let cmd = "scan.section_sketch";
     let scan = mesh_name(s, &json!({ "body": body }), cmd)?;
     let state = s.model.state();

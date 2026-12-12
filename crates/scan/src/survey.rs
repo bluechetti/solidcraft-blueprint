@@ -158,7 +158,7 @@ pub fn noise(scan: &Scan) -> Option<f64> {
 }
 
 /// The scan's size along its own directions, longest first: the box round a sample of its points
-/// laid along them as Quick Align lays it; the design's box when it has no such directions.
+/// laid along them as Align to Own Axes lays it; the design's box when it has no such directions.
 fn own_size(scan: &Scan, low: Vec3, high: Vec3) -> [f64; 3] {
     let boxed = |lo: Vec3, hi: Vec3| {
         let d = hi - lo;
@@ -258,6 +258,7 @@ pub(crate) fn piece_of(scan: &Scan, list: &[usize]) -> (Vec<Vec3>, Vec<[u32; 3]>
 mod tests {
     use super::*;
     use crate::test_meshes::fine_cuboid;
+    use cad_geom::det::DetMath as _;
 
     /// A clean closed box: its sizes and area as built, no holes, one piece, no noise to smooth,
     /// most of it flat.
@@ -374,7 +375,7 @@ mod tests {
         for j in 0..=n {
             for i in 0..=n {
                 let (u, v) = (uniform().max(1e-12), uniform());
-                let gaussian = (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos();
+                let gaussian = (-2.0 * u.det_ln()).sqrt() * (std::f64::consts::TAU * v).det_cos();
                 let z = (sigma * gaussian / step).round() * step;
                 positions.push(Vec3::new(f64::from(i) * edge, f64::from(j) * edge, z));
             }

@@ -160,8 +160,9 @@ pub struct ScanRun {
     pub rounds: usize,
     /// Scan to CAD: the clean steps Survey names are run first.
     pub clean: bool,
-    /// Scan to CAD: a part its route builds badly is wrapped too, the one that holds less hidden.
-    pub second_try: bool,
+    /// Scan to CAD: the kind of model wanted. 0: the best of the two (the plan's kind when it
+    /// keeps one), 1: features to edit, 2: the closest copy (a wrap unless the features hold more).
+    pub want: usize,
     /// Roll onto Scan: the Flat Patterns the design keeps (sketch id and name), and the one chosen.
     pub patterns: Vec<(u64, String)>,
     pub pattern: usize,
@@ -199,7 +200,7 @@ impl ScanRun {
             discard: false,
             rounds: 6,
             clean: true,
-            second_try: true,
+            want: 0,
             patterns: Vec::new(),
             pattern: 0,
             area: crate::scan_area::Area::clean(),
@@ -434,7 +435,10 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut ScanRun, inputs: &[SelInp
         }
         "scan.to_cad" => {
             form_row(ui, tr("ui.scan_to_cad_clean"), |ui| check(ui, &mut k.clean));
-            form_row(ui, tr("ui.scan_to_cad_second_try"), |ui| check(ui, &mut k.second_try));
+            form_row(ui, tr("ui.scan_to_cad_want"), |ui| {
+                let kinds = [tr("ui.scan_to_cad_want_best"), tr("ui.scan_to_cad_want_editable"), tr("ui.scan_to_cad_want_exact")];
+                crate::dialogs::combo(ui, "scan_to_cad_want", &kinds, &mut k.want);
+            });
             form_row(ui, tr("ui.scan_run_rounds"), |ui| ui_kit::number_field(ui, &mut k.rounds, 0..=20, 0.2, ""));
             ui_kit::text(ui, tr("ui.scan_to_cad_hint"), ui_kit::Text::Hint("scan_to_cad_hint"));
         }
@@ -575,7 +579,7 @@ fn placed_on_copy(s: &solidcraft_engine::Session, id: &str, p: &Value, rgb: [u8;
     };
     let state = copy.model.state();
     // A scan as triangles; a surface or solid as its display mesh.
-    let meshes: Vec<(Vec<solidcore_record::Vec3>, Vec<[u32; 3]>)> = moved
+    let meshes: Vec<(Vec<cad_values::Vec3>, Vec<[u32; 3]>)> = moved
         .iter()
         .filter_map(|name| Some((name, state.body(name)?)))
         .map(|(name, b)| match b.body.is_mesh().then(|| solidcraft_engine::cmd::scan::shown_mesh(copy, name)).flatten() {
@@ -871,7 +875,14 @@ pub fn commands(app: &SolveApp, k: &ScanRun, inputs: &[SelInput]) -> Result<Vec<
             p
         }
         "scan.reconstruct_rest" => json!({"body": need(0, "ui.scan_run_pick_scan")?, "rounds": k.rounds}),
-        "scan.to_cad" => json!({"body": need(0, "ui.scan_run_pick_scan")?, "clean": k.clean, "rest": k.rounds, "second_try": k.second_try}),
+        "scan.to_cad" => {
+            let mut params = json!({"body": need(0, "ui.scan_run_pick_scan")?, "clean": k.clean, "rest": k.rounds});
+            // The best of the two is not sent: the engine then takes the plan's kind, when it keeps one.
+            if let Some(want) = [None, Some("editable"), Some("exact")].get(k.want).copied().flatten() {
+                params["want"] = json!(want);
+            }
+            params
+        }
         "scan.mesh_from_points" => json!({"trim": if k.sparse == 0 { 0.0 } else { 0.3 }}),
         "scan.combine" | "scan.align_all" => {
             let names = items(inputs, 0).body_names();
@@ -991,7 +1002,7 @@ mod tests {
         assert!(whole[0].1.get("point").is_none() && whole[0].1.get("area").is_none(), "the whole scan, as before: {}", whole[0].1);
         let bounds = crate::viewport::model_bounds(&h.app);
         let (lo, hi) = (bounds.min, bounds.max);
-        let top = solidcore_record::Vec3::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, hi.z);
+        let top = cad_values::Vec3::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, hi.z);
         if let Some(d) = h.app.dialog.as_mut() {
             d.inputs[1].items.push(solidcraft_engine::Sel::Face { body: body.clone(), index: 0, point: top });
             if let Kind::ScanRun(k) = &mut d.kind {
@@ -1160,7 +1171,7 @@ mod tests {
                 k.area.radius = 3.0;
             }
             // The middle of the box's top face.
-            let point = solidcore_record::Vec3::new(10.0, 5.0, 10.0);
+            let point = cad_values::Vec3::new(10.0, 5.0, 10.0);
             d.inputs[1].items.push(solidcraft_engine::Sel::Face { body: "part".into(), index: 0, point });
         }
         let (k, inputs) = opened(&h);

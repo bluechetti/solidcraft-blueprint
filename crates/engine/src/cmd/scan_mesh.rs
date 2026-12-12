@@ -4,8 +4,8 @@
 //! makes a scan again as one even surface, fusing other passes into it; `scan.denoise` smooths a
 //! scan's noise away, its sharp edges kept.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::scan_clean::{CleanStep, Report};
 use solidcraft_scan::register::{self, Settings};
 use solidcraft_scan::{Scan, denoise, poisson};
@@ -352,6 +352,7 @@ pub(super) fn mesh_from_points(s: &mut Session, p: &Value) -> Result<Value> {
         triangles: made.triangles.iter().flatten().copied().collect::<Vec<u32>>().into(),
         corner_normals: Default::default(),
         color: None,
+        fan_diagonals: Default::default(),
     };
     let kind = solidcraft_doc::FeatureKind::MeshImport { file: format!("{cloud} (mesh from points)"), meshes: vec![data] };
     let feature = super::super::features::add_feature(s, &json!({ "body_name": name, "name": "Mesh from Points" }), kind)?;

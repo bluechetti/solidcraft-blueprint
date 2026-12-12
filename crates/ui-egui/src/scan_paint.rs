@@ -14,10 +14,11 @@
 //! Only shaded views draw the scan's triangles this way; in wireframe the tools draw their
 //! colouring as before ([`on_scan`]).
 
+use cad_geom::det::DetMath as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_engine::geom::Mesh;
 use solidcraft_viewport_gpu::view::{InstancePaint, SharedTris, paint_colour};
 
@@ -317,7 +318,7 @@ impl Grid {
             .step_by(step)
             .filter_map(|t| {
                 let (a, b) = (at.get(t[0] as usize)?, at.get(t[1] as usize)?);
-                Some((0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt())
+                Some((0..3).map(|k| (a[k] - b[k]).det_powi(2)).sum::<f32>().sqrt())
             })
             .filter(|d| d.is_finite() && *d > 0.0)
             .collect();
@@ -350,7 +351,7 @@ impl Grid {
                     let Some(list) = self.cubes.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) else { continue };
                     for &i in list {
                         let Some(q) = at.get(i as usize) else { continue };
-                        let d = (0..3).map(|k| (q[k] - p[k]).powi(2)).sum::<f32>();
+                        let d = (0..3).map(|k| (q[k] - p[k]).det_powi(2)).sum::<f32>();
                         if best.is_none_or(|(e, _)| d < e) {
                             best = Some((d, i));
                         }
@@ -396,7 +397,7 @@ mod tests {
         at.push(Vec3::new(1000.0, 1000.0, 0.0));
         let mut triangles = triangles;
         triangles.push([121, 0, 1]);
-        let level = SharedTris::from_level(&solidcraft_engine::geom::simplify::Level { positions: at, triangles, error: 0.0 });
+        let level = SharedTris::from_level(&at, &triangles);
         let painted = strongest_on(&positions, &scale, &level).expect("painted");
         let nearest = 5 * 11 + 5;
         assert_eq!(painted[nearest], -0.9, "the spike at (21, 20) shows on the vertex at (20, 20)");
@@ -425,8 +426,7 @@ mod tests {
         at.push(Vec3::new(1000.0, 1000.0, 0.0));
         let mut coarse_triangles = coarse_triangles;
         coarse_triangles.push([121, 0, 1]);
-        let level =
-            SharedTris::from_level(&solidcraft_engine::geom::simplify::Level { positions: at.clone(), triangles: coarse_triangles, error: 0.0 });
+        let level = SharedTris::from_level(&at, &coarse_triangles);
         let on_level = nearest_on(&positions, &own, &level).expect("painted");
         for (v, p) in at.iter().enumerate().take(121) {
             assert_eq!(on_level[v], if p.x < 20.0 { left } else { right }, "level vertex {v} at {p:?}");

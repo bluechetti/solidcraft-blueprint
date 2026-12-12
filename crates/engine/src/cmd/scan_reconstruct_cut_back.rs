@@ -1,4 +1,4 @@
-//! Cut Back It: where the body Reconstruct built stands over a flat face of the scan (a slab the
+//! Cut Back from Scan: where the body Reconstruct built stands over a flat face of the scan (a slab the
 //! scan does not have, a step in the part the body fills), the body is cut back to that face.
 //! The piece of the scan selected (what `scan.select {unexplained}` selects of a piece that lies
 //! inside the body) gives the face: the plane most of it lies on, as far over the scan as the
@@ -9,8 +9,9 @@
 //! plug: one flat face has no walls to read a plug from, so the rounds built nothing there and a
 //! body 2 mm taller than its scan kept the 2 mm (scan audit, rank 6).
 
+use cad_geom::det::DetMath as _;
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_kernel::PointClass;
 
 use super::{at, built_name, reply, run};
@@ -53,7 +54,7 @@ pub(super) fn cut_back_it(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let face = solidcraft_scan::cut_back::face(&topology, &piece, tolerance, margin, &over).map_err(|e| bad(cmd, e))?;
     let whole: f64 = (0..topology.triangle_count()).map(|t| topology.area(t)).sum();
-    let least = (LEAST_FACE_TOLERANCES * tolerance).powi(2).max(LEAST_FACE_SHARE * whole);
+    let least = (LEAST_FACE_TOLERANCES * tolerance).det_powi(2).max(LEAST_FACE_SHARE * whole);
     if face.area < least {
         return Err(bad(
             cmd,
@@ -64,8 +65,9 @@ pub(super) fn cut_back_it(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     // How far the body stands over the face: from places spread over it, out along the way it
-    // faces a tolerance at a time, until the last of them has left the body.
-    let step = tolerance.max(1e-3);
+    // faces a quarter of a tolerance at a time (the budget's probe: a tolerance at a time read a
+    // slab 0.3 mm over at 0.2 mm as 0.2 and refused it), until the last of them has left the body.
+    let step = solidcraft_scan::budget::Budget::new(tolerance).probe().max(1e-3);
     let reach = 0.25 * body.size();
     let (mut inside, mut stands, mut by) = (face.samples.clone(), 0.0, step);
     while by <= reach && !inside.is_empty() {
@@ -88,7 +90,7 @@ pub(super) fn cut_back_it(s: &mut Session, p: &Value) -> Result<Value> {
     if !(stands > tolerance) {
         return Err(bad(cmd, format!("the body stands over the face by no more than the tolerance ({tolerance} mm): nothing to cut back")));
     }
-    let depth = stands + step;
+    let depth = stands + tolerance.max(step);
     let plane = &face.plane;
     let made = super::super::new_sketch(
         s,
@@ -112,7 +114,7 @@ pub(super) fn cut_back_it(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = run(s, "timeline.delete", json!({"feature": sketch}));
         return Err(bad(cmd, "the face's outline makes no profile to cut"));
     }
-    let cut = json!({"sketch": sketch, "distance": depth, "direction": "positive", "operation": "cut", "targets": [solid], "name": "Cut Back It", "profiles": material});
+    let cut = json!({"sketch": sketch, "distance": depth, "direction": "positive", "operation": "cut", "targets": [solid], "name": "Cut Back from Scan", "profiles": material});
     let feature = run(s, "solid.extrude", cut)
         .map_err(|e| super::super::refusal::refused(cmd, "the kernel could not cut the body back to the scan's face", &e.to_string()))?;
     let steps = if face.share < 0.95 {

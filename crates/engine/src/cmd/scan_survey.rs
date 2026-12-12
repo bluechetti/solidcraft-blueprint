@@ -33,7 +33,7 @@ const NOISE_WORTH: f64 = 0.1;
 const PRISMATIC: f64 = 0.6;
 const ORGANIC: f64 = 0.3;
 
-pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("scan.survey", "Survey Scan", crate::checked!("scan.survey", survey))
+pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("scan.survey", "Scan Health", crate::checked!("scan.survey", survey))
     .at("SCAN", "INSERT")
     .icon("inspect")
     .contract(&CONTRACT)
@@ -117,7 +117,7 @@ fn survey(s: &mut Session, p: &Value) -> Result<Value> {
         other_scans: &other_scans,
         models: &models,
     });
-    let xyz = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+    let xyz = |v: cad_values::Vec3| [v.x, v.y, v.z];
     let unseen_share = super::unseen::unseen_of(s, &body).ok().and_then(|(_, u)| u).map_or(0.0, |u| u.share());
     let reply = ScanSurveyResult {
         body,
@@ -326,7 +326,7 @@ fn next_steps(plan: &Plan) -> Vec<ScanSurveyStep> {
             json!({"body": body, "tolerance": suggested}),
         );
     }
-    // Stood on its base or laid by Quick Align, a scan's end lies on the origin's plane to within
+    // Stood on its base or laid by Align to Own Axes, a scan's end lies on the origin's plane to within
     // rounding (1e-13 one way or the other): that is on it, or the advice to align it came back
     // after it had been aligned.
     let margin = 1e-6 * size.max(1.0);
@@ -504,7 +504,7 @@ mod tests {
     }
 
     /// A box whose low end lies a rounding off the origin's plane (1e-9 mm above it, as a scan
-    /// stood on its base or laid by Quick Align comes out) is on it: the survey does not ask to
+    /// stood on its base or laid by Align to Own Axes comes out) is on it: the survey does not ask to
     /// place it again. A millimetre off, it does.
     #[test]
     fn a_scan_a_rounding_off_the_origin_is_not_placed_again() {
@@ -592,7 +592,7 @@ mod tests {
     /// edge; the same mesh with a CAD model's noise (0.006 mm) is exact, and told nothing of it.
     #[test]
     fn a_fused_scan_is_told_its_accuracy_is_the_scanners() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         let fused = solidcraft_scan::survey::Look {
             triangle_count: 23304,
             points: 11654,
@@ -644,7 +644,7 @@ mod tests {
 
     #[test]
     fn smoothing_and_holes_wait_for_the_route() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         let look = solidcraft_scan::survey::Look {
             triangle_count: 1000,
             points: 600,

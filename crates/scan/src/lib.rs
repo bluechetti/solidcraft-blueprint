@@ -4,7 +4,7 @@
 //! a Move). Ported from SurfaceCraft, this fork's author's own earlier scan-to-CAD app (private):
 //! "SurfaceCraft's" in this crate means that app. It is not d0pawlus/SurfaceCraft, a separate
 //! project of the same name; the parts adapted from that one say so where they are and are
-//! credited in the attribution files (Wrap Scan's rounds, the held reduction, the handle closer).
+//! credited in the attribution files (Auto Surface's rounds, the held reduction, the handle closer).
 //!
 //! - [`align`]: scans aligned by points picked in pairs, and several passes of one part at once.
 //! - [`base`]: the ways a scan could stand on the ground (its broad flat faces, the poses it would
@@ -58,6 +58,7 @@ pub mod align;
 pub mod base;
 pub mod bolt_pattern;
 pub mod boundary_face;
+pub mod budget;
 pub mod cage;
 pub mod cage_fit;
 pub mod chain;
@@ -68,10 +69,12 @@ pub mod cut_back;
 pub mod defeature;
 pub mod denoise;
 pub mod deviation;
+mod even;
 pub mod face_options;
 pub mod fillet;
 pub mod fit;
 pub mod flatten;
+pub mod form;
 pub mod free_form;
 pub mod furring;
 pub mod handles;
@@ -112,6 +115,7 @@ pub mod segment;
 pub mod selection;
 pub mod silhouette;
 pub mod split;
+pub mod spoke;
 pub mod stack;
 mod subdivide;
 pub mod surface;
@@ -122,8 +126,11 @@ pub mod survey;
 pub mod symmetric;
 pub mod symmetry;
 pub mod template;
+pub mod tracks;
 pub mod tubes;
+pub mod turned_fit;
 pub mod unseen;
+pub mod uv_ring;
 pub mod verdict;
 pub mod wall_outline;
 pub mod wheel;
@@ -352,6 +359,7 @@ impl UnionFind {
 
 #[cfg(test)]
 pub(crate) mod test_meshes {
+    use cad_geom::det::DetMath as _;
     use solidcore_record::Vec3;
     use solidcraft_geom::prelude::*;
 
@@ -371,7 +379,7 @@ pub(crate) mod test_meshes {
         for z in [0.0, height] {
             for i in 0..n {
                 let a = std::f64::consts::TAU * f64::from(i) / f64::from(n);
-                positions.push(Vec3::new(radius * a.cos(), radius * a.sin(), z));
+                positions.push(Vec3::new(radius * a.det_cos(), radius * a.det_sin(), z));
             }
         }
         positions.extend([Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, height)]);
@@ -395,7 +403,7 @@ pub(crate) mod test_meshes {
             for i in 0..n {
                 // Half a step round, so no rim point lies on a diagonal.
                 let a = (i as f64 + 0.5) * std::f64::consts::TAU / n as f64;
-                p.push(Vec3::new(radius * a.cos(), radius * a.sin(), z));
+                p.push(Vec3::new(radius * a.det_cos(), radius * a.det_sin(), z));
             }
         }
         let corner0 = p.len() as u32;
@@ -494,7 +502,7 @@ pub(crate) mod test_meshes {
             } else {
                 for k in 0..sides {
                     let a = std::f64::consts::TAU * f64::from(k) / f64::from(sides);
-                    positions.push(Vec3::new(r * a.cos(), r * a.sin(), z));
+                    positions.push(Vec3::new(r * a.det_cos(), r * a.det_sin(), z));
                 }
             }
         }
@@ -559,12 +567,12 @@ pub(crate) mod test_meshes {
         ];
         let sides = [([r, 0.0], [w - r, 0.0]), ([w, r], [w, h - r]), ([w - r, h], [r, h]), ([0.0, h - r], [0.0, r])];
         for (([cx, cy], start), (from, to)) in corners.iter().zip(sides) {
-            let length = (to[0] - from[0]).hypot(to[1] - from[1]);
+            let length = (to[0] - from[0]).det_hypot(to[1] - from[1]);
             let cuts = ((length / step).ceil() as u32).max(1);
             points.extend(steps(from, to, cuts).into_iter().take(cuts as usize));
             for i in 0..24 {
                 let a = start + std::f64::consts::FRAC_PI_2 * f64::from(i) / 24.0;
-                points.push([cx + r * a.cos(), cy + r * a.sin()]);
+                points.push([cx + r * a.det_cos(), cy + r * a.det_sin()]);
             }
         }
         points
@@ -578,7 +586,7 @@ pub(crate) mod test_meshes {
     /// `positions` turned by `angle` radians about the unit `axis` through the origin, then moved.
     pub fn turned(positions: &[Vec3], axis: Vec3, angle: f64, shift: Vec3) -> Vec<Vec3> {
         use solidcraft_geom::prelude::*;
-        let (s, c) = angle.sin_cos();
+        let (s, c) = angle.det_sin_cos();
         positions.iter().map(|p| *p * c + axis.cross(*p) * s + axis * (axis.dot(*p) * (1.0 - c)) + shift).collect()
     }
 }

@@ -361,6 +361,7 @@ pub fn halves(s: &NurbsSurface, d: usize) -> Result<(NurbsSurface, NurbsSurface)
 mod tests {
     use super::*;
     use crate::free_form::{net_over, surface};
+    use cad_geom::det::DetMath as _;
 
     /// The largest distance between the side `sa` of `a` and `sb` of `b` along them.
     fn worst(a: &NurbsSurface, sa: Side, b: &NurbsSurface, sb: Side, reversed: bool) -> f64 {
@@ -425,7 +426,7 @@ mod tests {
         for j in 0..nv {
             for i in 0..nu {
                 let a = -3.1 + 6.2 * i as f64 / (nu - 1) as f64;
-                net.push(Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), 10.0 * j as f64));
+                net.push(Vec3::new(10.0 * a.det_cos(), 10.0 * a.det_sin(), 10.0 * j as f64));
             }
         }
         let wrapped = crate::free_form::net_surface(&net, [nu, nv]).unwrap();

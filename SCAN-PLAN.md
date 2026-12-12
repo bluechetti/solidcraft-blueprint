@@ -253,7 +253,7 @@ person leaving sure of a wrong model ranks first. "Decide" rows change a default
 | 18 | **Deviation and Verdict judge at different tolerances.** The button measures at 3 × noise when none is kept (`ui-egui/src/scan_deviation.rs:87`); Verdict at the kept one or 0.1 mm | Air | S | Both read one tolerance, and the legend says where it came from (kept, from noise, default) |
 | 19 | **A missing feature reads as unpainted, not red.** Points past 4 × limit are NaN (`scan/src/deviation.rs:41`), painted the plain scan colour (`scan_paint.rs:77`), out of the legend, the rms and "within %" | Air | S | NaN painted as "too far" (theme token) with a legend row and its share; "within %" counts them as out. **Test:** UI test, a box scan against a model short of one end *Done 2026-12-01 (Air): own colour (`analysis.deviation_unmeasured`), a key row with its share, counted out of "within". **Test:** `cargo test -p solidcraft-ui-egui --lib a_part_too_far_to_measure_is_painted_keyed_and_counted_out`* |
 | 20 | **Neither card names what was compared.** Map legend and verdict card print no scan or model name; the model is "the one shown solid", so hiding a body changes a fresh reading | Air | S | Both print `scan → model` *Done 2026-12-01 (Air) for the map's key and the verdict card, which also says "and N more" for what it leaves out. **Test:** `cargo test -p solidcraft-ui-egui --lib scan_deviation::`* |
-| 21 | **Scan to CAD swaps the features for a wrap unseen.** `scan_reconstruct_rest.rs:417-444` deletes the route's features when the wrap holds 2 % more; `second_try` is not shown anywhere in ui-egui and cannot be turned off from the dialog (the hint still says "builds the model as features"). Also left in SCAN-PLAN's 12-01 midday status | Air (card, tick box); **decide**: swap, or keep both and hide the worse | S | The verdict card says which was kept and why; the dialog has the tick box *Decided by the user 2026-12-01 as proposed; done (Air).* Both kept, the one holding less hidden; Scan to CAD's dialog has Try a wrap too and says after OK what it cleaned and which body is shown. **Test:** `cargo test -p solidcraft-engine --lib scan_to_cad_wraps_a_part_its_route_builds_badly` |
+| 21 | **Scan to CAD swaps the features for a wrap unseen.** `scan_reconstruct_rest.rs:417-444` deletes the route's features when the wrap holds 2 % more; `second_try` is not shown anywhere in ui-egui and cannot be turned off from the dialog (the hint still says "builds the model as features"). Also left in SCAN-PLAN's 12-01 midday status | Air (card, tick box); **decide**: swap, or keep both and hide the worse | S | The verdict card says which was kept and why; the dialog has the tick box *Decided by the user 2026-12-01 as proposed; done (Air).* Both kept, the one holding less hidden; Scan to CAD's dialog has Try a wrap too and says after OK what it cleaned and which body is shown. *Changed by the user 2026-12-10 (RE-UX round 1): a model the route built is always shown; the scan is wrapped only when nothing was built or `want: exact` is asked, and `next` points to it.* **Test:** `cargo test -p solidcraft-engine --lib scan_to_cad_keeps_the_model_it_built` |
 | 22 | **An "ignore" region stops being ignored** once the triangles change (`engine/src/cmd/scan_plan.rs:700`: `continue` on a count mismatch) | Pro | S | Verdict issue "region X no longer fits the scan: mark it again" |
 | 23 | **"Nothing is unseen" when it cannot be worked out** (`ui-egui/src/scan_unseen.rs:59`; `Source::Changed` → `None`) | Air | S | Separate message: "cannot tell after scaling or cleaning in place" *Done 2026-12-01 (Air). **Test:** `cargo test -p solidcraft-ui-egui --lib the_button_paints_a_filled_hole_and_takes_it_away`* |
 | 24 | **Inspection checks re-read their nominal** from the model each time (`inspection_plan.rs:151`): Ø6 becomes Ø8 after an edit, the old ± kept | Pro | M | Nominal stored at add; a changed model flags the check "nominal was Ø6, model now Ø8" |
@@ -318,6 +318,483 @@ equality test before and after; 39 makes the wrap closer to the scan. Owners are
 | 46 | **Wrap and Furring still hold the window** (rank 30's other half) and say nothing while they work | Air (the move), Pro (stages and cancel in `reduce.rs`, `wrap_scan.rs`) | M | Both in `computed_whole` (`deferred.rs:176-205`), a stage per round and per reduction, Cancel ends a reduction; a test as in `apply_off_thread_tests.rs` *The Air's half done 2026-12-02 (`deferred.rs`, `scan_workspace.rs`): both in `computed_whole`, so their row in the operations panel and its Cancel come with it. Left for the Pro: the stages and the cancel poll inside a reduction (a cancelled Wrap runs on unseen to its next check, which it has none of yet). **Test:** `cargo test -p solidcraft-ui-egui --lib wrap_and_furring_are_computed_beside_the_window`* |
 
 Suggested order: 39, 40, 42–43, 45, then 41, 44, 46.
+
+### Wheel route and (u, v) trims, proved by tests (Pro, branch `wheel-trim-tests`, 2026-12-03)
+
+Decides the size of #5 (the rim) and #11 (the trim). Q1: does the kernel build drafted and lofted
+pocket cuts on a wheel body, patterned round the axis (v0.54.0, noisy loops, rounds)? Q2: can a
+trimmed face be built from loops in the surface's own (u, v)? Report:
+`~/Projects/scan-audit/WHEEL-TRIM-REPORT.md`.
+
+| Part | Who | Files | Status |
+|---|---|---|---|
+| A: wheel cases | Pro | `crates/engine/src/cmd/wheel_cases_tests.rs` (new), `crates/engine/src/cmd/mod.rs` (one line), `.config/nextest.toml`; corpus `cov-wheel-*` | done 2026-12-03: 8 cases pass (blind pocket and its round analytic to 7 digits, every pattern exact); the noisy-loops case misses 0.2 mm (0.32 worst, 99.94 % within); 9 cases in solidcore's corpus. **Test:** `cargo test -p solidcraft-engine --lib wheel_cases_tests::` |
+| B: `sheet_from_trimmed_surface`, `trim_in_uv` | Pro | `crates/kernel/src/trimmed_sheet.rs`, `trimmed_sheet_tests.rs`, `crates/kernel/src/lib.rs`; `crates/engine/src/cmd/scan.rs`, `scan_fit_face.rs`, `scan_surface.rs`, `scan_tests.rs`, `schema/scan.rs` | done 2026-12-04: the entry (11 tests); `scan.fit_surface {trim, trim_in_uv}` off by default: dome 1,251.05 of 1,252.46 mm² (outline route 1,265.34); helmet 43 of 43 fitted clicks trimmed either way, 32 s against 48 s. The record's tolerance is 2.001 × the gap measured (the kernel's check holds an edge within half its record tolerance): no gap refusals left (were 6); dome 1,253.09. **Test:** `cargo test -p solidcraft-kernel --lib trimmed_sheet::`; `cargo test -p solidcraft-engine --lib fit_surface_trims_in_the_surfaces_own_uv` |
+| Fixes (2026-12-04): mesher, noisy loops, Section | Pro | `solidcore/crates/solidcore/src/nurbs/knots.rs`, `nurbs_crv.rs`; `crates/engine/src/cmd/wheel_cases_tests.rs`; `crates/scan/src/section.rs`, `crates/scan/Cargo.toml` | done: an unclamped pcurve meshes (the basis at a domain end, clamped knots only); Section closes a loop a scan's missing or folded triangles break (8–9 pieces → 1) and its walk goes straight through an edge three triangles share (the wheel scan's 40 sections all close; **`cargo xtask scan-jobs` not re-run on it**); noisy loops 0.32 → 0.129 mm, asserted at 0.2. **Test:** `cargo test -p solidcraft-scan --lib section::`; `cargo test -p solidcraft-kernel --lib trimmed_sheet::`; `cargo test -p solidcraft-engine --lib wheel_cases_tests::` |
+
+No hot file is touched.
+
+### A cast part as features, not slabs (Pro, branch `bracket-features`, 2026-12-07)
+
+Found by looking at `bracket-editable`'s model close up: it met its numbers as 23 slabs, 11 of them
+steps 0.4 mm apart standing in for rounds, every loop sketched again in each slab (49 timeline
+steps, 1,618 faces). Find All reads 31 % of this casting as shapes and no prism, so Stack It builds
+it, and Stack It cut a slab wherever any loop changed.
+
+| Part | Files | Status |
+|---|---|---|
+| The reading: each loop of the slices followed for as long as it lasts (a track), its middle in a line (draft), its ends as rounds, a circle in no line as a turned profile, ends on the scan's flats | `crates/scan/src/tracks.rs` (new), `crates/scan/src/lib.rs` | done: the bracket reads as 19 loops holding 96 % of its slices. **Test:** `cargo test -p solidcraft-scan --lib tracks::` |
+| The build: one sketch and one extrude (both ways from its middle, tapered), cut or revolve for each track; the rounds filleted, each kept where the kernel builds it; `features: false` for slabs | `crates/engine/src/cmd/scan_reconstruct_tracks.rs` (new), `scan_reconstruct_shapes.rs`, `scan_reconstruct.rs`, `schema/scan_reconstruct.rs` | done: 19 features, 17 of 18 edge loops filleted, 278 faces. **Test:** `cargo test -p solidcraft-engine --lib -- stack_it scan_to_cad reconstruct_the_rest` |
+
+`bracket-editable` by its loops: scan within 87.8 %, model within 84.0 % (as slabs 91.1 and 88.4 %).
+Short of 90 by what a constant fillet and a straight wall cannot hold: the cast lettering, the
+ribs' run-outs into the boss (580 mm²), the wide blend round the boss's foot.
+
+**Open:** a rib whose top slopes (the run-outs); a blend whose radius changes round a loop; whether
+`bracket-editable`'s recorded numbers move down to these (the user's decision: the target stays 0.9).
+
+Status of the rows above, 2026-12-05 to 12-07 (`scan-gaps` at 933ed961d2): ranks 6, 18 and 35
+built; Stack It's guards, steps and slab ends at the judged tolerance; the wheel's windows follow
+their wall and its barrel comes from between the spokes (`rim-revolve` 68.2 %); ranks 22, 24 and 33
+built on `left-correctness`, picked onto `left-fixes`, not merged. The newest
+`~/Projects/scan-audit/RESEARCH-*.md` holds what is open.
+
+### What is open, and the order (2026-12-08, `scan-gaps` at 77d6b4e24c)
+
+Read from the commits and `tests/scan-jobs.toml`, not run again. Ranks 22, 24 and 33 are merged.
+The rule for every row (the user, 2026-12-07): build the ideal feature, keep it only where it fits
+the scan, report the part's own deviation apart from the model's; a target is never lowered and
+never met by steps.
+
+| Job | Target | Now | Left |
+|---|---|---|---|
+| `rim-whole` | 0.9 | 0.8125 | the spokes' inner ends at the hub (about 3 points), the spokes' roots into the barrel, the barrel's lips; `~/Projects/scan-audit/RESEARCH-2026-12-07-rim-to-90.md` |
+| `bracket-editable` | 0.9 / 0.9, at most 400 faces | 0.8782 / 0.8403, 278 | cast lettering, the ribs' run-outs, the blend round the boss's foot |
+
+Every other job meets its target. Only these two parts drive the builders.
+
+Order (the user's "go ahead", 2026-12-08):
+
+1. **The verdict tells "model wrong" from "part deviates".** Built 2026-12-08 (branch
+   `verdict-form`): `scan.verdict`'s `form`, and `scan.deviation {form: true}`. Each scan point is
+   read against the model face nearest it and the least-squares plane, cylinder, cone, sphere or
+   torus of that face's kind on the scan. A reading only: the verdict is judged as before.
+   Files: `crates/scan/src/form.rs` (new), `deviation.rs`; `crates/engine/src/cmd/scan_form.rs`
+   (new), `scan.rs`, `scan_plan.rs`, `schema/scan.rs`, `schema/scan_plan.rs`.
+   **Test:** `cargo test -p solidcraft-scan --lib form::`;
+   `cargo test -p solidcraft-engine --lib the_verdict_tells`
+
+   | Share of the scan | `rim-whole` | `bracket-editable` |
+   |---|---|---|
+   | within 0.2 mm | 0.812 | 0.878 |
+   | `model_off`: a face of that kind placed or sized otherwise holds it | 0.060 | 0.083 |
+   | `shape_off`: beyond even the best such face, within 0.6 mm | 0.022 | 0.035 |
+   | `shape_far_off`: farther (a feature the model lacks) | 0.032 | 0.003 |
+   | `extent_off`: on the face's own surface past its edge | 0.003 | 0.001 |
+   | `unread`: on a face with no such shape | 0.031 | 0.000 |
+   | `unmatched`: too far to measure | 0.040 | 0.000 |
+
+   Scripts and replies: `/Volumes/ProFixesBuild/runs/form/`. The bracket's worst: a cone 36.5°
+   in the model, 40.0° on the scan; a cylinder of radius 30.05, 29.91 on the scan. The rim's: its
+   rounds (tori) up to 0.7 mm off. A torus has many freedoms: "another torus holds it" says less
+   than it does of a cylinder. Not built: the verdict counting `shape_off` apart from the model's
+   share (it only reads it); a best shape for revolved and swept faces (`unread`).
+   **What the bracket's faces said (2026-12-08, branch `face-refit`):** Stack It read a draft on
+   17 of its 19 loops (1.1° to 5.1°) and built every one square. Seven lean less than the
+   tolerance end to end. For the other ten the kernel refused the tapered extrude ("tapered
+   profiles where an arc meets another edge at a corner", upstream #831: an arc must meet its
+   neighbours tangent to 1e-6) and the builder went on square without a word.
+   - Said now: Stack It's note names each drafted loop built square, and why.
+   - `chain`: a round beside a straight side is fitted as a circle touching it (both sides for a
+     round between two), kept where its points stay within the tolerance. Files:
+     `crates/scan/src/chain.rs`. **Test:** `cargo test -p solidcraft-scan --lib chain::`
+   - A loop the kernel will not taper is extruded square and its walls leant by a Draft feature
+     about its sketch plane, the way the scan lies nearer, kept only where nearer than square.
+     Files: `crates/engine/src/cmd/scan_reconstruct_tracks.rs`. Four of the ten are drafted so.
+   - `bracket-editable`: 0.8782 / 0.8403 to **0.8846 / 0.8491**, 274 faces, 238 s (155 s);
+     `rim-whole` 0.8135. Every other job as recorded (`cargo xtask scan-jobs`, 22 met, 3 short).
+   - **The six loops still square** (Outlines 1 and 4, Pockets 12, 13, 17, 18): the kernel's
+     Draft refuses each ("the offset is refused at face N: how far its neighbours extend to meet
+     it has no certified bound"; face 11 for four pockets, likely their side along the turned
+     boss). Stack It's note now gives this reason loop by loop. Leaning only the walls the kernel
+     leans alone was tried and dropped: three more loops leant on 2 or 3 walls of 7 to 10, and the
+     bracket held less (0.8838 / 0.8467, 288 s). The lasting fix is the kernel's: a tapered
+     profile through an arc's corner (#831), and Draft's refusal above.
+   - **2026-12-09, the taper's cause confirmed and an interim built.** As
+     `reports/Scan to CAD open work fixes.md` reads it, the refusal is not a limit on arcs at
+     corners: a D profile extrudes tapered one way from its sketch and is refused only with
+     `distance2` (`solid.extrude` run both ways on the Pro). Until the kernel tapers both ways at
+     once (the report's step 3a), Stack It builds a refused loop as two tapered extrudes from
+     the one sketch, up and down; the Draft fallback stays behind it. All ten refused loops
+     build drafted, all 18 edge loops are filleted: `bracket-editable` **0.8909 / 0.8574**, 277
+     faces, 143 s (238 s). `cargo xtask scan-jobs`: 24 met, 3 short, 0 worse; 352 scan and
+     inspection tests pass, the known blade test fails. The draft was worth 0.6 and 0.8 points:
+     the bracket is still short, on its model side most. **Test:**
+     `cargo test -p solidcraft-engine --lib stack_it_builds_a_drafted_loop_whose_arc_meets` (the kernel tapers the loop itself since 2026-12-09, below)
+   - **2026-12-09, the model side by face and cause (the report's step 1, first reading).**
+     `form.model` in `scan.verdict` and `scan.deviation {form: true}`: the model's surface as
+     shares that add up to 1 (`within`, `near_off` the scan beyond the tolerance and within
+     `far`, `far_off` farther but within reach, `no_scan` none within reach, `unchecked` past
+     the open rim), the features whose faces hold what is off, and the worst faces. The same
+     places and distances as `model_within`. Files: `crates/scan/src/deviation.rs`;
+     `crates/engine/src/cmd/scan_form.rs`, `scan.rs`, `schema/scan.rs`. **Test:**
+     `cargo test -p solidcraft-scan --lib the_model_side`;
+     `cargo test -p solidcraft-engine --lib the_verdict_tells`
+
+     | Model side | `bracket-editable` | `rim-whole` |
+     |---|---|---|
+     | within | 0.857 | 0.809 |
+     | near_off | 0.116 | 0.081 |
+     | far_off | 0.027 | 0.071 |
+     | no_scan | 0.000 | 0.040 |
+
+     The bracket, by feature: Stack Turned 5 (the boss) 0.046 on six faces, Outline 3 0.025
+     (one plane of 409 mm² up to 0.8 mm off), Outline 4 0.011, Outline 1 0.008, Outline 2 0.007,
+     each drafted pocket 0.003 to 0.005. The rim: Barrel 0.090, Revolve It (hub and web) 0.052,
+     the five spokes 0.009 each, Hub Hole 1 0.008; one barrel torus has 14,100 mm² with no scan
+     within reach, up to 14 mm off. `cargo xtask scan-jobs`: 24 met, 3 short, 0 worse, the times
+     as before. Not built of step 1: per-face statistics and `weak`; the relief `detail` class.
+   - **2026-12-09, a turned profile fitted again to the whole part (the report's step 3b, a
+     first stage).** `chain::refit`: an outline as its joints and each arc's bow, settled
+     together by least squares on every scan point beside it (Gauss-Newton), so its pieces meet
+     whatever they come to; kept only where it holds more of the points, leaves the outline
+     nowhere by more than its points were looked for, and turns no piece round. `turned_fit`
+     folds the scan about the axis and keeps what goes round over half the turn (a spoke, a rib
+     or a pocket's wall does not). Used by Stack It's turned tracks and by
+     `scan.section_sketch {axis}` (its reply's `refit` says what it did, or why not). Files:
+     `crates/scan/src/chain.rs`, `turned_fit.rs` (new); `crates/engine/src/cmd/scan_section.rs`,
+     `scan_reconstruct_tracks.rs`, `schema/scan.rs`. **Test:**
+     `cargo test -p solidcraft-scan --lib -- chain:: turned_fit::`
+     - `bracket-editable` 0.8933 / 0.8582 (0.8909 / 0.8574): the boss's profile, 27,784 of
+       48,138 points within the tolerance (24,203), moved at most 0.35 mm. `rim-whole` 0.8151
+       (0.8135): the hub's, 16,050 of 16,854 (14,812), and three of the spliced profiles.
+       `cargo xtask scan-jobs`: 24 met, 3 short, 0 worse.
+     - **The barrel is not fitted again:** it would leave its outline by 0.71 mm, past the
+       0.6 its points are looked for within, and the refusal says where. Looked at on
+       2026-12-09: 35 of its 37 pieces move under 0.3 mm; the two that ask for 0.71 are the
+       front lip's tip, a round of r 2.45 at [z -64.1, r 248.4] with 1,649 points, and the
+       lip's end face beside it with none (it lies beyond the reach of the scan's own).
+     - **Following it made the rim worse, and is not kept** (two stashes on the Pro,
+       `git stash list` in `wrap-wt`). The move taken nine tenths of the reach and fitted
+       again, up to four passes, each holding more of the folded points: 0.8091 / 0.7963; with
+       smooth joints held smooth in the solve as well, 0.8112 / 0.7980 (0.8146 / 0.8119 as
+       pushed).
+     - **Why, as far as it is known.** A profile is now judged as the verdict judges, both ways,
+       on all the scan beside it at the scan's tolerance (`turned_fit::judged`; said in the
+       refit's words, it decides nothing). So judged, the barrel fitted again is worse: the
+       scan on it 88.5 % for 88.7, it on the scan 91.8 % for 92.8. The fit was holding more of
+       the all-round points at the cut's 0.1 mm and losing more at the scan's 0.2: the lip's
+       0.71 mm is not a correction to make. As a gate the judgement was tried and not kept: with
+       one pass the rim read 0.8146 / 0.8117 (0.02 points under, on the model's side); with
+       four, 0.8156 / 0.8043, though the hub and a spliced profile were judged nearer both ways.
+       The rim built on a profile moved that far is not nearer: its spokes and holes are built
+       to meet the profile as cut (Hub Hole 1's off share rose from 0.007 to 0.012). **So a
+       profile cannot be judged alone: what decides is the body built on it**, as
+       `step_fit::sample` reads it for the other builders' steps.
+     - Tried first and replaced: each piece fitted alone and the joints put where the fits
+       meet. On the rim's 60 to 78 pieces a piece with no points ran 1.8 mm off with its
+       neighbours' joints, and the rim built on it read 0.790 for 0.813.
+     - Not built of 3b: the axis in the same solve; tangency held in the solve (rounds are
+       tangent where the cut's fit made them so, and the solve may part them); pieces split or
+       merged under the tolerance; the part's own out-of-round by height.
+   - **2026-12-09, weak faces and detail (the rest of the report's step 1).** `form` gains
+     `weak` (beyond the tolerance on a face with too little of the scan on it to settle a shape:
+     fewer independent readings than the shape's freedoms and one, or a freedom unsure by more
+     than half the tolerance, from the fit's covariance and the scan's noise) and `detail` (a
+     small, low, flat-topped patch with a step all round on a face that otherwise fits:
+     lettering, a mark), with `details`, `read_faces`, `weak_faces`, and on each misplaced face
+     its scan area, readings, rms, noise and unsure. The verdict's note `detail_unbuilt` says
+     it from 0.2 %; detail is judged as before (decision 2). Files: `crates/scan/src/form.rs`;
+     `crates/engine/src/cmd/scan_form.rs`, `scan_plan.rs`, `schema/scan.rs`. **Test:**
+     `cargo test -p solidcraft-scan --lib form::`;
+     `cargo test -p solidcraft-engine --lib the_verdict_tells`
+
+     | Share of the scan | `bracket-editable` | `rim-whole` |
+     |---|---|---|
+     | within | 0.893 | 0.815 |
+     | `model_off` | 0.040 | 0.033 |
+     | `shape_off` / `shape_far_off` | 0.023 / 0.003 | 0.009 / 0.012 |
+     | `detail` (patches) | 0.004 (23) | 0.000 (12) |
+     | `weak` (faces of those read) | 0.036 (128 of 268) | 0.059 (144 of 176) |
+     | `unread` / `unmatched` | 0.000 / 0.000 | 0.031 / 0.040 |
+
+     The bracket's lettering is 0.4 points at most (the largest patch 28 mm², 0.5 mm proud, on
+     face 115): less than the report's guess of 0.3 to 1. Half the faces of each model and more
+     are weak, so the earlier `model_off` (0.083 and 0.060) was partly slivers no shape can be
+     read from. The detail rule's numbers (`DETAIL_*` in `form.rs`) and the weak rule's half
+     tolerance are proposals, measured on these two parts only. Not built: which faces are weak
+     and whether the rule is too strict on short arcs; the noise ceiling; `part_off` and
+     `kind_off` (the report's step 7); the `Leant` result for Draft.
+   - **2026-12-09, Stack It's switches one at a time (the report's step 2, measured only).**
+     `SOLIDCRAFT_SCAN_OWN`, replies in `/Volumes/ProFixesBuild/runs/form/*.own-*.out.json`:
+
+     | Switch | `bracket-editable` | `rim-whole` |
+     |---|---|---|
+     | as pushed | 0.8933 / 0.8582 | 0.8146 / 0.8119 |
+     | `form` | the same | 0.8155 / 0.8127 |
+     | `step` | 0.9008 / 0.8344 (165 s) | 0.8218 / 0.8195 (472 s for 349) |
+     | `snap` | the same | the same |
+     | all three | 0.9008 / 0.8344 | 0.8221 / 0.8125 |
+
+     `step` is the one that moves anything: the rim gains 0.7 points both ways, the bracket
+     passes 0.9 on the scan and loses 2.4 points of its model. Not switched: what the finer
+     slices add to the bracket's model is not looked at yet. `form` and `snap` change next to
+     nothing on these two parts.
+   - **2026-12-09, `step` switched on (the report's step 2).** Stack It slices by the scan's
+     triangles (half an edge; 0.14 mm on the bracket for 0.40, 0.4 on the rim for 0.75). Three
+     things had to change first, each found by the switch making a job worse:
+     - `tracks`: a wall's lean was read over three slices or more, however close. At 0.14 mm the
+       round at the edge of the bracket's 1 mm layers read as drafts of 39° and 33°, and the
+       boss's foot stood 0.2 mm off its flat (model side 0.8344 for 0.8582). The counts now mean
+       slices no closer than twice the tolerance (`tracks::coarse`); a track's least length
+       stays two slices as they are (held to the distance as well, the 6,300 mm² layer 1 mm
+       thick was dropped: 0.765 / 0.665).
+     - `budget`: the own step is no wider than Find All's, as the speck is not (an exact mesh's
+       block was sliced every 7.5 mm, one loop).
+     - Stack It's slabs are sliced as before (`scan_reconstruct_shapes.rs`): the rim's 240
+       slabs were refused by the kernel's join. Joining them one at a time was tried and taken
+       out: 45 minutes, and each refused join left a failed feature.
+     - `bracket-editable` **0.9069 / 0.8633**, 353 faces, 184 s (the scan side meets 0.9; 25
+       more loops are built, 0.3 mm tall: lettering and the pocket floors' rounds); `rim-whole`
+       and `rim-revolve` **0.8224**; `rim-stacked` 0.6000 in 264 s. `cargo xtask scan-jobs`: 25
+       met, 2 short, 0 worse. Files: `crates/scan/src/tracks.rs`, `budget.rs`;
+       `crates/engine/src/cmd/scan_reconstruct.rs`, `scan_reconstruct_shapes.rs`. Not built: a
+       test of its own for `coarse`; `form` and `snap` (they move nothing here); the other
+       routes behind the same switches.
+   - **2026-12-09, the weak rule corrected.** By each freedom's own variance every cone was
+     weak (a drafted wall's apex lies metres away: the bracket's 47 cones, median 265 mm
+     unsure). A face is weak now by the surface's own place where the scan is (the covariance
+     carried onto the surface, as the report says), or too few readings. `weak_kinds` in the
+     reply gives the weak faces by kind and reason. On `scan-gaps` as it stands:
+
+     | Share of the scan | `bracket-editable` | `rim-whole` |
+     |---|---|---|
+     | `model_off` | 0.055 | 0.056 |
+     | `shape_off` / `shape_far_off` | 0.033 / 0.003 | 0.018 / 0.026 |
+     | `detail` (patches) | 0.001 (8) | 0.000 (33) |
+     | `weak` (faces of those read) | 0.000 (70 of 334, all for too few readings) | 0.006 (82 of 205) |
+
+     So weak faces are many and hold next to nothing; the table of the first rule above
+     overstated them. The bracket's detail fell to 0.1 % in 8 patches: with the finer slices
+     Stack It builds most of the lettering as loops.
+   - **2026-12-09, the kernel tapers an arc at a corner (the report's step 3a).**
+     `offset_segments` (`crates/kernel/src/build.rs`) carries an arc that meets a line or
+     another arc at a corner round its own moved circle to where that crosses its moved
+     neighbour (`carrier`, `crossings`, `arc_between`); an arc at a corner with a free curve
+     is still refused. A quarter disc tapered from below its profile to above it has its exact
+     volume to 1e-6. Stack It's ten D-shaped loops on the bracket are one tapered extrude each
+     (the two-extrude and Draft fallbacks stay for what the kernel still refuses):
+     `bracket-editable` 0.9069 / 0.8632, 352 faces: cleaner, not closer. **Test:**
+     `cargo test -p solidcraft-kernel --lib tapered`;
+     `cargo test -p solidcraft-engine --lib stack_it_builds_a_drafted_loop_whose_arc_meets`.
+     Kernel lib: 1,661 pass, 6 fail as before the change (four blend and corner tests, a round
+     round a boss's foot, the fan diagonals).
+   - **2026-12-10, the boss read round and the thin loops gone (the 12-10 research, report 2,
+     decisions 4 and 5).** A turned track's radii are read again on the scan that goes round
+     the turn (`turned_fit::round_radii`: wall-facing points over half the turn, within ten
+     tolerances), where a slice is short of that wall by more than half the tolerance: the
+     bracket's boss has eight ribs round its foot that pulled each slice's middle off the axis,
+     and its foot came out 25.1 to 25.7 for 26.2. Where that profile builds nothing the slices'
+     stands. And a track less tall than twice the tolerance is no feature (`tracks::THIN_TRACK`):
+     the 25 loops 0.2 to 0.4 mm tall that 0.14 mm slices made of pocket-floor rounds and
+     lettering are gone. `bracket-editable` **0.9048 / 0.8677**, **218 faces** (0.9069 / 0.8632,
+     353); the boss's far-off model share 1.4 % to 0.1 %. Thin loops alone gave 0.8990 / 0.8576.
+     `cargo xtask scan-jobs`: 25 met, 2 short, 0 worse. Files: `crates/scan/src/turned_fit.rs`,
+     `tracks.rs`; `crates/engine/src/cmd/scan_reconstruct_tracks.rs`. **Test:**
+     `cargo test -p solidcraft-scan --lib -- a_boss_with_ribs a_layer_thinner`.
+   - **2026-12-10, the stack levelled to the flats: measured, not kept.** `stack::levelled` (the
+     area-weighted normal of the flats within 2.5° of the direction, kept within 1°; test
+     `a_direction_is_levelled_to_the_flats_square_to_it`) turns the bracket's direction by about
+     0.1°. Everything levelled: **0.9115 / 0.8212** (0.9048 / 0.8677): the caps gain 0.7 points of
+     the scan, but the boss, revolved about the stack's direction, stands off its scan (far off
+     0.1 % to 3.4 %). The turned track about the direction as first read, the rest levelled: the
+     boss built nothing (0.8327 / 0.8757). So the levelling waits for a turned feature's own axis
+     (report 1, B5: the axis in the solve); `levelled` is kept for it, used nowhere yet.
+   - **2026-12-11, a turned track's axis through its own wall.** `turned_fit::own_centre`: the
+     wall-facing scan within ten tolerances of the profile, one circle (Kåsa's, then again
+     without what lies past the tolerance), in the plane square to the stack. The boss's axis
+     had gone through its slices' loops' middles, pulled off by the eight ribs round its foot;
+     about it the wall went round nowhere, and `round_radii` found it at few heights.
+     `bracket-editable` **0.9224 / 0.8870**, 227 faces (0.9048 / 0.8677, 218). With the stack
+     levelled as well: 0.9290 / 0.8630, Outline 4's plate face (under the ribs) far off: the
+     levelling still waits, now for the ribs. `cargo xtask scan-jobs`: 25 met, 1 short, 1 better,
+     0 worse. Files: `crates/scan/src/turned_fit.rs`; `crates/engine/src/cmd/scan_reconstruct_tracks.rs`.
+     **Test:** `cargo test -p solidcraft-scan --lib a_boss_with_ribs`. Next of report 2: flats by
+     place, an extruded outline fitted to all its wall, then `scan.fit_features`; the ribs
+     (step 6) before the levelling.
+   - **2026-12-11, "flats by place" looked at, not built.** Every track's ends printed on the
+     bracket (`SC_DEBUG_FLATS`, a run only): the flats are at -11.79, -9.63, -8.38, -7.42, -5.12,
+     -1.86, 0.27 and 6.91, and no end moves more than 0.23 mm to one; each lands on its own
+     feature's flat. The research's "a cap takes another feature's level, up to 0.6 mm" was an
+     inference and does not happen here, so Outline 3's plate face up to 0.8 mm off is not that
+     (the tilt the levelling reads is likelier). Next: `scan.fit_features`, then the ribs.
+   - **2026-12-11, `scan.fit_features` (Fit Features to Scan, report 2 level 2, decision 1: a
+     command of its own).** The features holding the most of the model off the scan (the
+     verdict's `form.model.features`, twelve at most) have each value (depth, draft, radius, and
+     Stack It's rounds of the same loop) stepped a tolerance or half a degree at a time each way,
+     again while it helps; a step is kept only where neither side of `step_fit::sample` loses
+     and the two gain together. Values only, one undo step, a time limit (120 s). On the
+     bracket after Stack It: 5 min **0.9245 / 0.8906** (Outline 4's draft halves 1.87° to 2.87°
+     and -1.87° to -3.37°); all 38 values (84 tries, 819 s, about 10 s a try: each rebuilds the
+     ~40 features after it) 0.9255 / 0.8916, also Pocket 14's draft -3.69° to -5.69° and a round
+     1.89 to 1.69. Past 5 minutes it adds 0.1 point a side. At its 120 s on a busy Pro (about 19 s
+     a try) it made 7 tries: 0.9234 / 0.8891; a try's speed is the lasting fix. Not in the Scan to
+     CAD route yet.
+     **Faster (2026-12-11, evening).** A try was 10 to 15 s, of which measuring 0.15 s: the rest
+     the rebuild, 9.2 s of 11.4 the bracket's 35 rounds (`diagnostics.profile`). The values of
+     the features before the rounds are now searched with the timeline rolled back to the first
+     round after them (the marker refreshed, `Session::refresh`, as a nested roll is not
+     evaluated), then all built again: kept where both sides agree better than before; where a
+     round then fails, the values put back the last first until none does; else all put back.
+     Then, as time allows, the same values with every feature built (without its rounds a
+     part's edges stand sharp where the scan is round, and a value stops short), then the
+     rounds' radii. A step that makes a feature fail is never kept. Bracket at 120 s: 65 tries,
+     **0.9253 / 0.8918** (7 tries, 0.9234 / 0.8891 before); 300 s 0.9259 / 0.8923. **Test:**
+     `cargo test -p solidcraft-engine --lib fit_features`.
+     **A step of Scan to CAD (2026-12-12).** After the build and the rest rounds, where the
+     verdict names features holding the model off the scan, and not when the closest copy is
+     asked for (the wrap replaces the model: `bracket-copy` spent 146 s for nothing); its time
+     the build's, 10 to 120 s. `bracket-editable` **0.927 / 0.8942**, 272 faces (227), 287 s
+     (about 140). `rim-automatic` tries and changes nothing, about 2 to 5 minutes longer.
+     `cargo xtask scan-jobs`: 23 met, 4 short, 0 worse. Files: `crates/engine/src/cmd/scan_fit_features.rs`,
+     `schema/scan_fit_features.rs`. **Test:**
+     `cargo test -p solidcraft-engine --lib fit_features_sets_a_depth_read_wrong_back`.
+     **Its time (2026-12-12).** No try begun that would end past its time, and none once a try
+     has taken a quarter of it: the rim's fit step 45 s (one try of 33 s), not 167 s (two of
+     80 s). Stopping after 12 tries that keep nothing saved the rim nothing and cost the bracket
+     0.2 point, and was taken out.
+   - **The boss's ribs (2026-12-12).** Round the boss of a Stack It part, `turned_fit::ribs`
+     reads where only a few places round the ring just outside its wall have surface above its
+     foot: each a rib where both its sides are read, with its width, its top falling outwards,
+     the floor its sides go down to and the crown across its top (a circle fitted across). The
+     bracket's seven: 2.7 to 2.9 wide, full-round crowns, sides down to the pockets' floor at
+     about -5. Each is lofted through up to four sections across it, from inside the boss's
+     wall to where its top comes down to the boss's foot, joined, and kept only where both
+     sides agree better. Its width and crown are named values (`rib_5_1_width`, `_crown`) the
+     sections share, for a person to edit; Fit Features to Scan follows a section's dimension to
+     the value it names. Tried first: Rib features with flat tops (0.1 point less of the model
+     each, 37 to 195 s each) and rounding their crowns (refused by the kernel on every rib: "the
+     blend would break through a wall into the hollow behind it"). `bracket-editable` **0.9326 /
+     0.8988**, 302 faces; `cargo xtask scan-jobs` before the named values: 25 met, 4 short, 0
+     worse. Fit Features to Scan now searches what is built after the rounds (the ribs) in its
+     pass with every feature built, not in the pass rolled back before them. The ribs' values
+     are not tried on the bracket: the verdict names its eight features holding the most of the
+     model off the scan, and no rib is among them. Files: `crates/scan/src/turned_fit.rs`,
+     `crates/engine/src/cmd/scan_reconstruct_tracks.rs`, `scan_fit_features.rs`. **Test:**
+     `cargo test -p solidcraft-scan --lib ribs_round_a_boss`.
+     **The levelling tried again after the ribs (2026-12-12): worse, not kept.** The stack's
+     direction (the boss's axis on the bracket) levelled to the flats: **0.7773 / 0.8153**
+     (0.9326 / 0.8988). The slices read along the turned direction give other tracks, and
+     Extrude from Scan 3 stands 7.5 % of the model far off. `stack::levelled` stays unused.
+     **The refused crown fillet, as a repro (2026-12-12).** In `/Volumes/ProFixesBuild/runs/fillet-repro`
+     (`real1.26.json` … `real0.4.json`, on `runs/ribs/bracket-ribs.sc`, the bracket with its ribs
+     as flat-topped Rib features): `solid.fillet` on rib F229's two top edges is refused at 1.26,
+     0.98 and 0.7 mm ("the blend would break through a wall into the hollow behind it") and at
+     0.4 mm ("it builds at a radius of 0.179722 mm"). The message is honest: that rib's sides
+     stand about 1.2 mm in its middle and run out to nothing where its top comes down to the
+     plate, so a round of one radius along the whole edge cannot fit; it would need a round that
+     runs out (a variable radius). The same rib on a plain plate with full-height sides rounds at
+     every radius (`f0.json` … `f2.json`). Not a kernel fault; a missing blend kind, for upstream.
+   - Step 0's rim run (`/Volumes/ProFixesBuild/runs/form/region-2026-12-08.out`): 81.4 %; of
+     18.6 points out the barrel's lips and flanges hold 8.6 (5.8 of them at h -60 to -40, where
+     the spokes join), the spokes 4.7, the hub 3.6, the skins 1.7.
+   - Not done: fitting each built face's size and place again after the build (the first idea);
+     the faces' own best shapes disagree too much on small faces to drive it.
+2. **More real scans as jobs** with targets (the pump, the helmet), so a fix is held by more than
+   two parts. **The pump is a job (2026-12-08, `pump-copy`):** Scan to CAD built nothing of it,
+   for two faults, both mended.
+   - The wrap's pieces meet at one point, and the network sew refused it ("bodies touch only at
+     a vertex"). `sew_network_touching` (kernel) gives each piece a vertex of its own there, as
+     `sew_touching` does; Wrap falls back to it and says so. Files: `crates/kernel/src/sew.rs`,
+     `lib.rs`; `crates/engine/src/cmd/scan_wrap_scan.rs`. **Test:**
+     `cargo test -p solidcraft-kernel --lib two_boxes_of_patches`
+   - Scan to CAD answered "nothing was built", no model and no verdict, beside a wrap its own
+     route had kept. The route's wrap is now the model. Files:
+     `crates/engine/src/cmd/scan_reconstruct_rest.rs`. **Test:**
+     `cargo test -p solidcraft-engine --lib scan_to_cad_names_the_wrap`
+   - The pump: scan within 0.968, model within 0.9583 (both met), 401 s. `cargo xtask scan-jobs`:
+     24 met, 3 short, 0 worse.
+   - **Open on the pump:** the wrap is bound by the most patches (the tolerance asks for about
+     30,000); the verdict is not done for eight places a feature wide (the worst 51 mm², 2.8 mm);
+     the wrapped body fails the kernel's validity check (below).
+   - **A capped wrap fails the kernel's validity check (looked at 2026-12-08, not mended).** The
+     rim's wrap (10,992 patches) fails on one edge, 0.0008 mm off its surface; the pump's on
+     about sixteen, up to 0.002 mm; the bracket's (3,972, not capped) passes. It is not the
+     touching sew: the rim's and the pump's own wraps never used it, and two boxes sewn corner
+     to corner pass the check (`two_boxes_of_patches…`).
+     - What Wrap hands the sew is clean: every shared side is the same on both its patches to
+       the last digit (47,016 sides on the pump), no side is shorter than 0.015 mm, and each
+       short-sided patch passes alone and with its neighbours.
+     - Halving the rim's patches and then leaving them out one by one
+       (`cargo run -p solidcraft-kernel --example net_group -- nets.txt`, new) ends at **one
+       patch that fails alone**, of ordinary size (sides 11.5, 1.2, 5.4 and 8.7 mm). One corner
+       of it is 17° wide and its normal there is 169° from the other three: the patch curls
+       over within that corner. Its short side drawn a tenth of the way towards straight, it
+       passes. The kernel's `regular` certifies it and Wrap's `checks_out` takes it.
+     - Tried and taken out again: a rule that a net's corners must face the way the net does.
+       In the layout it cost the pump its fit (0.984 to 0.929 of the scan within 0.2 mm, 49
+       findings for 27); in the fit alone the pump still lost (0.977, 56 findings) and the rim
+       still failed. The rule fires on more than the bad patches, and the mending it sets off
+       (sides straightened, nets laid as before the fit) does not mend them.
+     - Kept: the example above, and the reproducers in `~/Projects/scan-audit/runs/`
+       (`ring-rim-80.txt`, 80 patches; `least-rim.txt`, 12, the seventh of which fails alone).
+       **Next:** read off the failing patches on the pump (sixteen, not one) what they share
+       before any rule; whether the kernel should refuse such a patch at the sew is the
+       kernel's question.
+   The helmet waits for step 7: its job is the trim's own check, and its clicks are read off the
+   mesh by a test today (`the_helmets_fit_surface_trims_click_by_click`), not written as points a
+   job can take.
+3. **The builders' tolerance on the other routes** (`scan_reconstruct.rs`, `profile.rs`,
+   `chain.rs`, `scan_section.rs`); Stack It has it.
+4. **The wheel**, then **the bracket**, as in the table.
+5. **Wrap:** cancel first, then the other six (12-05 research §5). None built.
+6. **Speed with the same results:** ranks 40, 42, 43's slices, 44, 41, after Wrap's cancel (both
+   rewrite `Reducer::run`).
+7. **Fit Surface's `trim_in_uv`:** its own check, report only, the helmet as a job; the default
+   flips only once that stays clean.
+8. **Air:** rank 25 (Esc clears the scan selection), rank 38 (quarter turns, as buttons in the
+   tool options after Quick Align and Stand on Base), 16a, 16c, Bolt Pattern's help and labels, the
+   overnight tour.
+
+Upstream: Scan to CAD goes in as a workspace behind a `scan` feature that is on by default (the
+user, again on 2026-12-08). The release and wasm sizes with and without it are not measured yet.
+Parked until both jobs meet 0.9: the 37 tool ideas
+(`~/Projects/scan-audit/RESEARCH-2026-12-07-missing-tools.md`).
+
+Not checked: whether c87f7a61f3 (`left-correctness`, the median section's barrel) is still wanted
+after 72377f3a08; rank 44's state.
+
+### Decisions (2026-12-08; the user: "just do the best", so each is the research's recommendation)
+
+Reasons, alternatives and what would change each: `reports/Scan to CAD open decisions.md`. Nothing
+below is built. Every threshold is a proposal until measured.
+
+1. **`met` never counts the part's own deviation by measurement.** No plan switch for it.
+   `part_off`, `kind_off`, `weak` and `scan_held` are reported beside today's numbers and are
+   records in scan-jobs, never targeted checks. Deviation leaves the judged share only inside a
+   region a person marks (`deviates`), only under `replacement` or `worn`, never under `copy`; that
+   role is built last, after the bench shows no model error credited as `part_off`. An agent may
+   not lower `target`, change `process` or add `ignore` regions without the user's say.
+2. **Lettering and other detail (relief, pattern, seam, mark) is always detected, reported apart
+   and judged.** It leaves the share only by a region the verdict proposes and a person marks:
+   built (Emboss) or `ignore` with a reason. `ignore` must come off the model share too (today
+   scan side only). `bracket-editable` is a copy: its lettering stays judged.
+3. **Rank 38:** one command `scan.turn {body?, about, quarters?}` (an exact matrix through
+   `solid.move`, then rest on the grid) and a Close-only "Turn Scan" panel: opens after Quick
+   Align and Stand on Base when started from the UI, and is a tool in ALIGN. Quick Align stays one
+   click. A programmatic call opens nothing.
+4. **The pump is held to 0.9 / 0.9 within 0.2 mm**, with its gasket face and bolt holes in a job
+   of their own. For any new job: the scan sets the tolerance, the request sets the share, the
+   process sets neither. The code's 0.85 process default is left alone.
+5. **`trim_in_uv` is the one long-term route but does not flip now.** First: a test of Edit
+   Surface on a (u, v) sheet (it reads as dropping the trim), the dialog and jobs sending the
+   route by name, and a `trimmed.check` for both routes. The flip waits for zero clicks worse and
+   zero untrimmed; the outline route stays as the fallback on refusal.
+6. **Upstream:** a comment on #8615 soon, not after 0.9, offering small PRs per step (kernel
+   fixes first, the automatic route last); `scan` on in the shipped apps, off in library crates,
+   asked as a question. Before it: merge current upstream `main`, take a size. **Not sent without
+   the user's yes on the exact text.** Provenance is stated as it is (SCAN-FORK.md): not decided
+   here.
 
 ## Who edits what: own tasks, not files
 

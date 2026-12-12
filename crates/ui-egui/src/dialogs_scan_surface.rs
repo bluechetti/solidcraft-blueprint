@@ -33,11 +33,12 @@
 //! deep end of the curvature map. Surface Check runs on the faces as shown, so a fold a drag makes
 //! is seen as it is made. OK keeps every face as one undo step; Reset Points puts them back.
 
+use cad_geom::det::DetMath as _;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::cmd::scan::network_edit;
 use solidcraft_engine::cmd::scan::surface::network::{self, Dot, Joins, Side};
 use solidcraft_engine::cmd::scan::surface::symmetric::{self, MirrorPlane};
@@ -104,6 +105,12 @@ const SHADE_PIXELS: f32 = 4.0;
 
 thread_local! {
     static SHADE_VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Frames shown while a drag goes, and how many of them measured the colouring (tests).
+    static DRAG_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The most (ms) the scan's colouring may take to be measured again on every frame of a drag.
@@ -607,6 +614,7 @@ pub(crate) fn own_or_set(
 /// The Fit Surface dialog's rows (after the point input).
 pub fn fit_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut FitSurface, inputs: &[crate::selection::SelInput]) -> bool {
     fit(app, k, inputs);
+    crate::dialogs_scan_surface_modes::fit_layout_row(ui, 0);
     let (units, decimals) = (app.session.doc.units.clone(), app.preferences.length_decimals);
     let areas = [tr("ui.scan_fit_area_round"), tr("ui.scan_fit_area_face"), tr("ui.scan_area_selected")];
     choice_row(ui, tr("ui.scan_fit_area"), "scan_fit_area", &mut k.area, &areas);
@@ -645,6 +653,7 @@ pub fn fit_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut FitSurface, inputs: &
         }
         Some(Err(why)) => {
             ui_kit::text(ui, &crate::dialogs::shown_error(why), ui_kit::Text::Report("scan_fit_error", true));
+            crate::dialogs_scan_surface_modes::offer_patches(ui);
         }
         None => {}
     }
@@ -781,7 +790,7 @@ fn draw_reach(painter: &egui::Painter, proj: &crate::viewport::Proj, centre: Vec
     let ring: Option<Vec<egui::Pos2>> = (0..=64)
         .map(|j| {
             let a = std::f64::consts::TAU * f64::from(j) / 64.0;
-            proj.to_screen(centre + (x * a.cos() + y * a.sin()) * radius)
+            proj.to_screen(centre + (x * a.det_cos() + y * a.det_sin()) * radius)
         })
         .collect();
     if let Some(ring) = ring {
@@ -1219,6 +1228,11 @@ fn show_faces(k: &mut EditSurface, faces: Vec<NurbsSurface>, dragging: bool, tou
     // every few of its own lengths; once let go, always.
     let now = crate::now_ms();
     let due = shade_due(dragging, k.shade_ms, k.shade_at, now);
+    #[cfg(test)]
+    if dragging {
+        let measured = usize::from(due && k.shade.is_some());
+        DRAG_WORK.with(|w| w.set((w.get().0 + 1, w.get().1 + measured)));
+    }
     if let Some(sh) = k.shade.as_mut().filter(|_| due) {
         let _span = solidcraft_profile::span("view", "edit surface: deviation");
         network::shade_values(&mut sh.shade, &faces, touched, &mut sh.values);
@@ -1405,7 +1419,7 @@ fn softly(k: &EditSurface, moves: &[(usize, Vec3)]) -> Vec<(usize, Vec3)> {
             && d < reach
             && reach > 0.0
         {
-            let w = (1.0 - (d / reach).powi(2)).powi(2);
+            let w = (1.0 - (d / reach).det_powi(2)).det_powi(2);
             out.push((i, dot.at + step * w));
         }
     }
@@ -2290,7 +2304,7 @@ pub(crate) fn brush_wheel(app: &mut SolveApp, ctx: &egui::Context, rect: egui::R
         return;
     }
     if points != 0.0 && points.is_finite() {
-        k.brush_size = (k.brush_size * (0.0025 * points).exp()).clamp(*BRUSH_SIZES.start(), *BRUSH_SIZES.end());
+        k.brush_size = (k.brush_size * (0.0025 * points).det_exp()).clamp(*BRUSH_SIZES.start(), *BRUSH_SIZES.end());
     }
     crate::navigation::claim_wheel(ctx);
 }
@@ -2341,7 +2355,7 @@ fn turned_falloff(k: &EditSurface, points: f64) -> f64 {
         (hi - lo).len()
     });
     let now = if k.falloff > 0.0 { k.falloff } else { 0.02 * size };
-    let next = now * (0.0025 * points).exp();
+    let next = now * (0.0025 * points).det_exp();
     // Wheeled right down it is off.
     if next.is_finite() && next >= 0.01 * size.max(1.0) { next } else { 0.0 }
 }
@@ -3427,7 +3441,7 @@ mod tests {
 
     /// A dome scanned as a grid, `n` squares a side over 60 mm, as an STL.
     fn dome_stl(n: u32) -> String {
-        let z = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+        let z = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
         let at = |i: u32, j: u32| {
             let (x, y) = (60.0 * f64::from(i) / f64::from(n), 60.0 * f64::from(j) / f64::from(n));
             [x, y, z(x, y)]
@@ -3532,8 +3546,12 @@ mod tests {
     /// A frame of an Edit Surface drag on the dense dome stays within its budget: under 50 ms
     /// (median of five drags), free or onto the scan. On the MacBook Air in the dev profile on
     /// 2026-12-02 the free drag took 17.6 ms (99 ms before the drag's fixes) and the drag onto the
-    /// scan 27.8 ms (56.7 ms before the refit found its feet side by side).
+    /// scan 27.8 ms (56.7 ms before the refit found its feet side by side). A timing, so run by
+    /// hand on a quiet machine (tests do not hang on the clock: beside the whole suite it read
+    /// 55 ms, alone 3 of 3 within it); what the drag's fixes made it do is checked on every run by
+    /// [`an_edit_surface_drag_frame_does_the_work_it_was_sized_for`].
     #[test]
+    #[ignore = "a timing, run by hand"]
     fn an_edit_surface_drag_stays_within_its_budget() {
         for onto in [false, true] {
             let mut each = drag_frame_times(onto);
@@ -3552,6 +3570,23 @@ mod tests {
     /// Five drags of 30 moves of one handle on a dome of 180,000 triangles, `onto` the scan or
     /// not: the ms a move took in each.
     fn drag_frame_times(onto: bool) -> Vec<f64> {
+        let (mut h, start, k) = dense_drag(onto);
+        let mut each = Vec::new();
+        for round in 0..5 {
+            let from = start[k] + Vec3::new(0.0, 0.0, f64::from(round));
+            let to = from + Vec3::new(0.0, 0.0, 1.0);
+            let steps = 30;
+            let t = std::time::Instant::now();
+            h.step(&json!({"drag": [{"world": [from.x, from.y, from.z]}, {"world": [to.x, to.y, to.z]}], "steps": steps})).unwrap();
+            each.push(t.elapsed().as_secs_f64() * 1000.0 / f64::from(steps));
+            h.frames(2);
+        }
+        each
+    }
+
+    /// Edit Surface on a dome of 180,000 triangles, a surface fitted to it with its control net
+    /// shown, `onto` the scan or not: the harness, the net's points and the one dragged.
+    fn dense_drag(onto: bool) -> (crate::scenario::Harness, Vec<Vec3>, usize) {
         let mut h = crate::scenario::Harness::new();
         let path = h.dir.join("dome.stl");
         std::fs::write(&path, dome_stl(300)).unwrap();
@@ -3564,18 +3599,37 @@ mod tests {
         control_net(&mut h);
         h.frames(2);
         let start = kind(&h).shown_net.clone();
-        let k = 3 * 8 + 3;
-        let mut each = Vec::new();
-        for round in 0..5 {
-            let from = start[k] + Vec3::new(0.0, 0.0, f64::from(round));
-            let to = from + Vec3::new(0.0, 0.0, 1.0);
-            let steps = 30;
-            let t = std::time::Instant::now();
-            h.step(&json!({"drag": [{"world": [from.x, from.y, from.z]}, {"world": [to.x, to.y, to.z]}], "steps": steps})).unwrap();
-            each.push(t.elapsed().as_secs_f64() * 1000.0 / f64::from(steps));
-            h.frames(2);
+        (h, start, 3 * 8 + 3)
+    }
+
+    /// A frame of a drag on the dense dome does the work the drag's fixes sized it for, free or
+    /// onto the scan, however busy the machine (its ms are [`an_edit_surface_drag_stays_within_its_budget`],
+    /// by hand): the refit fits a sample of the scan, not every point of it; a colouring slower
+    /// than the frame's budget is not measured again on each frame (it was, at 99 ms a frame);
+    /// and the scan is not looked for again until the drag is let go, when it is coloured at once.
+    #[test]
+    fn an_edit_surface_drag_frame_does_the_work_it_was_sized_for() {
+        for onto in [false, true] {
+            let (mut h, start, k) = dense_drag(onto);
+            let sample = super::loaded(kind(&h)).map_or(0, |l| l.sample.len());
+            assert!(sample > 0 && sample <= super::PREVIEW_POINTS + 1, "the refit's sample of the scan: {sample} points");
+            assert!(kind(&h).shade.is_some(), "the scan coloured by its distance");
+            // A colouring as slow as a large scan's on a slow machine, measured just now.
+            let at = crate::now_ms();
+            if let Some(Kind::ScanEditSurface(e)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                e.shade_ms = 1.0e6;
+                e.shade_at = at;
+            }
+            super::DRAG_WORK.with(|w| w.set((0, 0)));
+            let (from, to) = (start[k], start[k] + Vec3::new(0.0, 0.0, 1.0));
+            h.step(&json!({"drag": [{"world": [from.x, from.y, from.z]}, {"world": [to.x, to.y, to.z]}], "steps": 30})).unwrap();
+            let (frames, measured) = super::DRAG_WORK.with(std::cell::Cell::get);
+            let which = if onto { " onto the scan" } else { "" };
+            assert!(frames >= 10, "the drag{which} showed the surface as it went: {frames} frames");
+            assert_eq!(measured, 0, "the slow colouring{which} not measured again while the drag goes ({frames} frames)");
+            assert!(!kind(&h).restudy, "the scan not looked for again after a short drag{which}");
+            assert!(kind(&h).shade_at > at, "coloured at once when let go{which}");
         }
-        each
     }
 
     /// A handle of a fitted surface dragged up through the viewport's own input moves its point and
@@ -3783,7 +3837,7 @@ mod tests {
         h.step(&json!({"click": {"world": [mid.x, mid.y, mid.z]}})).unwrap();
         h.frames(2);
         assert_eq!(kind(&h).adding.as_ref().and_then(|a| a.side), Some((f, side)), "the edge taken");
-        let top = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+        let top = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
         // Near the middle, clear of the panels round the view.
         for (x, y) in [(38.0, 20.0), (38.0, 40.0)] {
             h.step(&json!({"click": {"world": [x, y, top(x, y)]}})).unwrap();
@@ -3880,7 +3934,7 @@ mod tests {
         h.step(&json!({"view_anim": "top"})).unwrap();
         h.app.start("scan.fit_surface");
         h.frames(2);
-        let top = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+        let top = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
         h.step(&json!({"click": {"world": [30.0, 30.0, top(30.0, 30.0)]}})).unwrap();
         h.frames(2);
         let marks = gpu_fit_marks(&h.app).expect("the area marked");
@@ -4057,7 +4111,7 @@ mod tests {
         let mid = side.at(&k.shown[f], 0.5).unwrap();
         h.step(&json!({"click": {"world": [mid.x, mid.y, mid.z]}})).unwrap();
         h.frames(2);
-        let top = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+        let top = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
         for (x, y) in [(38.0, 20.0), (38.0, 40.0)] {
             h.step(&json!({"click": {"world": [x, y, top(x, y)]}})).unwrap();
             h.frames(2);
@@ -4125,7 +4179,7 @@ mod tests {
         h.step(&json!({"view_anim": "top"})).unwrap();
         h.app.start("scan.fit_surface");
         h.frames(2);
-        let top = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+        let top = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
         h.step(&json!({"click": {"world": [31.0, 29.0, top(31.0, 29.0)]}})).unwrap();
         h.frames(2);
         assert!(gpu_fit_marks(&h.app).is_some(), "the point clicked on the scan");
@@ -4222,7 +4276,7 @@ mod tests {
         h.app.preferences.edit_surface_drags_onto_scan = true;
         h.app.start("scan.edit_surface");
         h.frames(3);
-        let dome = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+        let dome = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
         let middle = 2 * 5 + 2;
         let height = |k: &EditSurface| k.shown_dots[middle].at.z - dome(k.shown_dots[middle].at.x, k.shown_dots[middle].at.y);
         if let Some(Kind::ScanEditSurface(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
@@ -4446,7 +4500,7 @@ mod tests {
         let edge = side.at(&k.shown[f], 0.5).unwrap();
         h.step(&json!({"click": {"world": [edge.x, edge.y, edge.z]}})).unwrap();
         h.frames(2);
-        let top = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+        let top = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
         for (x, y) in [(38.0, 20.0), (38.0, 40.0)] {
             h.step(&json!({"click": {"world": [x, y, top(x, y)]}})).unwrap();
             h.frames(2);
@@ -4581,7 +4635,7 @@ mod tests {
             assert!(e.half_offer.is_some() && e.faces.len() == 2, "both halves stay, one can go");
             e.keeping_half = true;
         }
-        let top = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+        let top = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
         h.step(&json!({"click": {"world": [20.0, 30.0, top(20.0, 30.0)]}})).unwrap();
         h.frames(2);
         let k = kind(&h).clone();
@@ -4658,7 +4712,7 @@ mod tests {
         h.app.start("scan.edit_surface");
         h.frames(3);
         assert!(h.app.preferences.edit_surface_brush_keys, "on by default");
-        let dome = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+        let dome = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
         let middle = 2 * 5 + 2;
         let height = |k: &EditSurface| k.shown_dots[middle].at.z - dome(k.shown_dots[middle].at.x, k.shown_dots[middle].at.y);
         if let Some(Kind::ScanEditSurface(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {

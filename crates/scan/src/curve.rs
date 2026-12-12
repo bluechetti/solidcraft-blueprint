@@ -275,6 +275,7 @@ pub fn fit(laid: &Laid, tolerance: f64) -> Fitted {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath as _;
 
     /// A cylinder of radius `r` along Y, from y = 0 to `length`, `n` × `n` squares round and along.
     fn cylinder(r: f64, length: f64, n: u32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
@@ -282,7 +283,7 @@ mod tests {
         for j in 0..=n {
             for i in 0..n {
                 let a = std::f64::consts::TAU * f64::from(i) / f64::from(n);
-                positions.push(Vec3::new(r * a.cos(), length * f64::from(j) / f64::from(n), r * a.sin()));
+                positions.push(Vec3::new(r * a.det_cos(), length * f64::from(j) / f64::from(n), r * a.det_sin()));
             }
         }
         let mut triangles = Vec::new();

@@ -3,8 +3,8 @@
 //! and the edges filleted at the radius measured (rounded to a step), an ordinary Fillet feature.
 //! Measuring alone changes nothing.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_scan::fillet::{self, Measured, Station};
 
