@@ -8,8 +8,10 @@
 //! point in workpiece coordinates, or the block's end when nothing
 //! tripped), G90 / G91, G54..G59 and their registers `#5221 + 20 x slot +
 //! axis`, G10 L2 (set in G90, add in G91), G28 (the program's reference
-//! return: leaves the part, not swept), `#n = expr`, `IF[..]THEN` /
-//! `IF[..]GOTOn`, `#3000` (alarm) and `#3006` / M0 (operator stop).
+//! return: leaves the part, not swept), G53 (a move in machine
+//! coordinates: the lift to the safe Z before a first traverse, #5201),
+//! `#n = expr`, `IF[..]THEN` / `IF[..]GOTOn`, `#3000` (alarm) and `#3006`
+//! / M0 (operator stop).
 //! Anything else is an error: an unmodelled word must fail the test,
 //! never pass it.
 //!
@@ -214,7 +216,7 @@ impl Ctl<'_> {
             words.push((l, cur.unary(self)?));
         }
         let get = |l: char| words.iter().find(|(c, _)| *c == l).map(|(_, v)| *v);
-        let (mut skip, mut g10, mut home) = (false, false, false);
+        let (mut skip, mut g10, mut home, mut mach) = (false, false, false, false);
         for (l, v) in &words {
             let code = (v * 10.0).round() as i64;
             match (l, code) {
@@ -224,6 +226,7 @@ impl Ctl<'_> {
                 ('G', 910) => self.abs = false,
                 ('G', 100) => g10 = true,
                 ('G', 280) => home = true,
+                ('G', 530) => mach = true,
                 ('G', 540..=590) if code % 10 == 0 => self.active = (code / 10 - 54) as usize,
                 // G21: the program's unit (#901) - this reader works in mm;
                 // G20 (inch) stays unmodelled, so an inch program is an error.
@@ -265,14 +268,16 @@ impl Ctl<'_> {
         // #1633: a Z-only absolute move from an unknown position (the
         // first traverse's stated height): X/Y stay unknown - away from
         // the part, as after a reference return - and Z is known.
+        // #5201: G53 states machine coordinates - no work offset.
+        let base: Pt = if mach { [0.0; 3] } else { self.offsets[self.active] };
         if let (None, None, Some(z), None, true, false) = (given[0], given[1], given[2], self.pos, self.abs, skip) {
-            self.z_only = Some(self.offsets[self.active][2] + z);
+            self.z_only = Some(base[2] + z);
             return Ok(Flow::Next);
         }
         let mut end = [0.0; 3];
         for a in 0..3 {
             end[a] = match (given[a], self.pos, self.abs) {
-                (Some(v), _, true) => self.offsets[self.active][a] + v,
+                (Some(v), _, true) => base[a] + v,
                 (Some(v), Some(p), false) => p[a] + v,
                 (None, Some(p), _) => p[a],
                 (None, None, _) if a == 2 && self.z_only.is_some() => self.z_only.unwrap_or_default(),

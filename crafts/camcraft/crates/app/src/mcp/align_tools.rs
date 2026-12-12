@@ -15,6 +15,7 @@ use super::pick::{pick_list_schema, pick_of, picks_of};
 use super::setup_tools::{cmd_err, loc_view, obj, setup_or_active};
 use super::tools::{Tool, opt_str, req_str};
 use crate::commands::{AlignPartToSetup, BoxPoint, OriginAt, SetWcsOrigin};
+use crate::setup_turn::TurnPivot;
 use crate::cl::ArcPlane;
 use crate::pick::{AxisPick, InPlaneAxes, InPlaneAxis, PlaneLay, PointsLay, TargetAxis, in_plane_turn_deg, plane_side, points_side};
 use crate::script::{Env, fnum};
@@ -28,6 +29,12 @@ pub(super) const TOOLS: &[Tool] = &[
         description: "Align a picked cylinder or bore wall (a list_features patch id) to target x, y or z (default z), then turn angle_deg (default 0) about that axis. flip reverses the wall axis. Uses the GUI's checked alignment command, including its axis landing proof; one undo step. Refuses unknown setups or models, non-cylinder picks, unusable frames and unchanged poses by name.",
         schema: s_align_part_cylinder,
         run: align_part_cylinder,
+    },
+    Tool {
+        name: "turn_part",
+        description: "Turn a setup's parts to angles about X, then Y, then Z (`deg`: [x, y, z] in degrees, from as modelled), or BY them from where the parts sit now (`by`: true), as the Setups page's turn rows do. `pivot` \"wcs_origin\" (default) keeps the part's point on the setup's WCS origin on it; \"part_centre\" keeps the centre of the parts' bounds put. One undo step. Refuses unknown setups, angles that are not finite numbers, no part, and a turn that changes nothing, by name.",
+        schema: s_turn_part,
+        run: turn_part,
     },
     Tool {
         name: "place_setup_origin",
@@ -70,6 +77,28 @@ fn align_part_cylinder(env: &mut Env, a: &Map<String, Value>) -> Result<Value, S
     };
     let cmd = AlignPartToSetup::align_from_cylinder(&env.world, &setup, &pick, target, angle, flag(a, "flip")?)
         .map_err(cmd_err)?;
+    env.history.execute(&env.world, cmd);
+    let held = setup_align::stored(&env.world, &setup);
+    Ok(json!({ "setup": setup, "alignment": held.as_ref().map(loc_view), "description": setup_align::describe(held) }))
+}
+
+fn turn_part(env: &mut Env, a: &Map<String, Value>) -> Result<Value, String> {
+    let setup = setup_or_active(env, a)?.ok_or("no setup is declared - add_setup first")?;
+    let deg = match a.get("deg").and_then(Value::as_array).map(|v| v.iter().map(Value::as_f64).collect::<Option<Vec<f64>>>()) {
+        Some(Some(v)) if v.len() == 3 => [v[0], v[1], v[2]],
+        _ => return Err("\"deg\" must be [x, y, z], three numbers in degrees".into()),
+    };
+    let pivot = match opt_str(a, "pivot")? {
+        None | Some("wcs_origin") => TurnPivot::WcsOrigin,
+        Some("part_centre") => TurnPivot::PartCentre,
+        Some(other) => return Err(format!("\"pivot\" must be wcs_origin or part_centre, got \"{other}\"")),
+    };
+    let cmd = if flag(a, "by")? {
+        AlignPartToSetup::turn_by(&env.world, &setup, deg, pivot)
+    } else {
+        AlignPartToSetup::turn(&env.world, &setup, deg, pivot)
+    }
+    .map_err(cmd_err)?;
     env.history.execute(&env.world, cmd);
     let held = setup_align::stored(&env.world, &setup);
     Ok(json!({ "setup": setup, "alignment": held.as_ref().map(loc_view), "description": setup_align::describe(held) }))
@@ -118,6 +147,15 @@ fn s_align_part_cylinder() -> Value {
         "angle_deg": { "type": "number", "default": 0 },
         "flip": { "type": "boolean", "default": false }
     }), &["pick"])
+}
+
+fn s_turn_part() -> Value {
+    obj(json!({
+        "setup": { "type": "string", "description": "Declared setup; defaults to the active one." },
+        "deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Degrees about X, then Y, then Z." },
+        "by": { "type": "boolean", "default": false, "description": "Turn by the angles from where the parts sit now, not to them from as modelled." },
+        "pivot": { "type": "string", "enum": ["wcs_origin", "part_centre"], "default": "wcs_origin" }
+    }), &["deg"])
 }
 
 fn s_place_setup_origin() -> Value {

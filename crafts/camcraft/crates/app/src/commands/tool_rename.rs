@@ -92,6 +92,13 @@ fn rename(world: &World, old: &str, new: &str, operations: &[String]) {
         .filter(|(_, e)| model::operation_of(world, e).is_some() && status_of(world, e) == OpStatus::Ok)
         .map(|(_, e)| e)
         .collect();
+    // #4480: a failure record that applies keeps applying after the
+    // rename, for the same reason (its stamp is taken again too).
+    let failed: Vec<Entity> = model::named_entities(world)
+        .into_iter()
+        .filter(|(_, e)| model::operation_of(world, e).is_some() && status_of(world, e) == OpStatus::Failed)
+        .map(|(_, e)| e)
+        .collect();
     if let Some(tool) = model::find_by_name(world, old) {
         tool.entity_view(world).set(Name(new.to_string()));
     }
@@ -113,6 +120,18 @@ fn rename(world: &World, old: &str, new: &str, operations: &[String]) {
         {
             op.stamp = Some(stamp);
             e.entity_view(world).set(op);
+        }
+    }
+    for e in failed {
+        let (Some(op), Some(mut f)) = (model::operation_of(world, &e), crate::operation::failure_of(world, &e)) else {
+            continue;
+        };
+        let name = model::name_of(world, &e).unwrap_or_default();
+        if let Some(stamp) = op_stamp(world, &op, &name)
+            && f.stamp != stamp
+        {
+            f.stamp = stamp;
+            e.entity_view(world).set(f);
         }
     }
 }

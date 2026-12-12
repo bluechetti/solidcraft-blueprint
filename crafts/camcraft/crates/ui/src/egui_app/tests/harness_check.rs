@@ -1,14 +1,14 @@
-//! The harness's own unnamed-widget check (egui_app/test_harness.rs):
-//! it skips only the dock's resize handles. An unnamed button, and an
-//! unnamed splitter that the dock did not draw, still fail it.
+//! The harness's own unnamed-widget check (egui_app/test_harness.rs): an
+//! unnamed button and an unnamed splitter fail it. #5229: it skips
+//! nothing any more (the old dock's unnamed handles are gone).
 //! Provenance: our own accessibility law over the AccessKit tree.
 
 use super::*;
-use crate::egui_app::test_harness::{is_dock_splitter, unnamed_widgets};
+use crate::egui_app::test_harness::unnamed_widgets;
 use egui::accesskit::Role;
 use egui_kittest::kittest::NodeT;
 
-/// An unnamed widget of our own, beside the dock's splitters.
+/// An unnamed widget of our own.
 fn unnamed_button(ui: &mut egui::Ui) {
     ui.add(egui::Button::new(""));
 }
@@ -24,7 +24,7 @@ fn an_unnamed_button_fails_the_harness_check() {
 fn the_harness_check_lists_an_unnamed_button_and_an_unnamed_splitter() {
     let h = Harness::builder().with_accessibility_check(false).build_ui(|ui| {
         unnamed_button(ui);
-        // A splitter that is not the dock's: no fraction range, no actions.
+        // An unnamed splitter.
         let r = ui.allocate_response(egui::vec2(4.0, 40.0), egui::Sense::click_and_drag());
         r.widget_info(|| egui::WidgetInfo::new(Role::Splitter));
     });
@@ -34,15 +34,11 @@ fn the_harness_check_lists_an_unnamed_button_and_an_unnamed_splitter() {
     assert!(found.iter().any(|l| l.starts_with("Splitter")), "{found:?}");
 }
 
+/// #5229: the seeded shell, its cards, tabs and resize handles drawn by
+/// the kit's panel host, has no unnamed input widget: no skip rule needed.
 #[test]
-fn the_shell_dock_splitters_are_the_only_skipped_widgets() {
+fn the_shell_has_no_unnamed_widget_and_no_skip_rule() {
     let h = shell_harness();
-    let skipped: Vec<_> = h
-        .root()
-        .children_recursive()
-        .map(|n| n.accesskit_node())
-        .filter(|n| n.label().is_none_or(|l| l.trim().is_empty()) && is_dock_splitter(n))
-        .collect();
-    assert!(!skipped.is_empty(), "the seeded shell has dock splitters");
-    assert!(unnamed_widgets(&h).is_empty(), "{:?}", unnamed_widgets(&h));
+    let splitters = h.root().children_recursive().map(|n| n.accesskit_node()).filter(|n| n.role() == Role::Splitter).count();
+    assert!(unnamed_widgets(&h).is_empty(), "{:?} ({splitters} splitters)", unnamed_widgets(&h));
 }

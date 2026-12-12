@@ -31,7 +31,35 @@ const CIRCLE: usize = 2;
 /// A button row's height, and the compass cells' size cap.
 const BUTTON_H: f32 = 24.0;
 /// The group holding the setup's work offset picker (#1648; drawn by `pages.rs`).
+#[cfg(test)]
 pub(super) const OFFSET_GROUP: &str = "Work offset (G54-G59)";
+
+/// The WCS page's work-offset group title using the post's own offset words (#6132):
+/// e.g. `"Work offset (G54-G59)"` on Fanuc, `"Work offset (preset 1-6)"` on Heidenhain Klartext.
+pub(super) fn offset_group_title(
+    world: &flecs_ecs::prelude::World,
+    setup: Option<&str>,
+) -> String {
+    let table = camcraft_app::setup::work_offset_names(world, setup);
+    let first = table.names.first().map(String::as_str).unwrap_or("");
+    let last = table.names.last().map(String::as_str).unwrap_or("");
+    if first.is_empty() || last.is_empty() {
+        return if table.max > 0 {
+            format!("Work offset (1-{})", table.max)
+        } else {
+            "Work offset".to_owned()
+        };
+    }
+    if first == last {
+        return format!("Work offset ({first})");
+    }
+    if let Some((prefix, _)) = first.rsplit_once(' ')
+        && let Some(suffix) = last.strip_prefix(prefix).and_then(|s| s.strip_prefix(' '))
+    {
+        return format!("Work offset ({first}-{suffix})");
+    }
+    format!("Work offset ({first}-{last})")
+}
 const CELL_MAX: Vec2 = Vec2::new(72.0, 30.0);
 
 /// The quarter turns, two rows of three: (label, setup axis, sign).
@@ -118,8 +146,13 @@ fn turn_row(ui: &mut Ui, row: &[(&str, usize, f64); 3], size: Vec2, is_mill: boo
             let enabled = !is_mill || axis == 2;
             let resp = ui
                 .add_enabled_ui(enabled, |ui| ui.add_sized(size, Button::new(label)))
-                .inner
-                .on_disabled_hover_text(MILL_TILT_HINT);
+                .inner;
+            if !enabled {
+                // #5494: the reason is the hover text and, as for the
+                // #1119 names, the button's accessible description.
+                resp.ctx.accesskit_node_builder(resp.id, |b| b.set_description(MILL_TILT_HINT));
+            }
+            let resp = resp.on_disabled_hover_text(MILL_TILT_HINT);
             if resp.clicked() {
                 hit = Some(i);
             }
@@ -160,7 +193,7 @@ fn flip_row(ui: &mut Ui, state: &mut State, size: Vec2) {
     ui.horizontal(|ui| {
         for (i, label) in FLIPS.iter().enumerate() {
             let on = flip.get(i).copied().unwrap_or(false);
-            if ui.add_sized(size, Button::selectable(on, *label)).clicked() {
+            if ui.add_sized(size, Button::new(*label).selected(on)).clicked() {
                 hit = Some(i);
             }
         }

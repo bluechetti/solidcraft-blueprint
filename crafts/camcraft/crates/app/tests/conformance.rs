@@ -70,7 +70,8 @@ fn family(names: &[&str]) -> Vec<(&'static str, &'static str)> {
 }
 
 /// The families that are not milling dialects: the registry's own lists.
-const NON_MILL: [&[&str]; 4] = [posting::LATHE_POSTS, posting::PLASMA_POSTS, posting::WIRE_POSTS, posting::SINKER_POSTS];
+const NON_MILL: [&[&str]; 5] =
+    [posting::LATHE_POSTS, posting::PLASMA_POSTS, posting::WIRE_POSTS, posting::SINKER_POSTS, posting::LASER_POSTS];
 
 /// Fanuc's goldens are at the top of `golden/nc/` (M1.7b); each other
 /// milling dialect has a subdirectory with its stem as the name.

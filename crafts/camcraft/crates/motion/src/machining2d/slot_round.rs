@@ -24,7 +24,8 @@ use crate::cl::{MoveKind, Toolpath};
 use crate::geo2d::Point2;
 
 use super::face::{GenError, band};
-use super::slots::{SlotParams, slot};
+use super::slot_predrilled::slot;
+use super::slots::SlotParams;
 
 /// Slack on the radius comparisons, mm: a floor radius typed as the
 /// ball radius is the ball radius.

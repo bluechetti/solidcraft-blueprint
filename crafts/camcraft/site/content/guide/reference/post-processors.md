@@ -40,11 +40,12 @@ tests that behavior. A declaration does not implement controller support.
 | `probeAxisInversion` | Implements verified probing on mirrored machine axes. |
 | `threadHands` | Reads `SpindleDirection` and writes the spindle direction needed for the thread hand. |
 | `workOffsetIndex` | Receives `WorkOffset` as a 1-based number. Without it, offsets 1–6 arrive as `G54`–`G59`. |
-| `manualToolChange` | Array of the manual tool change modes that the post writes, for example `["manual-retract-top"]`. A machine whose `tooling.tool_change` is `manual` or `manual-retract-top` is refused by name unless the post declares that mode. |
-| `workOffsetMax` | Highest supported offset number; default 6. A valid declaration is a whole number from 1 to 255. |
+| `workOffsetMax` | Highest supported offset number; default 6. A valid declaration is a whole number from 1 to 1000. |
+| `failOnWarning` | `true` refuses the complete program if the engine or the script reports a warning. |
 | `continuousThreading` | Implements chip-break dips as one synchronized chain. The controller manual must support synchronization across consecutive blocks. |
 | `rotariesBeforeTraverse` | `true` says the script turns the rotary axes to each section's pose at the safe Z before the first X/Y traverse. The first-traverse check then reads the work at the operation's own pose. Without it, the check reads every pose that the previous program can leave. A user's own script that declares it gets a note on the path. |
 | `uprightReturn` | `true` says the script retracts to a safe height and turns the rotary axes to zero at the start of each section that follows a tilted section, before its first X/Y traverse. Without it, the engine refuses by name a section that starts with no stated angle after a section that left a rotary axis off zero. |
+| `traverseAtAxisTop` | `true` says the script, in each section, retracts the tool axis to the top of its travel, stops for the operator's check of the tip height and the X/Y path, makes the first X/Y traverse at that top, and then descends to the programmed start in the column of the start point. At post time the first-traverse check then reads the clearance height against the stock top and against the fixtures in that column only. Without it, the check reads the clearance height against each fixture of the setup. Only a shipped post is taken at this declaration: a user's own script is read without it. The Heidenhain Klartext post sets it. |
 | `manualToolChange` | A list of the manual tool change modes for which the script writes a stop, so that the operator can check each tool change, for example `["manual-retract-top"]`. The modes are those of the machine's `tooling.tool_change`: `manual` and `manual-retract-top`. If the machine states a manual mode that the script does not list, the engine refuses by name, with the post and the machine, before a hook runs. A script that lists a mode can also refuse each machine that its stop sequence was not checked on, because the retract and the stop depend on machine parameters. |
 | `trunnionInverseKinematics` | `true` says the script posts a simultaneous 5-axis section on an AC table-table machine without RTCP (`controller.rtcp: false`). The engine solves each block into machine `X Y Z A C` (B is 0) and gives each feed block its inverse-time feed as `InverseTimeFeed` (min^-1, for G93; null on a rapid and on the first positioning block). `FeedRate` keeps mm/min. The engine refuses by name an arc, a canned cycle, cutter compensation, a probing, threading, torch or jet record, incomplete trunnion geometry, and a solved pose outside the stated linear travel. Without it, the script gets the stream unchanged. |
 | `trunnionDatum` | `true` says the script reads the trunnion mount of the setup (`PARAM TrunnionAPivot`, `TrunnionWcsOffset`, `TrunnionWorkDatum`, each `X Y Z` in mm) and writes each block of the section from that work datum. An absent PARAM keeps its default: the `A.pivot` of the machine file, a zero part offset, the datum on the C platter centre. Without it, the engine refuses by name a section that states one of the three. The exception is a simultaneous section that the `trunnionInverseKinematics` pass posts. |
@@ -59,11 +60,27 @@ tests that behavior. A declaration does not implement controller support.
 | `floatingTapping` | Implements explicitly requested floating-holder tapping. It does not change rigid tapping into floating tapping. |
 | `fineBoring` | Implements a fine-boring cycle with its measured lateral shift. |
 | `millSpindleReverse` | Implements M04 for a left-hand-cut milling tool. |
+| `leftHandTapping` | Reads `TapHand left` and writes a left-hand tapping cycle (G74 under M04 on the Haas post). Without it, a left-hand tap is refused. |
 | `wcsRotation` | Implements control-side WCS rotation. The machine must also state coordinate rotation support. |
 | `toolChangeMacros` | Optional `{before: "...", after: "..."}` NC strings around the first tool change and each different tool number. Repeated tool numbers still call the hook. |
 
 Define `workOffsetName(n)` to show the controller's name for indexed
 offset `n` in the UI. It is a display helper, not a motion hook.
+A part-in-spindle setup posts each section at the work offset of the table
+station of its tool, not at the work offset slot of the setup. The turned
+work offset refusal names that station word. The NC simulation does the
+same for an active part-in-spindle setup: a program that states a station
+word is refused by name (the word, the table tool and the setup, and a
+caller-supplied origin does not lift it), and a word that no station in use
+states is refused as a mismatch that names the station words. The post
+lays such a section on the XZ meridian and mirrors a `+X` station, which the
+simulation frame cannot invert. The posted G-code does not change.
+A turned work offset on a part-in-spindle setup is refused with its reason:
+the table station section is the part's position seen from the tool on the
+table, and it carries no WCS rotation. The NC simulation refuses a turned
+WCS too, because it maps a square WCS only (an origin and an axis sign, no
+rotation).
+
 An undeclared `serves` does not admit plasma or EDM work. On other machines,
 the app also checks whether the post uses a milling or turning dialect.
 
@@ -145,6 +162,10 @@ assigning record indices for the trace.
 | `PLASMA KERF… [CONTROL] [PIERCE…] [CUTH…] [DELAY…] [AUTOFEED] [REVERSED]` | Section kerf, heights, delay, compensation and feed mode. Unstated heights and delay belong to controller automation. |
 | `TORCH ON Cid OUTER` / `INNER` / `OPEN`, optionally `PARENTid SMALLfactor` | Start a contour; SMALL is a feed factor multiplied by 1000. |
 | `TORCH OFF Cid` | End the same contour. No rapid is allowed while lit. |
+| `MARK` | One mark (a center punch) at the end of the previous motion record. |
+| `THC OFF` / `THC ON`, `SIGNAL ON` / `SIGNAL OFF name` | Plasma torch height lock and named signals. |
+| `WATERJET [ABRASIVE] [DWELL…] [LAG…]` | A waterjet section's header, before its `SECTION`. |
+| `JET ON Cid OUTER` / `INNER` / `OPEN`, `JET OFF Cid` | Open or close the jet for one contour. |
 | `START X i Y i Z i` / `END` | Legacy position markers, consumed without a hook. |
 
 Cycle types are `SPOT`, `DRILL`, `PECK`, `DEEP`, `TAP`, `FLOATINGTAP`,
@@ -152,7 +173,7 @@ Cycle types are `SPOT`, `DRILL`, `PECK`, `DEEP`, `TAP`, `FLOATINGTAP`,
 or separated keyed words, such as `X1000`, `X 1000`, `X:1000`, or `X=1000`.
 Thread records require `X Y Z EX EY EZ MAJOR MINOR LEAD HEIGHT FIRST MIN
 FINISH ANGLE SPRING PULLOUT HAND`; optional flags are `ALT 1`, `REP 1`,
-and `DIP 1`. LEAD is a decimal millimetre value; ANGLE is degrees.
+`DIP 1` and `AIR 1` (the cycle's rapid infeed is in free air). LEAD is a decimal millimetre value; ANGLE is degrees.
 The other geometry words are micrometres. HAND is `right` or `left`.
 
 ## Properties available to hooks
@@ -168,7 +189,7 @@ The engine applies declared WCS and machine-axis transforms before hooks.
 | `StartX`, `StartY`, `StartZ`; `X`, `Y`, `Z` | Point before the record and its endpoint, in mm. Cycle XYZ is center XY and bottom Z. |
 | `A`, `B`, `C` | Optional commanded angles in degrees. |
 | `IJKIncrement`; `CircularPlane`; `CircularDirection` | Absolute center object `{I,J}`, `{I,K}`, or `{J,K}`; plane `XY`, `XZ`, `YZ`; direction `CW` or `CCW`. |
-| `FeedRate`; `FeedReference` | Feed in mm/min; optional reference `surface`. |
+| `FeedRate` | Feed in mm/min. |
 | `ToolNumber`, `ToolName`, `ToolDiameter`, `ToolKind`, `ToolCornerRadius` | Tool identity and geometry. Corner radius is included only when positive. |
 | `SpindleSpeed`, `SpindleDirection`, `MillSpindle`, `LiveTool` | RPM; optional `reverse` spindle requests; optional `radial` live-tool work. |
 | `WorkOffset`; `OriginX`, `OriginY`, `OriginZ` | Offset index or legacy G-word, and setup origin in mm. |
@@ -266,7 +287,7 @@ the text in this table. Read those names to locate the affected setting.
 | `does not declare afterModes` | Use Continue, select a suitable Between setups mode, or use a post that writes the required stop/home. |
 | `does not declare liveTooling`, `threadHands`, `continuousThreading`, or `millSpindleReverse` | The post cannot express the requested spindle/thread behavior. Select a tested supporting post; do not add a flag alone. |
 | `floatingTapping is not declared` / fine-boring shift or capability | Use a post that implements that cycle. For fine boring, verify the generated lateral shift. |
-| `work offset … is not a work offset number` | Set an integer offset from 1 to 255, subject to the post's limit. |
+| `work offset … is not a work offset number` | Set an integer offset from 1 to 1000, subject to the post's limit. |
 | `does not declare workOffsetIndex` / `expresses work offsets 1-… only` | Select an offset the control/post supports or use a supporting post. |
 | `axisInversion` / `probeAxisInversion` / inverted-axis refusal | Use a post tested for the actual axis configuration. Correct an unsupported machine axis definition. |
 | `WcsRotation Control` / `wcsRotation` | Use Bake into XY or a supported controller and post. Control rotation cannot combine with inverted axes. |
@@ -297,6 +318,9 @@ Installed builds can invoke `post` directly (`post.exe` on Windows).
 Add `--machine path/to/machine.mch` to provide machine facts.
 Add repeatable `--option key=value` for declared options; the tool validates
 the key, type, and range. `--units` accepts only `mm` or `inch`.
+`--program <n>` sets the program number of the O-word (1 to 99999), and
+`--comment <text>` the program comment on the O-word's line. For example,
+`--option airTest=true` gives a Haas air-test program.
 The three positional paths are always script, input stream, output program.
 
 Read `example.nc`, the warning list, and `trace.txt`. A trace block names
@@ -309,6 +333,10 @@ output and returns success even when the engine reports warnings.
 Warnings go to stderr, or to `--log` when supplied. A log is written only
 when warnings exist, so an old log can be stale; use fresh paths for each
 run. Parse, script, option, and file errors return failure.
+The tool writes the program, the log and the trace to a temporary file
+beside the target and then renames it over the target. If a write fails,
+the error names the file, and a program that was already at that path
+stays as it was: no half-written program is left under its name.
 Do not send this debugging output to a machine as a verified program.
 
 ## Small complete example

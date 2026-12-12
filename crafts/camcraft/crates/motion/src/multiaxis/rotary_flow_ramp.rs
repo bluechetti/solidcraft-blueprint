@@ -20,6 +20,7 @@ use crate::geometry::{Point3, Triangle};
 use crate::machining2d::GenError;
 
 use super::axis::Axis;
+use super::radial_drop::RadialDrop;
 use super::rotary_flow_pass::{PUSH_CAP, PassOut, PushFail, Walk, ball_center, blend_track, station};
 use super::rotary_flow_unwrap::{Basis, Unwrapped};
 
@@ -57,12 +58,14 @@ pub(super) fn flow_ramp(
     t1: f64,
     r: f64,
     tol: f64,
+    drop: &RadialDrop,
 ) -> Result<PassOut, GenError> {
     let at = |f: f64| -> Result<Point3, GenError> {
         let x = x0 + (x1 - x0) * f;
         let t = t0 + (t1 - t0) * f;
         let (th, v, rho) = blend_track(a, b, t, x);
-        ball_center(ax, basis, facets, boxes, th, v, rho, r, tol).map_err(|why| {
+        let contact = drop.centre_radius(v, th);
+        ball_center(ax, basis, facets, boxes, th, v, rho, r, tol, contact).map_err(|why| {
             let msg = match why {
                 PushFail::Blocked => format!(
                     "the spiral seam at cross {t:.2} place {x:.2} cannot push the ball clear \
@@ -73,6 +76,13 @@ pub(super) fn flow_ramp(
                      that a {:.3} mm push-out step is lost in the float spacing",
                     0.25 * r
                 ),
+                PushFail::OutOfReach => {
+                    let at = format!("the spiral seam at cross {t:.2} place {x:.2}");
+                    return GenError::invalid_at(
+                        PushFail::reach_words(&at, basis.shift, rho, r),
+                        station(ax, basis, th, v, rho),
+                    );
+                }
             };
             GenError::invalid_at(format!("Rotary Flow: {msg}"), station(ax, basis, th, v, rho))
         })
@@ -92,6 +102,8 @@ pub(super) fn flow_ramp(
         boxes,
         r,
         tol,
+        what: "Rotary Flow: the spiral seam",
+        kind: "Rotary Flow",
     };
     // The last point held in a local: the walk appends behind it, and
     // a ramp always appends at least its endpoint - no panic on a
@@ -133,7 +145,11 @@ pub(super) enum SeamLink {
 /// uncut (#5090 F1). The ramp's landing is then verified against the
 /// next pass's first station, the same blend read and push-out the
 /// pass's own march seeds from: a link that cannot reach that start
-/// falls back to the caller's hop with the reason named.
+/// falls back to the caller's hop with the reason named. `walks`
+/// states whether the previous and the next pass walk FORWARD (place
+/// 0 to 1) - the cut-sense law's answer per pass (#6288), never the
+/// climb flag itself: the ramp leaves the previous pass's end place
+/// and lands on the next pass's start place.
 #[allow(clippy::too_many_arguments)] // one seam's flat read
 pub(super) fn seam_link(
     ax: &Axis,
@@ -144,22 +160,24 @@ pub(super) fn seam_link(
     b: &Unwrapped,
     i_prev: usize,
     count: usize,
-    climb: bool,
+    walks: (bool, bool),
     cell: f64,
     r: f64,
     tol: f64,
+    drop: &RadialDrop,
 ) -> SeamLink {
     let (t0, t1) = (
         i_prev as f64 / (count - 1) as f64,
         (i_prev + 1) as f64 / (count - 1) as f64,
     );
-    let x_end = if climb { 1.0 } else { 0.0 };
-    let x_start = 1.0 - x_end;
+    let x_end = if walks.0 { 1.0 } else { 0.0 };
+    let x_start = if walks.1 { 0.0 } else { 1.0 };
     // The TRUE start of the next pass: the pass's own first station -
     // the same blend read and push-out its march seeds from.
     let pass_start: Result<Point3, String> = {
         let (th, v, rho) = blend_track(a, b, t1, x_start);
-        ball_center(ax, basis, facets, boxes, th, v, rho, r, tol).map_err(|why| match why {
+        let contact = drop.centre_radius(v, th);
+        ball_center(ax, basis, facets, boxes, th, v, rho, r, tol, contact).map_err(|why| match why {
             PushFail::Blocked => format!(
                 "the next pass's start at cross {t1:.2} cannot push the ball clear within \
                  {PUSH_CAP} radii - the band is narrower than the tool there"
@@ -168,6 +186,11 @@ pub(super) fn seam_link(
                 "the next pass's start at cross {t1:.2} stands so far from the axis that a \
                  {:.3} mm push-out step is lost in the float spacing",
                 0.25 * r
+            ),
+            PushFail::OutOfReach => format!(
+                "the next pass's start at cross {t1:.2} stands beyond the {:.3} mm lateral shift's \
+                 reach",
+                basis.shift
             ),
         })
     };
@@ -199,7 +222,7 @@ pub(super) fn seam_link(
     } else {
         (x_end, x_start)
     };
-    match flow_ramp(ax, basis, facets, boxes, a, b, x0, t0, x1, t1, r, tol) {
+    match flow_ramp(ax, basis, facets, boxes, a, b, x0, t0, x1, t1, r, tol, drop) {
         Ok(out) if out.centers.len() >= 2 => {
             // The class guard (#5090 F1): the link is only a Ramp if it
             // LANDS on the next pass's first station - `emit.pass`

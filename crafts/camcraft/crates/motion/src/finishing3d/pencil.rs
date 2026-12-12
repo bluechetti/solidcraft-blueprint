@@ -154,6 +154,7 @@ fn loci(
     let mut segs: Vec<Seg> = Vec::new();
     let mut flips = 0usize;
     let mut manifold = 0usize;
+    crate::progress::expect(keys.len()); // #4444: one progress step per shared edge
     for &(lo, hi) in &keys {
         crate::cancel::check()?; // #3035: a cancel point at each shared edge
         let list = &edges[&(lo, hi)];
@@ -260,6 +261,7 @@ fn loci(
         sups: &sups,
     };
     let (mut refused, mut trimmed, mut cut) = (0usize, 0usize, 0usize);
+    crate::progress::expect(runs.len()); // #4444: one progress step per corner run
     for run in &runs {
         crate::cancel::check()?; // #3035: a cancel point at each corner run
         let Some(run) = law.certify(run) else {

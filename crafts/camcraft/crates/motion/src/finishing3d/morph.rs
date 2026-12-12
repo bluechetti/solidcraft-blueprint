@@ -197,6 +197,7 @@ pub fn morph(facets: &[Triangle], p: &Finish3DParams) -> Result<Toolpath, GenErr
     };
     let mut runs: Vec<Vec<(Point2, f64)>> = Vec::new();
     let mut prev: Vec<Vec<Point2>> = Vec::new();
+    crate::progress::expect(zs.len()); // #4444: one progress step per loft level
     for (gi, &z_tip) in zs.iter().enumerate() {
         crate::cancel::check()?; // #3035: a cancel point at each loft level
         let loops = level_loops(facets, r, z_tip, &ds, p.climb)?;

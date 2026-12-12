@@ -90,13 +90,9 @@ pub fn find_sccache() -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// `cache_env` from the process environment, with the sccache answer check of #1690 (`cache_probe`).
 pub(crate) fn gate_cache_env() -> Vec<(&'static str, String)> {
-    cache_env(
-        find_sccache().as_deref(),
-        std::env::var_os("RUSTC_WRAPPER").is_some(),
-        std::env::var_os("CAMCRAFT_NO_SCCACHE").is_some_and(|v| v == "1"),
-        std::env::var_os("SCCACHE_CACHE_SIZE").is_some(),
-    )
+    crate::cache_probe::gate_env()
 }
 
 /// `git -C root <args>`, stdout as text; `Err` when git fails.
@@ -256,7 +252,7 @@ impl Run {
             return Ok(Done { name: s.name.clone(), ok: true, stall: false, secs: 0, note: "dry run".into(), built: None });
         }
         let cache = if direct.is_some() { Vec::new() } else { gate_cache_env() };
-        if !cache.is_empty() {
+        if cache.iter().any(|(k, v)| *k == "RUSTC_WRAPPER" && !v.is_empty()) {
             println!("     (compile cache: sccache on)");
             if std::env::var_os("CARGO_TARGET_DIR").is_some() {
                 println!("     note: CARGO_TARGET_DIR is set; sccache hashes it, so hits stop across worktrees - use the worktree's own target/ instead");

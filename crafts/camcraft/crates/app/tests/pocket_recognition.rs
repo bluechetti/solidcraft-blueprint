@@ -11,6 +11,9 @@
 //! app::commands (CreateOperation, GenerateOperation).
 
 mod pocket_support;
+// #5181: an open U notch a little wider than the tool.
+#[path = "pocket_recognition/open_notch.rs"]
+mod open_notch;
 
 use camcraft_app::cl::MoveKind;
 use camcraft_app::commands::{AddTool, CreateOperation, GenerateOperation, History, ImportModel, SetStock};
@@ -188,6 +191,7 @@ fn an_inside_out_mesh_is_refused_never_read_as_a_pocket() {
 
 fn machine(world: &World, h: &mut History, p: &Pocket, tool: &str, name: &str) -> OpParams {
     let base = OpParams::Face {
+        floor_stock: 0.0,
         holes: Default::default(),
         tilt: None,
         stepover: 3.0,

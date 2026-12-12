@@ -191,3 +191,61 @@ fn the_part_contour_under_a_stretch_follows_its_direction_of_travel() {
     assert_eq!(back.len(), 5, "{back:?}");
     assert!(near(back[1], 0.0, 0.0, 1e-9) && near(back[3], 10.0, 10.0, 1e-9), "{back:?}");
 }
+
+/// #5169: a suppressed automatic tab is left out, and the other automatic
+/// tabs keep the places they were laid at.
+#[test]
+fn a_suppressed_automatic_tab_is_left_out_and_the_others_stay_in_place() {
+    let (cs, all) = laid(&plate(), &auto(AutoTabs::Count(4))).unwrap();
+    let all = of(&cs, &all, ContourRole::Outer);
+    let t = SheetTabs { suppress: vec![Point2::new(50.0, 0.0)], ..auto(AutoTabs::Count(4)) };
+    let (cs, gaps) = laid(&plate(), &t).unwrap();
+    let outer = of(&cs, &gaps, ContourRole::Outer);
+    assert_eq!(outer.len(), 3, "{outer:?}");
+    assert!(!outer.iter().any(|g| near(g.mid, 50.0, -0.5, 1.0)), "the suppressed tab stays: {outer:?}");
+    for g in &outer {
+        assert!(all.iter().any(|a| a.no == g.no && dist(a.mid, g.mid) < 1e-9), "{} moved: {outer:?}", g.name());
+    }
+    // A hole's override tab is suppressed the same way; the outline keeps its four.
+    let hole = TabOverride { near: Point2::new(40.0, 30.0), auto: Some(AutoTabs::Count(2)) };
+    let (cs, gaps) = laid(&plate(), &SheetTabs { overrides: vec![hole], ..auto(AutoTabs::Count(4)) }).unwrap();
+    let first = of(&cs, &gaps, ContourRole::Inner)[0].mid;
+    let t = SheetTabs { overrides: vec![hole], suppress: vec![first], ..auto(AutoTabs::Count(4)) };
+    let (cs, gaps) = laid(&plate(), &t).unwrap();
+    assert_eq!(of(&cs, &gaps, ContourRole::Inner).len(), 1);
+    assert_eq!(of(&cs, &gaps, ContourRole::Outer).len(), 4);
+    // All tabs of a contour suppressed: its ring is cut whole.
+    let every: Vec<Point2> = all.iter().map(|g| g.mid).collect();
+    let (cs, gaps) = laid(&plate(), &SheetTabs { suppress: every, ..auto(AutoTabs::Count(4)) }).unwrap();
+    assert!(of(&cs, &gaps, ContourRole::Outer).is_empty());
+}
+
+#[test]
+fn a_suppression_that_names_no_automatic_tab_is_refused_by_name() {
+    let p = plate();
+    let w = why(&p, &SheetTabs { suppress: vec![Point2::new(500.0, 500.0)], ..auto(AutoTabs::Count(4)) });
+    assert!(w.contains("suppressed tab 1 at X500.000 Y500.000 names no automatic tab within"), "{w}");
+    // A manual tab is not an automatic tab: remove its position instead.
+    let manual = Point2::new(30.0, 60.0);
+    let t = SheetTabs { count: 1, at: vec![manual], suppress: vec![manual], ..auto(AutoTabs::Count(2)) };
+    let w = why(&p, &t);
+    assert!(w.contains("suppressed tab 1 at X30.000 Y60.000 names no automatic tab"), "{w}");
+    let two = vec![Point2::new(50.0, 0.0), Point2::new(50.5, 0.0)];
+    let w = why(&p, &SheetTabs { suppress: two, ..auto(AutoTabs::Count(4)) });
+    assert!(w.contains("suppressed tabs 1 and 2 name the same automatic tab"), "{w}");
+    let mid = Point2::new(50.0, 0.0);
+    for (t, word) in [
+        (
+            SheetTabs { count: 1, width: 4.0, at: vec![mid], suppress: vec![mid], ..SheetTabs::default() },
+            "a tab is suppressed but no contour asks for automatic tabs",
+        ),
+        (
+            SheetTabs { suppress: vec![Point2::new(f64::INFINITY, 0.0)], ..auto(AutoTabs::Count(4)) },
+            "a suppressed tab's position is not a finite point",
+        ),
+        (SheetTabs { suppress: vec![mid; 257], ..auto(AutoTabs::Count(4)) }, "257 tabs are suppressed, more than 256"),
+    ] {
+        let w = why(&p, &t);
+        assert!(w.contains("plasma profile: ") && w.contains(word), "wanted '{word}': {w}");
+    }
+}

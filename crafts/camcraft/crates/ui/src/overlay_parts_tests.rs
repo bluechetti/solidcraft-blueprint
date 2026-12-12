@@ -46,6 +46,11 @@ fn flat_digest(scene: &Scene, overlay: &[[f32; 6]]) -> u64 {
     eat(!0);
     eat(overlay.len() as u64);
     overlay.iter().flatten().for_each(|f| eat(u64::from(f.to_bits())));
+    // #2261: the arrows and the marks upload with the overlay.
+    for list in [scene.arrows.flat(), scene.marks.flat()] {
+        eat(list.len() as u64);
+        list.iter().flatten().for_each(|f| eat(u64::from(f.to_bits())));
+    }
     h
 }
 

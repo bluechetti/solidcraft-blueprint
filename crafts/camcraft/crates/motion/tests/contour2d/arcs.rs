@@ -59,6 +59,7 @@ fn contour_params(lead: Lead) -> ContourParams {
         blend_turns: false, blend_radius: None,
         links: camcraft_motion::links::Links::PLANAR,
         picks: Default::default(),
+        stock_footprint: None,
     }
 }
 
@@ -310,4 +311,70 @@ fn a_sided_fit_never_passes_a_vertex_on_the_part_side() {
         // verifier's 0.01 gouge allowance.
         assert!(w <= 1e-3 + 1e-9, "air_left={air_left}: a vertex stands {w} mm on the part side");
     }
+}
+
+/// Build an open circular arc of `n` chords from `a0` to `a1` (rad), optionally
+/// injecting `extra` right after index `insert_at`.
+fn arc_walk(c: Point2, r: f64, a0: f64, a1: f64, n: usize, insert_at: Option<(usize, &[Point2])>) -> Vec<Point2> {
+    let mut pts = Vec::with_capacity(n + 4);
+    for k in 0..=n {
+        let t = a0 + (a1 - a0) * (k as f64 / n as f64);
+        pts.push(p2(c.x + r * t.cos(), c.y + r * t.sin()));
+        if let Some((idx, extra)) = insert_at && k == idx {
+            pts.extend_from_slice(extra);
+        }
+    }
+    pts
+}
+
+#[test]
+fn sub_lattice_micro_backstep_does_not_split_a_fitted_arc() {
+    // #5309: Clipper2 1 nm quantization produced a 1 nm backward tangent step
+    // (-43.442831, 100.264762) -> (-43.442830, 100.264762) on fig8's waist arc
+    // on macOS arm64; `rem_euclid(2*PI)` wrapped -1.4e-8 rad to ~2*PI and split
+    // the arc into [Arc, 0-length Feed, Arc].
+    let c = p2(-20.875_355, 108.400_522);
+    let r = 24.0;
+    let a0 = (88.214 - c.y).atan2(-33.843 - c.x);
+    let a1 = (105.985 - c.y).atan2(-44.746 - c.x);
+    let base = arc_walk(c, r, a0, a1, 96, None);
+    let jog = p2(base[64].x + 1e-6, base[64].y);
+    let with_jog = arc_walk(c, r, a0, a1, 96, Some((64, &[jog])));
+    let segs_base = fit_arcs(&base, 0.01);
+    assert_eq!(segs_base.len(), 1, "clean waist walk is one arc: {segs_base:?}");
+    assert_eq!(fit_arcs(&with_jog, 0.01), segs_base, "1 nm backward jog must keep one arc");
+
+    // Sided fit, CCW/CW, and crossing the atan2 +/-PI branch cut stay whole.
+    for ccw in [true, false] {
+        let (s0, s1) = if ccw { (2.4, 3.8) } else { (3.8, 2.4) };
+        let clean = arc_walk(p2(5.0, -3.0), 20.0, s0, s1, 80, None);
+        let p = clean[42];
+        let (rx, ry) = (p.x - 5.0, p.y + 3.0);
+        let m = rx.hypot(ry);
+        let (tx, ty) = if ccw { (-ry / m, rx / m) } else { (ry / m, -rx / m) };
+        let back = p2(p.x - 2e-6 * tx, p.y - 2e-6 * ty);
+        let jogged = arc_walk(p2(5.0, -3.0), 20.0, s0, s1, 80, Some((42, &[back])));
+        assert_eq!(fit_arcs(&jogged, 0.01), fit_arcs(&clean, 0.01), "ccw={ccw} across +/-PI");
+        assert_eq!(fit_arcs_sided(&jogged, 0.01, Some(true)), fit_arcs_sided(&clean, 0.01, Some(true)), "sided ccw={ccw}");
+    }
+}
+
+#[test]
+fn real_backtrack_or_ratchet_past_micro_budget_still_breaks_arc_fit() {
+    // #5309 safety pin: real reversals, cumulative ratchets past 5 nm, and
+    // backsteps past `tol * 1e-2` must still break the arc fit.
+    let (c, r) = (p2(0.0, 0.0), 20.0);
+    let clean = arc_walk(c, r, 0.2, 1.4, 60, None);
+    let ang = clean[30].y.atan2(clean[30].x);
+    let at_delta = |ds: f64| p2(r * (ang - ds / r).cos(), r * (ang - ds / r).sin());
+    let big_back = arc_walk(c, r, 0.2, 1.4, 60, Some((30, &[at_delta(1e-4)])));
+    assert!(fit_arcs(&big_back, 0.01).len() > 1, "100 nm backtrack must break the arc");
+    let ratchet: Vec<Point2> = (1..=8).map(|k| at_delta(k as f64 * 1e-6)).collect();
+    let ratcheted = arc_walk(c, r, 0.2, 1.4, 60, Some((30, &ratchet)));
+    assert!(fit_arcs(&ratcheted, 0.01).len() > 1, "cumulative 8 nm retreat must break the arc");
+    let tiny_clean = arc_walk(c, 1.0, 0.2, 1.4, 120, None);
+    let tang = tiny_clean[60].y.atan2(tiny_clean[60].x) - 2e-6;
+    let tiny_back = arc_walk(c, 1.0, 0.2, 1.4, 120, Some((60, &[p2(tang.cos(), tang.sin())])));
+    assert_eq!(fit_arcs(&tiny_clean, 1e-4).len(), 1);
+    assert!(fit_arcs(&tiny_back, 1e-4).len() > 1, "2 nm backstep must fail at tol=1e-4");
 }

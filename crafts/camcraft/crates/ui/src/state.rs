@@ -11,20 +11,20 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, TryRecvError};
+use std::sync::mpsc;
 use camcraft_app::clock::Instant;
 use std::time::Duration;
 use crate::shortcut_keys::chord;
 
 use camcraft_app::commands::{
-    ActivateSetup, SetSetupRelative, SetSetupStockSource, SetSetupWorkOffset, AddTool, HolderPick, ApplyCuttingData, ChangeOperationKind, ChangeTool, CommandError, CreateOperation,
+    ActivateSetup, SetSetupRelative, SetSetupStockSource, AddTool, HolderPick, ApplyCuttingData, ChangeOperationKind, ChangeTool, CommandError, CreateOperation,
     ClearToolpath, CreateSetup, DeleteEntity, DeleteFixture, DeleteOperation, DeleteSetup, DeleteTool,
-    EditOperationLinks, EditOperationParams, History, ImportModel,
-    MoveModel, PasteOperation, RegenerateAll, MarkOperationReviewed, RenameOperation, ReorderOperation, RepairModel, SelectEntity, SetOperationGeometry,
+    EditOperationLinks, EditOperationParams, History,
+    MoveModel, PasteOperation, MarkOperationReviewed, RenameOperation, ReorderOperation, RepairModel, SelectEntity,
     SetFixtureFixed, SetOperationSetup, SetToolNumber, SetUnits, SetWcsOrigin,
-    SetWorkMaterial, TagFixture, UntagFixture, ImportFixture,
-    UpdateModel, theme_of,
+    SetWorkMaterial, TagFixture, UntagFixture, theme_of,
 };
+use camcraft_app::cut_recipe::CutRecipe;
 use camcraft_app::geometry::{
     Point3, feature, quat_from_euler, quat_from_yaw, quat_to_euler, transform_point,
 };
@@ -42,8 +42,25 @@ use camcraft_app::{machine, model, posting, project, world::new_world};
 
 #[path = "state_model_group.rs"]
 mod model_group_ui;
+#[path = "state_duplicate_model.rs"]
+mod duplicate_model_ui;
+#[path = "state_linked_import.rs"]
+mod linked_import_ui;
+#[path = "state_import.rs"]
+mod import_ui;
+// BluePrint: the live link's broken picks and the host's model import.
+#[path = "state_link.rs"]
+mod link_ui;
+pub(crate) use link_ui::LINK_GONE;
+#[path = "state_import_run.rs"]
+mod import_run;
+#[path = "state_import_fields.rs"]
+mod import_fields;
+use import_fields::ImportState;
 #[path = "state_per_op.rs"]
 mod per_op;
+#[path = "state_operation_create.rs"]
+mod operation_create;
 #[path = "state_paste.rs"]
 mod paste;
 pub use model_group_ui::{ModelGroupAction, ModelGroupPicker, ModelGroupViewState};
@@ -52,6 +69,10 @@ mod stock_pose;
 pub use stock_pose::SIM_NOTE_TILTED;
 #[path = "state_browser.rs"]
 mod browser;
+#[path = "state_setup_offset.rs"]
+mod setup_offset;
+#[path = "state_exports.rs"]
+mod exports;
 #[path = "state_picked.rs"]
 mod picked;
 #[cfg(test)]
@@ -79,6 +100,9 @@ pub use tool_library_dialog::{DerivedKey, RecipesView};
 #[path = "state_tool_convert.rs"]
 mod tool_convert_ui;
 pub use tool_convert_ui::ConvertView;
+#[path = "state_indexable_mill.rs"]
+mod indexable_mill_ui;
+pub use indexable_mill_ui::{IndexableMillDraft, first_compatible_insert, suggested_name};
 #[path = "state_components.rs"]
 mod components_ui;
 pub use components_ui::{
@@ -105,6 +129,8 @@ mod component_views;
 pub use component_views::{
     ComponentRow, ComponentViews, Derived as ComponentDerived, StackValues, StackView, SwapOffer, ViewBuilds, candidates,
 };
+#[cfg(test)]
+pub(crate) use component_views::innermost_overhang;
 #[path = "state_tool_list.rs"]
 mod tool_list;
 pub use tool_list::{ListBuilds, ToolHits, ToolListCache, ToolRow};
@@ -117,6 +143,9 @@ pub(crate) mod guided_setup;
 #[path = "state_pockets.rs"]
 mod pockets;
 pub use pockets::PocketScan;
+#[path = "state_holes.rs"]
+mod holes;
+pub use holes::HoleScan;
 #[path = "state_setup_post_options.rs"]
 mod setup_post_options;
 #[path = "state_setup_workholding.rs"]
@@ -125,6 +154,8 @@ mod setup_workholding;
 mod face_to_size;
 #[path = "state_sheet_job.rs"]
 mod sheet_job;
+#[path = "state_part_in_spindle.rs"]
+mod part_in_spindle;
 #[path = "state_fixture.rs"]
 mod fixture_view;
 #[path = "state_locate.rs"]
@@ -157,6 +188,7 @@ mod fixture_profile_ui;
 #[path = "state_sketch.rs"]
 mod sketch_ui;
 pub use sketch_ui::{DxfSource, DxfUnitsPrompt, SketchUi};
+pub(crate) use sketch_ui::off_stock_warning;
 pub use fixture_profile_ui::{FixtureProfileDraft, ProfileEditDraft, ProfileKindChoice};
 #[path = "state_program_entry.rs"]
 mod program_entry;
@@ -185,8 +217,13 @@ mod save_ui;
 mod wcs_ui;
 #[path = "state_view.rs"]
 mod view_prefs_ui;
+#[path = "state_components_location.rs"]
+mod components_location_ui;
 #[path = "state_prefs.rs"]
 mod prefs_ui;
+#[path = "state_settings.rs"]
+mod settings_ui;
+pub use settings_ui::{PrefsHold, SettingsSnapshot};
 pub use prefs_ui::theme_label;
 #[path = "state_setups.rs"]
 mod setups_ui;
@@ -196,6 +233,10 @@ mod step_budget_ui;
 mod step_units_ui;
 #[path = "state_vouch.rs"]
 mod vouch_ui;
+#[path = "state_file_dialogs.rs"]
+mod file_dialogs;
+pub(crate) use file_dialogs::{save_program_dialog, save_project_dialog};
+use file_dialogs::{mesh_dialog, pick_machine_file, pick_mesh_file, pick_post_file, pick_theme_file, project_dialog};
 pub use step_budget_ui::StepBudgetUi;
 pub use step_units_ui::StepUnitsAsk;
 pub use tool_profile_ui::{ToolColumn, ToolProfileUi, is_spun_kind, parametric_points};
@@ -243,6 +284,7 @@ pub enum CommandKind {
     Redo,
     DeleteSelected,
     DeleteByName(String),
+    DuplicateModel(String),
     Select(Option<String>),
     ModelGroup(ModelGroupAction),
     FrameAll,
@@ -250,6 +292,9 @@ pub enum CommandKind {
     /// The answer to the unsaved-changes prompt (#107): New, Open or Quit
     /// over a dirty document is held in `unsaved_prompt` until this lands.
     ResolveUnsaved(crate::unsaved::UnsavedChoice),
+    /// The answer to the machine-mode prompt (#5489): `true` mounts the
+    /// held mode's machine, `false` keeps the document's machine.
+    ResolveMachineMode(bool),
     /// The answer to the length-unit question of a STEP file that states
     /// none (#1874): import it again in the unit, or (`None`) import
     /// nothing.
@@ -362,6 +407,17 @@ pub enum CommandKind {
     SetSetupWorkholdingRpm { setup: String, max_rpm: Option<f64> },
     /// #3070: set up (`Some`) or clear the setup's sheet job (`SetSheetJob`).
     SetSheetJob { setup: String, job: Option<camcraft_app::sheet_job::SheetJob> },
+    /// #4487: set (`Some`) or clear part-in-spindle mode on a mill setup (`SetPartInSpindle`).
+    SetPartInSpindle {
+        setup: String,
+        holding: Option<camcraft_app::part_in_spindle::Holding>,
+    },
+    /// #4487: put (`Some`) or remove a table station on a part-in-spindle setup (`SetTableStation`).
+    SetTableStation {
+        setup: String,
+        tool: String,
+        station: Option<camcraft_app::part_in_spindle::TableStation>,
+    },
     /// #3196: face a block to height from numbers (`FaceToSize`), one undo step.
     FaceToSize(camcraft_app::commands::FaceToSizeSpec),
     /// The post's user options (issue #34): the undoable
@@ -407,11 +463,10 @@ pub enum CommandKind {
     /// #1720: the active setup's WCS axis flips (X, Y, Z) as one undoable
     /// `SetWcsFlip`; the origin and rotation do not change.
     SetWcsFlip { flip: [bool; 3] },
-    /// Tool library: create a tool entity (catalog row or hand-typed page).
-    AddTool {
-        name: String,
-        tool: Tool,
-    },
+    /// Tool library: create a tool entity (hand-typed page, or a new draft).
+    AddTool { name: String, tool: Tool },
+    /// #6537: the tool library's Catalog Add: `AddTool`, with its speed held to the machine's spindle limit.
+    AddCatalogTool { name: String, tool: Tool },
     /// Add the reviewed guide draft through the existing AddTool command.
     FinishGuidedTool,
     /// Tool library: replace a tool entity's numbers (referencing
@@ -518,6 +573,12 @@ pub enum CommandKind {
         src: SrcRef,
         params: OpParams,
     },
+    /// One undoable batch of hole operations from grouped detection (#6131).
+    CreateHoleOperations {
+        doc_version: u64,
+        plans: Vec<camcraft_app::operation::PlannedHoleOp>,
+    },
+    ApplyCutRecipe { recipe: Box<CutRecipe>, src: SrcRef },
     PasteOperation { name: String, operation: OperationDef, needs_review: Vec<String> },
     /// The properties page's parameter draft.
     EditOperationParams {
@@ -532,6 +593,8 @@ pub enum CommandKind {
         /// The skipped and the undersize holes' sentences (#1556, #2496).
         notes: Vec<String>,
     },
+    /// #6098: one picked hole in or out of the list.
+    PickedHole(crate::hole_pick::Picked),
     /// The same draft with its Boundary group (M11.5): one undo unit.
     EditOperationBoundary {
         name: String,
@@ -584,6 +647,12 @@ pub enum CommandKind {
         name: String,
         items: Vec<GeoSel>,
     },
+    /// The second click of a double-click (#5890): undo the pick step the
+    /// first click made, then set the list, so the pair is one undo step.
+    ReplaceOperationGeometry {
+        name: String,
+        items: Vec<GeoSel>,
+    },
     DeleteOperation(String),
     RenameOperation { name: String, label: String },
     ReorderOperation { name: String, target: String, after: bool },
@@ -619,6 +688,11 @@ pub enum CommandKind {
     /// Undoable (`SetSetupWorkOffset`).
     SetSetupWorkOffset {
         setup: String,
+        slot: Option<usize>,
+    },
+    /// Pick the document's work offset when no setup is declared (#6132).
+    /// Undoable (`SetSetupWorkOffset::for_context(world, None, slot)`).
+    SetDocumentWorkOffset {
         slot: Option<usize>,
     },
     /// Turn the part in a setup (#326): about X, then Y, then Z, degrees,
@@ -868,8 +942,14 @@ pub enum CommandKind {
     ImportDxf { source: DxfSource, units: Option<camcraft_app::units::Unit> },
     /// #1863: the units prompt's answer (`None` - Cancel).
     ResolveDxfUnits(Option<camcraft_app::units::Unit>),
+    /// #2679: place typed text on the setup's stock top - one `InsertText`.
+    InsertTextProfile { setup: Option<String>, options: camcraft_app::commands::TextOptions },
     /// #1863: move and turn a DXF profile on its stock top - one `MoveSketch`.
     MoveSketch { name: String, x: f64, y: f64, angle_deg: f64 },
+    /// #5049: move chains of a DXF or SVG profile to a layer - one `MoveChainsToLayer`.
+    MoveChainsToLayer { name: String, chains: Vec<camcraft_app::geometry::sketch_chains::ChainId>, layer: String },
+    /// #5049: split a profile into one profile for each part - one `SplitSketch`.
+    SplitSketch { name: String },
     /// #4464: place a recipe profile and a 2D Contour in one undo step. Depth is in mm below stock top.
     AddQuickOp { recipe: Result<SketchRecipe, CommandError>, tool: String, depth: f64 },
     /// #4464: give an existing recipe profile new dimensions.
@@ -937,6 +1017,8 @@ pub enum CommandKind {
     /// headless path arm.
     ToolListExportDialog(Option<String>),
     ToolListExportFile { setup: Option<String>, path: PathBuf },
+    /// #4590: a setup's sheet job report (a view, no history); no path asks.
+    SheetReportExport { setup: Option<String>, path: Option<PathBuf> },
     /// M7.2 D: what the program leaves, as binary STL - the traced
     /// stock's field iso-extracted. A view of the document like the
     /// sheet: no command, no history; dialog arm and headless path arm.
@@ -1131,6 +1213,8 @@ pub struct OpUi {
     pub area: AreaControls,
     /// #1448 / #1473 item 2: armed Contour start/exit viewport pick role.
     pub start_exit_pick: Option<crate::start_exit_pick::StartExitRole>,
+    /// #6098: the Geometry tab's hole pick is armed.
+    pub hole_pick: bool,
 }
 
 impl Default for OpUi {
@@ -1143,12 +1227,13 @@ impl Default for OpUi {
             geo: Vec::new(),
             area: AreaControls::default(),
             start_exit_pick: None,
+            hole_pick: false,
             // A facing pass over a small billet, in references: 25 above
             // the stock top, skimming the stock top itself. `retype`
             // carries this clearance into every kind, so the draft
             // default must already be the seed shape the panes display -
             // quick-add and the retype menu then say the same thing.
-            params: OpParams::Face { holes: Default::default(),
+            params: OpParams::Face { floor_stock: 0.0, holes: Default::default(),
                 tilt: None,
                 stepover: 3.0,
                 clearance_z: Height::of(HeightReference::TopOfStock, 25.0),
@@ -1188,6 +1273,7 @@ impl OpUi {
             params: op.params.clone(),
             area: op.area.clone(),
             start_exit_pick: None,
+            hole_pick: false,
         }
     }
 
@@ -1315,6 +1401,9 @@ pub struct ToolUi {
     /// Included degrees of a drill's conical point; inert on the other
     /// kinds (the same rule the app's `Tool` field follows).
     pub tip_angle: f64,
+    /// A thread mill's form (#987), carried through an edit as the tool
+    /// states it; no row edits it yet.
+    pub thread_form: camcraft_app::thread_mill::ThreadForm,
     /// Thread pitch, mm per turn; the tap cycle feeds at rpm x pitch.
     pub pitch: f64,
     /// A single-form thread mill's finest pitch (#894); inert elsewhere.
@@ -1371,6 +1460,7 @@ pub struct ToolUi {
     pub tip_diameter: f64,
     /// #3369: a form mill's outline, pilot and preset numbers.
     pub form: Option<camcraft_app::tools::FormSpec>,
+    pub indexable: Option<camcraft_app::milling_cutter::IndexableFacts>,
 }
 
 impl Default for ToolUi {
@@ -1421,6 +1511,7 @@ impl ToolUi {
             diameter: t.diameter,
             corner_r: t.corner_r,
             tip_angle: t.tip_angle,
+            thread_form: t.thread_form,
             pitch: t.pitch,
             pitch_min: t.pitch_min,
             thread_hand: t.thread_hand,
@@ -1450,6 +1541,7 @@ impl ToolUi {
             tip_form: t.tip_form,
             tip_diameter: t.tip_diameter,
             form: t.form.clone(),
+            indexable: t.indexable.clone(),
         }
     }
 
@@ -1515,6 +1607,7 @@ impl ToolUi {
             diameter: self.diameter,
             corner_r: self.corner_r,
             tip_angle: self.tip_angle,
+            thread_form: self.thread_form,
             pitch: self.pitch,
             pitch_min: self.pitch_min,
             thread_hand: self.thread_hand,
@@ -1540,6 +1633,7 @@ impl ToolUi {
             tip_form: self.tip_form,
             tip_diameter: self.tip_diameter,
             form: self.form.clone(),
+            indexable: self.indexable.clone(),
         };
         tool.corner_r = tool.tip_corner_r();
         // #3369: a form mill's preset writes its outline, diameter and
@@ -1783,7 +1877,8 @@ pub enum TreeMenuTarget {
 pub struct State {
     pub world: World,
     pub history: History,
-    pub status: String,
+    /// The status message; each write bumps its serial (#5955).
+    pub status: crate::status_text::StatusText,
     /// Last successfully opened or saved project in this window.
     pub project_path: Option<PathBuf>,
     /// `project_path` is open read-only (`--read-only`, #3609): a save
@@ -1810,13 +1905,27 @@ pub struct State {
     /// Viewport image rect in logical screen coords; the shell publishes it
     /// each frame, `interact` hit-tests pointer events against it.
     pub viewport_rect: ([f32; 2], [f32; 2]),
+    /// #5354: the workspace ground in logical screen coords - the whole
+    /// central area the 3D target covers, under the cards. Only drawing
+    /// reads it (`egui_app::view_lens`); picks read `viewport_rect`.
+    pub ground_rect: ([f32; 2], [f32; 2]),
+    /// #5354 review: the frame's one lens decision, made right after the
+    /// 3D target is sized; the 3D pass and the viewport pane both read it.
+    pub(crate) view_cut: crate::egui_app::view_lens::Cut,
     /// Live viewport drag (orbit/pan/zoom), driven by the shell's pointer layer.
     pub drag: Option<DragMode>,
+    /// A two-finger viewport gesture owns the pointer until every touch lifts.
+    /// View state like `drag`, never undoable and never saved.
+    pub touch_navigation: bool,
+    /// A precision-trackpad gesture is active over the viewport.
+    /// View state only; the hint returns to mouse mode when it ends.
+    pub trackpad_navigation: bool,
     /// The nav tool latched on the viewport's control ribbon: `None`
     /// keeps the stock gestures (LMB bends into orbit, MMB orbits, RMB
-    /// pans); `Some` hands the next drag to that tool regardless of
-    /// the mouse button (#1198's tool-mode buttons). View state like
-    /// `drag` - not undoable, never saved.
+    /// pans); `Some` hands the next mouse drag to that tool regardless of
+    /// the mouse button (#1198's tool-mode buttons). Direct touch keeps its
+    /// own tap/orbit/pan/pinch law. View state like `drag` - not undoable,
+    /// never saved.
     pub nav_tool: Option<DragMode>,
     /// BluePrint Edition's live link: the picks the host's last update could not follow by
     /// SolidCraft name, each with its operation as the update left it. A pick stays broken
@@ -1870,8 +1979,10 @@ pub struct State {
     /// The kept operator-side arrow, built when its input changes (#2632).
     pub operator_side_cache: std::sync::Mutex<crate::operator_side::Cache>,
     pub operation_clipboard: Option<OperationClipboard>,
-    /// Expanded state of Setup, Models, Tools, and Operations in the browser.
-    pub browser_expanded: [bool; 3],
+    /// #3393: the menu asked for the cut recipe list. Ephemeral.
+    pub cut_recipe_apply: bool,
+    /// Open and closed Browser rows by key (#5952). View state, never a command.
+    pub browser_folds: solidcraft_ui_kit::browser::FoldMemory,
 
     /// Show the dimmed world origin axes in the viewport. View state like
     /// the camera - not undoable, not saved - toggled from the Models panel;
@@ -1884,6 +1995,9 @@ pub struct State {
     /// Off by default, shown as off. View state like the axes toggle -
     /// not undoable, not saved; flipped from the viewport's nav column.
     pub pick_through: bool,
+    /// The undo step the last geometry pick made (#5890): a double-click
+    /// folds its second pick into it. View state, never saved.
+    pub last_pick_entry: Option<(String, u64)>,
     /// The bar's Move mode (#1198 b): the one selected part wears drag
     /// handles. View state like the pick-through toggle - not undoable,
     /// not saved; off by default so a plain click-drag still orbits.
@@ -1953,11 +2067,14 @@ pub struct State {
     /// M1.7d G-code viewer: None after any document switch or refused
     /// post, `Some` while a posted program is being reviewed.
     pub post_view: Option<PostView>,
-    /// #265: the last post's refusal, `Some` from a refused post until
-    /// the user closes its window, a later post succeeds, or the
-    /// document is switched. The status line says it too, but the next
-    /// click or command writes over that line; this keeps the reason.
+    /// #265: the last post's refusal, `Some` from a refused post until a
+    /// later post succeeds or the document is switched (#5955: the toast
+    /// has no close). The status says it too, but the next click or
+    /// command writes over the status; this keeps the reason.
     pub post_refusal: Option<crate::egui_app::post_refusal::PostRefusal>,
+    /// #5955: the last failed import, `Some` until an import lands or the
+    /// document is switched. Its row stands in the Issues card.
+    pub import_failure: Option<crate::egui_app::import_failure::ImportFailure>,
     /// #157, #2262: the Debug info panel is in the dock (docked or
     /// floating). Mirrored from the dock each frame by `Workspace::settle`;
     /// view state - never a command.
@@ -2024,11 +2141,14 @@ pub struct State {
     /// The Theme door's open flag (#441): the same dropdown law as
     /// `ribbon_view_open` - a frame fact, one door open at a time.
     pub ribbon_theme_open: bool,
+    /// #5500: the ribbon's workflow tab and mode list (view state).
+    pub ribbon_view: crate::ribbon_tabs::RibbonView,
     /// #2384: the start page is up, opened over this `doc_version`; a
     /// changed document closes it (`egui_app::home::is_open`). View state.
     pub home_page: Option<u64>,
     /// #3030: manual Help window, ephemeral and never saved in a project.
     pub tips_open: bool,
+    pub shortcuts_open: bool,
     /// #3030: per-user start-page tip preference.
     pub show_start_tip: bool,
     /// The open recent-files drop-down (#662) under the Open (projects)
@@ -2052,14 +2172,21 @@ pub struct State {
     pub import_tool_holders: bool,
     /// #2428: check GitHub for a newer release once per day on startup.
     pub check_for_updates: bool,
+    /// #6721: regenerate the operations a linked model's re-import left
+    /// Stale (`model_link_watch`). A per-user preference, off by default.
+    pub regenerate_linked: bool,
+    /// #5892: the floating viewport toolbar's buttons by command-table id,
+    /// a per-user preference. `None` is the default set.
+    pub viewport_toolbar: Option<Vec<String>>,
     /// #2428: UTC Unix timestamp (seconds) of the last update check.
     pub last_update_check_utc: Option<u64>,
     /// #2428: strictly newer release discovered by the startup check (or test injection).
     pub update_available: Option<camcraft_app::update_check::ReleaseInfo>,
-    /// #4493: the Settings window is open (view state, closed on a fresh State).
-    pub settings_open: bool,
-    /// #4493: the Settings window's shown section.
-    pub settings_section: crate::egui_app::settings_window::Section,
+    /// #4493, #5957: the Settings window (the kit's Preferences window):
+    /// open, the page shown, the search and the snapshot Cancel puts back.
+    pub settings: solidcraft_ui_kit::prefs_window::State<SettingsSnapshot>,
+    /// #5957: the per-user files wait for Apply while the window is open.
+    pub prefs_hold: PrefsHold,
     /// #2428: non-blocking watcher for the one-shot startup update check.
     pub(crate) update_watcher: crate::update_check::UpdateWatcher,
     /// The dock's closable panels as of this frame (see [`PanelsOpen`]).
@@ -2078,21 +2205,15 @@ pub struct State {
     pub setup_name_draft: String,
     /// The window's pending dock ask (see [`PanelSetupAsk`]).
     pub panel_setup_ask: Option<PanelSetupAsk>,
-    /// #4483: each folded side pane, its open share and its split width
-    /// (`workspace::fold::PaneFolds`). View state, like the dock it belongs to.
-    pub(crate) pane_folds: Vec<(crate::egui_app::shell::Tab, f32, f32)>,
-    /// The browser row whose retype menu stands open (M9.1): the op's
-    /// name, anchored to its row and recomputed per frame like the
-    /// ribbon's dropdowns - a frame fact, not a document fact; the
-    /// draw retires it on any choice, outside press, or a row whose
-    /// operation is gone.
+    /// The browser row whose menu was opened last (M9.1, #5952): the kit's
+    /// Browser draws and closes the menu itself, so this is the target
+    /// that its picks act on - a frame fact, not a document fact; a pick
+    /// retires it.
     pub tree_menu: Option<TreeMenuTarget>,
-    /// A type change chosen once in the operation menu; a second click confirms it.
-    pub retype_confirm: Option<(String, usize)>,
     /// Inline rename editor: stable key and current draft.
     pub rename_draft: Option<(String, String)>,
-    /// Operation key being dragged in the browser; discarded on release.
-    pub dragging_op: Option<String>,
+    /// The kit Browser's drag, cursor and search (#5952); gesture state only.
+    pub browser: solidcraft_ui_kit::browser::BrowserState,
     pub pending: VecDeque<CommandKind>,
     /// #31: true while `run_click_actions` runs the queue inside the
     /// browser's own click (pointerup) handler, so a file chooser opened
@@ -2115,6 +2236,9 @@ pub struct State {
     /// unsaved changes; while Some, the shell shows the Save / Don't Save
     /// / Cancel prompt. Ephemeral UI state - never on the history.
     pub unsaved_prompt: Option<CommandKind>,
+    /// #5489: a machine-mode switch held for the Switch / Cancel prompt
+    /// because the document has operations. Never on the history.
+    pub mode_prompt: Option<crate::machine_modes::ModeSwitch>,
     /// Set only while a held action runs after the user chose to discard
     /// (or saved first), so the guard lets it through once.
     pub(crate) discard_confirmed: bool,
@@ -2122,20 +2246,15 @@ pub struct State {
     /// that file on disk changed after the open or the last save (the
     /// Overwrite prompt).
     pub save_guard: crate::save_guard::SaveGuard,
-    /// Receiver for the in-flight import worker (None when idle). The worker
-    /// runs `ImportModel::new` off-thread and sends the finished command back.
-    import_rx: Option<mpsc::Receiver<Result<ImportModel, CommandError>>>,
-    /// Path currently being imported on the worker; drives the status text.
-    import_file: Option<PathBuf>,
-    /// Wall-clock start of the live import, for an elapsed-seconds readout.
-    import_started: Option<Instant>,
-    /// Imports queued while one is already running (drained FIFO on finish).
-    import_queue: VecDeque<PathBuf>,
+    /// #6166: the import worker, queue and status state (see [`ImportState`]).
+    import: ImportState,
     /// #2463: the check of the linked models' files (view state).
     pub(crate) link_watch: crate::model_link_watch::LinkWatch,
     /// #2257: toolpath generation on a worker, for the viewport's
     /// progress overlay (`crate::gen_worker`).
     pub gen_jobs: crate::gen_worker::GenJobs,
+    /// #5504: the Issues card's Checks rows, keyed by their inputs.
+    pub(crate) checks_cache: crate::egui_app::issues_card::checks_cache::ChecksCache,
     /// Setup pane drafts (ephemeral; see [`StockUi`]).
     pub stock_ui: StockUi,
     pub wcs_ui: WcsUi,
@@ -2149,6 +2268,8 @@ pub struct State {
     pub repair_ui: RepairUi,
     /// The Model page's last Detect pockets / slots pass (#511).
     pub pocket_scan: PocketScan,
+    /// The Model page's last grouped Detect holes pass (#6131).
+    pub hole_scan: HoleScan,
     /// The setups-page context (setup binding) the next finished import
     /// gets tagged with - `Some` only between ImportFixtureDialog and the
     /// import's finish; discarded with the import itself.
@@ -2160,6 +2281,9 @@ pub struct State {
     /// #1874: a STEP import that waits for its length unit (the prompt
     /// shows while it is set). View state, never on the history.
     pub step_units_ask: Option<StepUnitsAsk>,
+    /// Later files that wait for their unit question, in the order they were
+    /// opened (#3659); each is asked after the answer to the one before.
+    pub step_units_waiting: std::collections::VecDeque<StepUnitsAsk>,
     /// #1874: the unit chosen for the next import of that file.
     pub(crate) step_units_next: Option<(PathBuf, camcraft_app::units::Unit)>,
     /// #1054: the STEP facet budget the next import runs under (an import
@@ -2271,6 +2395,8 @@ pub struct State {
     /// [`OpUi`]: the drafts rebuild on every sync, and a tab reset on
     /// Apply or on reselecting the same op would read as a bug.
     pub op_tab: usize,
+    /// The open fold groups of a plan-B operation page (#5502); view state.
+    pub op_groups: crate::op_groups::OpGroups,
     /// Whether Properties is the visible dock tab this frame.
     pub properties_shown: bool,
     pub tool_ui: ToolUi,
@@ -2363,6 +2489,8 @@ pub struct State {
     /// Display-only and ephemeral: never cached on the operation, freed
     /// with the refusal it belongs to.
     pub feedback_ghost: Option<camcraft_app::machining2d::Ghost>,
+    /// #5887: the Issues card's marked row and the ask to open it there.
+    pub issues_view: crate::issues_view::IssuesView,
     /// #2201: the resolved pick outlines, keyed by their inputs (the picks,
     /// each body's features and pose), not by a document counter.
     pub(crate) pick_highlight: crate::pick_highlight::HighlightCache,
@@ -2458,8 +2586,13 @@ impl UiTarget {
     }
 }
 
-/// How a refusal names the picks a design's update broke ([`State::link_refusal`]).
-pub(crate) const LINK_GONE: &str = "the design changed and these picks are gone";
+fn timed_import_status(secs: f64, verb: &str, note: &str) -> String {
+    if secs >= 2.0 {
+        format!("{verb}{note} in {secs:.1}s")
+    } else {
+        format!("{verb}{note}")
+    }
+}
 
 impl State {
     #[must_use]
@@ -2473,7 +2606,7 @@ impl State {
         State {
             world: new_world(),
             history: History::default(),
-            status,
+            status: status.into(),
             project_path: None,
             project_read_only: false,
             browser_build: cfg!(target_arch = "wasm32"),
@@ -2488,7 +2621,11 @@ impl State {
             doc_version: 0,
             selection_version: 0,
             viewport_rect: ([0.0, 0.0], [0.0, 0.0]),
+            ground_rect: ([0.0, 0.0], [0.0, 0.0]),
+            view_cut: crate::egui_app::view_lens::Cut::default(),
             drag: None,
+            touch_navigation: false,
+            trackpad_navigation: false,
             nav_tool: None,
             host_link_broken: Vec::new(),
             pick_box: None,
@@ -2516,6 +2653,7 @@ impl State {
             properties_shown: true,
             geo_row_marked: Vec::new(),
             op_tab: 0,
+            op_groups: Default::default(),
             hidden_models: Vec::new(),
             model_groups: ModelGroupViewState::default(),
             dxf_units_prompt: None,
@@ -2528,10 +2666,12 @@ impl State {
             show_operator_side: true,
             operator_side_cache: std::sync::Mutex::default(),
             operation_clipboard: None,
-            browser_expanded: [true; 3],
+            cut_recipe_apply: false,
+            browser_folds: solidcraft_ui_kit::browser::FoldMemory::default(),
             cam: Camera::default(),
             show_world_axes: true,
             pick_through: false,
+            last_pick_entry: None,
             move_handles: false,
             body_drag: None,
             rotate_handles: false,
@@ -2553,6 +2693,7 @@ impl State {
             sim: None,
             post_view: None,
             post_refusal: None,
+            import_failure: None,
             program_sim: None,
             field_view: None,
             field_play: None,
@@ -2566,10 +2707,12 @@ impl State {
             ribbon_more: None,
             ribbon_view_open: false,
             ribbon_theme_open: false,
-            settings_open: false,
-            settings_section: crate::egui_app::settings_window::Section::Appearance,
+            ribbon_view: crate::ribbon_tabs::RibbonView::default(),
+            settings: solidcraft_ui_kit::prefs_window::State::default(),
+            prefs_hold: PrefsHold::default(),
             home_page: None,
             tips_open: false,
+            shortcuts_open: false,
             show_start_tip: true,
             ribbon_recent_open: None,
             recent: camcraft_app::recent::RecentFiles::default(),
@@ -2578,6 +2721,8 @@ impl State {
             prefs_store: None,
             import_tool_holders: true,
             check_for_updates: true,
+            regenerate_linked: false,
+            viewport_toolbar: None,
             last_update_check_utc: None,
             update_available: None,
             update_watcher: crate::update_check::UpdateWatcher::default(),
@@ -2588,11 +2733,9 @@ impl State {
             panel_setups_open: false,
             setup_name_draft: String::new(),
             panel_setup_ask: None,
-            pane_folds: Vec::new(),
             tree_menu: None,
-            retype_confirm: None,
             rename_draft: None,
-            dragging_op: None,
+            browser: solidcraft_ui_kit::browser::BrowserState::default(),
             pending: VecDeque::new(),
             picker_in_click: false,
             mcp: None,
@@ -2602,14 +2745,13 @@ impl State {
             ai_mcp_inbox: Some(ai_mcp_inbox),
             request_quit: false,
             unsaved_prompt: None,
+            mode_prompt: None,
             discard_confirmed: false,
             save_guard: crate::save_guard::SaveGuard::default(),
-            import_rx: None,
-            import_file: None,
-            import_started: None,
-            import_queue: VecDeque::new(),
+            import: ImportState::default(),
             link_watch: crate::model_link_watch::LinkWatch::default(),
             gen_jobs: crate::gen_worker::GenJobs::default(),
+            checks_cache: Default::default(),
             stock_ui: StockUi::default(),
             wcs_ui: WcsUi {
                 // Neutral highlight: center-middle, before any pick.
@@ -2622,8 +2764,10 @@ impl State {
             model_ui: ModelUi::default(),
             repair_ui: RepairUi::default(),
             pocket_scan: PocketScan::default(),
+            hole_scan: HoleScan::default(),
             import_as_fixture: None,
             step_units_ask: None,
+            step_units_waiting: std::collections::VecDeque::new(),
             step_units_next: None,
             step_budget: StepBudgetUi::default(),
             vouch_by: String::new(),
@@ -2677,6 +2821,7 @@ impl State {
             feedback_ctx: None,
             feedback_at: None,
             feedback_ghost: None,
+            issues_view: Default::default(),
             pick_highlight: Default::default(),
             frame_cache: Default::default(),
         }
@@ -2712,7 +2857,7 @@ impl State {
             Ok((command, _)) => {
                 self.history.execute(&self.world, command);
                 self.doc_version += 1;
-                self.status = String::from("stock fitted to models");
+                *self.status = String::from("stock fitted to models");
             }
             Err(err) => self.refuse(ErrorScope::Setup, err),
         }
@@ -2724,7 +2869,7 @@ impl State {
     /// A refused file drop (#1450): said on the status line, the document untouched.
     pub(crate) fn refuse_drop(&mut self, msg: String) {
         diag_warn!("{msg}");
-        self.status = msg;
+        *self.status = msg;
     }
 
     pub(crate) fn refuse(&mut self, scope: ErrorScope, msg: String) {
@@ -2870,7 +3015,7 @@ impl State {
         if let Some(entity) = model::find_by_name(&self.world, &name)
             && let Some(op) = model::operation_of(&self.world, &entity)
         {
-            self.op_ui = OpUi::from_op(&name, &op);
+            crate::hole_pick::remirror(self, &name, &op);
         }
     }
 
@@ -2887,7 +3032,7 @@ impl State {
             .as_ref()
             .is_some_and(|op| op.params == self.op_ui.params && op.area == self.op_ui.area);
         if unchanged {
-            self.status = String::from("parameters already applied - nothing changed");
+            *self.status = String::from("parameters already applied - nothing changed");
         } else {
             self.push_param_edit(name, live.is_some_and(|op| op.area != self.op_ui.area));
         }
@@ -2941,27 +3086,6 @@ impl State {
             .push_back(CommandKind::GenerateOperation(name.to_string()));
     }
 
-    /// The picks a host's update left broken that still are (`host_link_broken`): their
-    /// operations as the update left them.
-    pub fn link_broken(&mut self) -> Vec<camcraft_app::commands::update_model_follow::PickNote> {
-        let world = &self.world;
-        self.host_link_broken.retain(|(note, op)| {
-            model::find_by_name(world, &note.operation).and_then(|e| model::operation_of(world, &e)).is_some_and(|now| now == *op)
-        });
-        self.host_link_broken.iter().map(|(n, _)| n.clone()).collect()
-    }
-
-    /// Why generating `op` (every operation: `None`) is refused while the link has broken
-    /// picks: each one named. `None` when nothing in the way is broken.
-    pub fn link_refusal(&mut self, op: Option<&str>) -> Option<String> {
-        let broken: Vec<_> = self.link_broken().into_iter().filter(|n| op.is_none_or(|o| n.operation == o)).collect();
-        if broken.is_empty() {
-            return None;
-        }
-        let each: Vec<String> = broken.iter().map(|n| format!("{} '{}' in {}", n.kind, n.names.join(", "), n.label)).collect();
-        Some(format!("{LINK_GONE}: {} - pick them again", each.join("; ")))
-    }
-
     /// Arm the Drill page's "Detect holes" click: recognize against the
     /// operation's source geometry *now* - one pass per click, never per
     /// paint frame - and commit the result as an undoable parameter edit.
@@ -2993,14 +3117,14 @@ impl State {
         // (#312), so a click and an agent store the same holes.
         match operation::detect_holes(&self.world, name, current, op.setup.as_deref(), &op.src) {
             Err(why) => self.refuse(ErrorScope::Operation, why),
-            Ok(operation::DetectedHoles { params, skipped, undersize }) => {
+            Ok(operation::DetectedHoles { params, skipped, undersize, counterbores }) => {
                 if draft {
                     self.op_ui.params = params.clone();
                 }
                 self.pending.push_back(CommandKind::DetectedHoles {
                     name: name.to_string(),
                     params,
-                    notes: skipped.into_iter().chain(undersize).collect(),
+                    notes: skipped.into_iter().chain(undersize).chain(counterbores).collect(),
                 });
             }
         }
@@ -3040,6 +3164,15 @@ impl State {
         // own walk - the same one the region geometry is built through,
         // so a row's `· → ring k` cannot disagree with the preview.
         let stitched = operation::stitched_rings(&self.world, &self.op_ui.geo);
+        // #6076: the Rotary Flow's guides read as the grouped sides -
+        // the same walk generation joins the picks through, so a
+        // chip's side name is the side the program cuts with.
+        // #6463: the Rotary Guided's picks read as the guides they join.
+        let sides = match self.op_ui.params {
+            OpParams::RotaryFlow { .. } => Some(operation::rotary_flow_sides(&self.world, &self.op_ui.geo)),
+            OpParams::RotaryGuided { .. } => Some(operation::rotary_guided_guides(&self.world, &self.op_ui.geo)),
+            _ => None,
+        };
         // One lens for the whole row set: chip numbers follow the
         // document's unit (M1.1); the mm law underneath is untouched.
         let unit = units::of(&self.world);
@@ -3242,7 +3375,13 @@ impl State {
                     }
                 };
                 if !missing && let Some(k) = stitched.get(gi).copied().flatten() {
-                    label.push_str(&format!(" · → ring {}", k + 1));
+                    label.push_str(&format!(" · -> ring {}", k + 1));
+                }
+                // #6076: the side the grouping gave the pick, in front
+                // of the pick's own description - the two guide slots
+                // read Side A / Side B in the grouping order.
+                if !missing && let Some(side) = sides.as_ref().and_then(|s| s.get(gi)).and_then(|s| s.as_ref()) {
+                    label = format!("{side} · {label}");
                 }
                 GeoChip {
                     sel: g.clone(),
@@ -3301,13 +3440,14 @@ impl State {
         self.boundary_pick = None;
         self.boundary_view.shown = false;
         self.op_ui.start_exit_pick = None;
+        self.op_ui.hole_pick = false;
         self.rename_draft = None;
         self.close_model_group_editors();
     }
 
     pub(crate) fn close_operation_editor(&mut self, name: &str) {
         self.close_property_editor();
-        self.status = format!("closed operation {name}");
+        *self.status = format!("closed operation {name}");
     }
 
     /// Close the tool shape editor window and drop its shape drafts
@@ -3322,11 +3462,11 @@ impl State {
 
     pub(crate) fn copy_operation(&mut self, name: &str) {
         let Some(entity) = model::find_by_name(&self.world, name) else {
-            self.status = format!("copy failed: operation '{name}' was not found");
+            *self.status = format!("copy failed: operation '{name}' was not found");
             return;
         };
         let Some(operation) = model::operation_of(&self.world, &entity) else {
-            self.status = format!("copy failed: '{name}' is not an operation");
+            *self.status = format!("copy failed: '{name}' is not an operation");
             return;
         };
         let label = model::operation_label(&self.world, name, &entity);
@@ -3334,7 +3474,7 @@ impl State {
             label: label.clone(), operation,
             needs_review: model::operation_meta_of(&self.world, &entity).needs_review,
         });
-        self.status = format!("copied operation {label}");
+        *self.status = format!("copied operation {label}");
     }
 
     /// Names of the tool entities, in document order.
@@ -3458,9 +3598,13 @@ impl State {
         self.ai_mcp_inbox = Some(inbox);
     }
 
-    fn reset_ai_document(&mut self) {
+    /// Retire pending work and drafts for the document being replaced.
+    fn reset_document_work(&mut self) {
         self.ai_chat.invalidate_document();
         self.reset_ai_inbox();
+        self.abandon_imports();
+        self.sketch_ui.text = None;
+        self.mode_prompt = None;
     }
 
     fn project_snapshot_json(&mut self) -> serde_json::Value {
@@ -3538,12 +3682,12 @@ impl State {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             self.drain_actions();
-            if self.pending.is_empty() && self.import_rx.is_none() && self.import_queue.is_empty() && !self.gen_jobs.busy() {
+            if self.pending.is_empty() && self.import.rx.is_none() && self.import.queue.is_empty() && !self.gen_jobs.busy() {
                 return;
             }
             if Instant::now() >= deadline {
                 self.abandon_imports();
-                self.status = String::from("import timed out");
+                *self.status = String::from("import timed out");
                 diag_warn!("settle: queued work did not finish before the deadline");
                 return;
             }
@@ -3577,8 +3721,7 @@ impl State {
             CommandKind::ImportFile(path) => self.import_path(path),
             CommandKind::NewDocument => {
                 self.guided_tool = None;
-                self.reset_ai_document();
-                self.abandon_imports();
+                self.reset_document_work();
                 self.setups_ui.guide = None;
                 self.project_path = None;
                 self.project_read_only = false;
@@ -3597,11 +3740,13 @@ impl State {
                 // this reset: a blank used to inherit the last document's
                 // script. The theme is NOT reset: it is the user's
                 // preference, not the document's (#877).
-                posting::post_set(&self.world, &PostRef::Builtin);
+                camcraft_app::post_source::reset(&self.world);
                 // #3644: the component table is the document's too; a
                 // blank holds no row of the last document (open clears it
                 // the same way).
                 camcraft_app::tool_assembly::table_set(&self.world, Vec::new());
+                // #6132: clear the document-level work offset on a fresh blank.
+                camcraft_app::setup::set_document_work_offset(&self.world, None);
                 self.history.clear();
                 // Frozen evidence of the old document retires with it.
                 self.post_view = None;
@@ -3616,11 +3761,11 @@ impl State {
                 self.post_last_name = None;
                 self.rename_draft = None;
                 self.reset_model_group_view();
-                self.dragging_op = None;
+                self.browser = solidcraft_ui_kit::browser::BrowserState::default();
                 // #3608: a new document has no file; a held Save is dropped.
                 self.save_guard = crate::save_guard::SaveGuard::default();
                 self.doc_version += 1;
-                self.status = String::from("new document");
+                *self.status = String::from("new document");
             }
             CommandKind::OpenProjectDialog => self.open_project_dialog(),
             CommandKind::OpenProjectFile(path) => self.open_project_path(path),
@@ -3653,22 +3798,8 @@ impl State {
             CommandKind::PostProgramDialog => self.post_program_dialog(),
             CommandKind::PostProgramFile(path) => self.post_program_path(path),
             CommandKind::PostProgramFolder(dir) => self.post_program_folder(dir),
-            CommandKind::Undo => {
-                self.status = if self.history.undo(&self.world) {
-                    self.doc_version += 1;
-                    String::from("undo")
-                } else {
-                    String::from("nothing to undo")
-                };
-            }
-            CommandKind::Redo => {
-                self.status = if self.history.redo(&self.world) {
-                    self.doc_version += 1;
-                    String::from("redo")
-                } else {
-                    String::from("nothing to redo")
-                };
-            }
+            CommandKind::Undo => self.apply_undo(),
+            CommandKind::Redo => self.apply_redo(),
             CommandKind::DeleteSelected => {
                 let names = model::selected_names(&self.world);
                 let mut done = 0usize;
@@ -3678,12 +3809,12 @@ impl State {
                             self.history.execute(&self.world, command);
                             done += 1;
                         }
-                        Err(err) => self.status = format!("delete failed: {err}"),
+                        Err(err) => *self.status = format!("delete failed: {err}"),
                     }
                 }
                 if done > 0 {
                     self.doc_version += 1;
-                    self.status = format!("deleted {done} model(s)");
+                    *self.status = format!("deleted {done} model(s)");
                 }
             }
             CommandKind::Select(name) => {
@@ -3697,15 +3828,17 @@ impl State {
             CommandKind::FrameAll => self.frame_all(),
             CommandKind::Quit => self.request_quit = true,
             CommandKind::ResolveUnsaved(choice) => self.resolve_unsaved(choice),
+            CommandKind::ResolveMachineMode(switch) => crate::machine_modes::resolve_machine_mode(self, switch),
             CommandKind::ResolveStepUnits(unit) => self.resolve_step_units(unit),
             CommandKind::DeleteByName(name) => match DeleteEntity::new(&self.world, &name) {
                 Ok(command) => {
                     self.history.execute(&self.world, command);
                     self.doc_version += 1;
-                    self.status = format!("deleted {name}");
+                    *self.status = format!("deleted {name}");
                 }
                 Err(err) => self.refuse(ErrorScope::Setup, format!("delete failed: {err}")),
             },
+            CommandKind::DuplicateModel(name) => self.run_duplicate_model(&name),
             CommandKind::SetStock {
                 shape,
                 pos,
@@ -3722,7 +3855,7 @@ impl State {
                         if ops > 0 {
                             status.push_str(&format!(" - cutting data seeded on {ops} operation(s)"));
                         }
-                        self.status = status;
+                        *self.status = status;
                     }
                     Err(err) => self.refuse(ErrorScope::Setup, format!("stock material not set: {err}")),
                 }
@@ -3732,7 +3865,7 @@ impl State {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = String::from(if on {
+                        *self.status = String::from(if on {
                             "the stock's source model is raw stock only"
                         } else {
                             "the stock's source model is judged as the part"
@@ -3745,7 +3878,7 @@ impl State {
                 Ok(command) => {
                     self.history.execute(&self.world, command);
                     self.doc_version += 1;
-                    self.status = format!("units: {}", next.label());
+                    *self.status = format!("units: {}", next.label());
                 }
                 Err(err) => self.refuse(ErrorScope::Setup, format!("units not set: {err}")),
             },
@@ -3762,6 +3895,8 @@ impl State {
             CommandKind::SetupTrunnion { setup, pivot, datum } => self.set_setup_trunnion(&setup, pivot, datum),
             CommandKind::SetSetupWorkholdingRpm { setup, max_rpm } => self.set_workholding_rpm(&setup, max_rpm),
             CommandKind::SetSheetJob { setup, job } => self.set_sheet_job(&setup, job),
+            CommandKind::SetPartInSpindle { setup, holding } => self.set_part_in_spindle(&setup, holding),
+            CommandKind::SetTableStation { setup, tool, station } => self.set_table_station(&setup, &tool, station),
             CommandKind::FaceToSize(spec) => self.face_to_size(&spec),
             CommandKind::EditMachineDialog => {
                 let (path, m) = machine::of(&self.world);
@@ -3846,6 +3981,7 @@ impl State {
                 let command = AddTool::with_holder(&self.world, &name, tool, HolderPick::MachineDefault);
                 self.land_added_tool(&name, command);
             }
+            CommandKind::AddCatalogTool { name, tool } => self.add_catalog_tool(&name, tool),
             CommandKind::FinishGuidedTool => self.finish_guided_tool(),
             CommandKind::SetToolNumber { name, number } => {
                 match SetToolNumber::new(&self.world, &name, number) {
@@ -3853,7 +3989,7 @@ impl State {
                         let n = command.number();
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = format!("tool {name} is now T{n}");
+                        *self.status = format!("tool {name} is now T{n}");
                     }
                     Err(err) => self.refuse(ErrorScope::Tool, format!("tool number not set: {err}")),
                 }
@@ -3879,7 +4015,7 @@ impl State {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = format!("tool {name} updated");
+                        *self.status = format!("tool {name} updated");
                     }
                     Err(err) => self.refuse(ErrorScope::Tool, format!("tool not updated: {err}")),
                 }
@@ -3894,7 +4030,7 @@ impl State {
                     if tools + ops > 0 {
                         status.push_str(&format!(" - cutting data seeded on {tools} tool(s), {ops} operation(s)"));
                     }
-                    self.status = status;
+                    *self.status = status;
                 }
                 Err(err) => self.refuse(ErrorScope::Operation, format!("material not set: {err}")),
             },
@@ -3902,7 +4038,7 @@ impl State {
                 Ok(command) => {
                     let s = command.suggestion();
                     let u = self.units();
-                    self.status = format!(
+                    *self.status = format!(
                         "{name}: suggestion applied - {:.0} rpm, {} {}",
                         s.rpm,
                         units::feed(s.feed, u),
@@ -3917,7 +4053,7 @@ impl State {
                 Ok(command) => {
                     self.history.execute(&self.world, command);
                     self.doc_version += 1;
-                    self.status = format!("deleted tool {name}");
+                    *self.status = format!("deleted tool {name}");
                 }
                 Err(err) => self.refuse(ErrorScope::Tool, format!("tool not deleted: {err}")),
             },
@@ -3933,7 +4069,7 @@ impl State {
                 Ok(command) => {
                     self.history.execute(&self.world, command);
                     self.doc_version += 1;
-                    self.status = format!("operation {name} created");
+                    *self.status = format!("operation {name} created");
                 }
                 Err(err) => {
                     self.refuse(
@@ -3942,6 +4078,10 @@ impl State {
                     );
                 }
             },
+            CommandKind::CreateHoleOperations { doc_version, plans } => {
+                self.run_create_hole_operations(doc_version, plans)
+            }
+            CommandKind::ApplyCutRecipe { recipe, src } => self.apply_cut_recipe(&recipe, src),
             CommandKind::PasteOperation { name, operation, needs_review } => {
                 match PasteOperation::new(&self.world, &name, operation, needs_review) {
                     Ok(command) => {
@@ -3950,7 +4090,7 @@ impl State {
                         self.selection_version = self.selection_version.wrapping_add(1);
                         self.ui_target = UiTarget::Operation(name.clone());
                         self.doc_version += 1;
-                        self.status = format!("pasted operation {name}; generate its toolpath when ready");
+                        *self.status = format!("pasted operation {name}; generate its toolpath when ready");
                     }
                     Err(err) => self.refuse(ErrorScope::Operation, format!("paste failed: {err}")),
                 }
@@ -3960,7 +4100,7 @@ impl State {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = format!("parameters updated for {name}");
+                        *self.status = format!("parameters updated for {name}");
                     }
                     Err(err) => {
                         self.refuse(
@@ -3970,12 +4110,13 @@ impl State {
                     }
                 }
             }
+            CommandKind::PickedHole(picked) => crate::hole_pick::apply(self, picked),
             CommandKind::DetectedHoles { name, params, notes } => {
                 match EditOperationParams::new(&self.world, &name, params) {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = if notes.is_empty() {
+                        *self.status = if notes.is_empty() {
                             format!("parameters updated for {name}")
                         } else {
                             format!("holes detected for {name}; {}", notes.join("; "))
@@ -3991,7 +4132,7 @@ impl State {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = format!("parameters and boundary updated for {name}");
+                        *self.status = format!("parameters and boundary updated for {name}");
                     }
                     Err(err) => {
                         self.refuse(ErrorScope::Operation, format!("parameters not updated: {err}"));
@@ -4003,7 +4144,7 @@ impl State {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = format!("coolant set to {} for {name}", coolant.label());
+                        *self.status = format!("coolant set to {} for {name}", coolant.label());
                     }
                     Err(err) => self.refuse(ErrorScope::Operation, format!("coolant not changed: {err}")),
                 }
@@ -4013,7 +4154,7 @@ impl State {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = format!("after {name}: {}", after.label());
+                        *self.status = format!("after {name}: {}", after.label());
                     }
                     Err(err) => self.refuse(ErrorScope::Operation, format!("after-action not changed: {err}")),
                 }
@@ -4023,7 +4164,7 @@ impl State {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = if suppressed {
+                        *self.status = if suppressed {
                             format!("{name} suppressed: left out of the posted program")
                         } else {
                             format!("{name} back in the posted program")
@@ -4046,7 +4187,7 @@ impl State {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = format!("operation {name} retyped");
+                        *self.status = format!("operation {name} retyped");
                     }
                     Err(err) => {
                         self.refuse(
@@ -4062,33 +4203,20 @@ impl State {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = format!("links updated for {name}");
+                        *self.status = format!("links updated for {name}");
                     }
                     Err(err) => {
                         self.refuse(ErrorScope::Operation, format!("links not updated: {err}"));
                     }
                 }
             }
-            CommandKind::SetOperationGeometry { name, items } => {
-                match SetOperationGeometry::new(&self.world, &name, items) {
-                    Ok(command) => {
-                        self.history.execute(&self.world, command);
-                        self.doc_version += 1;
-                        self.status = format!("geometry selection updated for {name}");
-                    }
-                    Err(err) => {
-                        self.refuse(
-                            ErrorScope::Operation,
-                            format!("geometry selection not updated: {err}"),
-                        );
-                    }
-                }
-            }
+            CommandKind::SetOperationGeometry { name, items } => self.set_geometry(&name, items, false),
+            CommandKind::ReplaceOperationGeometry { name, items } => self.set_geometry(&name, items, true),
             CommandKind::DeleteOperation(name) => match DeleteOperation::new(&self.world, &name) {
                 Ok(command) => {
                     self.history.execute(&self.world, command);
                     self.doc_version += 1;
-                    self.status = format!("deleted operation {name}");
+                    *self.status = format!("deleted operation {name}");
                 }
                 Err(err) => {
                     self.refuse(
@@ -4101,7 +4229,7 @@ impl State {
                 Ok(command) => {
                     self.history.execute(&self.world, command);
                     self.doc_version += 1;
-                    self.status = format!("operation renamed to {label}");
+                    *self.status = format!("operation renamed to {label}");
                 }
                 Err(err) => self.refuse(ErrorScope::Operation, format!("rename failed: {err}")),
             },
@@ -4109,7 +4237,7 @@ impl State {
                 Ok(command) => {
                     self.history.execute(&self.world, command);
                     self.doc_version += 1;
-                    self.status = format!("operation {name} moved");
+                    *self.status = format!("operation {name} moved");
                 }
                 Err(err) => self.refuse(ErrorScope::Operation, format!("reorder failed: {err}")),
             },
@@ -4117,7 +4245,7 @@ impl State {
                 Ok(command) => {
                     self.history.execute(&self.world, command);
                     self.doc_version += 1;
-                    self.status = format!("marked {name} reviewed");
+                    *self.status = format!("marked {name} reviewed");
                 }
                 Err(err) => self.refuse(ErrorScope::Operation, format!("mark reviewed failed: {err}")),
             },
@@ -4133,12 +4261,13 @@ impl State {
                 Ok(command) => {
                     self.history.execute(&self.world, command);
                     self.doc_version += 1;
-                    self.status = format!("cleared the toolpath of {name} - {} restores it", chord("Z"));
+                    *self.status = format!("cleared the toolpath of {name} - {} restores it", chord("Z"));
                 }
                 Err(err) => {
                     self.refuse(ErrorScope::Operation, format!("toolpath not cleared: {err}"))
                 }
             },
+            // BluePrint: broken link picks block every operation, named.
             CommandKind::RegenerateAll if self.link_refusal(None).is_some() => {
                 let why = self.link_refusal(None).unwrap_or_default();
                 self.refuse(ErrorScope::Operation, format!("nothing regenerated - {why}"));
@@ -4146,35 +4275,10 @@ impl State {
             CommandKind::RegenerateAll => {
                 // Construction decides everything (validate early: each
                 // stale op's generator runs before anything is written),
-                // so an empty batch touches no history at all.
-                let command = RegenerateAll::new(&self.world);
-                let skipped: Vec<String> = command
-                    .skipped()
-                    .iter()
-                    .map(|(name, err)| format!("{name}: {err}"))
-                    .collect();
-                if command.is_empty() {
-                    match command.skipped().first() {
-                        Some((name, err)) => self.refuse(
-                            ErrorScope::Operation,
-                            format!("nothing regenerated - {name}: {err}"),
-                        ),
-                        None => self.status = "nothing is stale".to_owned(),
-                    }
-                } else {
-                    let n = command.regenerated();
-                    self.history.execute(&self.world, command);
-                    self.doc_version += 1;
-                    self.status = if skipped.is_empty() {
-                        format!("regenerated {n} operation(s)")
-                    } else {
-                        format!(
-                            "regenerated {n} operation(s); {} skipped - {}",
-                            skipped.len(),
-                            skipped.join("; ")
-                        )
-                    };
-                }
+                // so an empty batch touches no history at all. In the
+                // interactive app its rounds run on a worker, as a single
+                // Generate does (`crate::gen_batch`).
+                self.regenerate_all();
             }
             CommandKind::CreateSetup { name, datum_from } => {
                 match CreateSetup::new(&self.world, name.as_deref(), datum_from.as_deref()) {
@@ -4182,7 +4286,7 @@ impl State {
                         let made = command.name().to_owned();
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = format!("setup {made} created and active");
+                        *self.status = format!("setup {made} created and active");
                     }
                     Err(err) => {
                         self.refuse(ErrorScope::Setup, format!("setup not created: {err}"));
@@ -4194,7 +4298,7 @@ impl State {
                 Ok(command) => {
                     self.history.execute(&self.world, command);
                     self.doc_version += 1;
-                    self.status = format!("deleted setup {name}");
+                    *self.status = format!("deleted setup {name}");
                 }
                 Err(err) => {
                     self.refuse(ErrorScope::Setup, format!("setup not deleted: {err}"));
@@ -4205,7 +4309,7 @@ impl State {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = match &name {
+                        *self.status = match &name {
                             Some(n) => format!("setup {n} active"),
                             None => "active-setup cursor cleared".to_owned(),
                         };
@@ -4215,19 +4319,8 @@ impl State {
                     }
                 }
             }
-            CommandKind::SetSetupWorkOffset { setup, slot } => {
-                match SetSetupWorkOffset::new(&self.world, &setup, slot) {
-                    Ok(command) => {
-                        self.history.execute(&self.world, command);
-                        self.doc_version += 1;
-                        let word = camcraft_app::setup::wcs_name(&self.world, Some(&setup));
-                        self.status = format!("{setup} WCS posts as {word}");
-                    }
-                    Err(err) => {
-                        self.refuse(ErrorScope::Setup, format!("work offset not changed: {err}"));
-                    }
-                }
-            }
+            CommandKind::SetSetupWorkOffset { setup, slot } => self.set_setup_work_offset(&setup, slot),
+            CommandKind::SetDocumentWorkOffset { slot } => self.set_document_work_offset(slot),
             k @ (CommandKind::AlignPart { .. }
             | CommandKind::TurnPart { .. }
             | CommandKind::LayPartOnPlane { .. }
@@ -4243,7 +4336,7 @@ impl State {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = match camcraft_app::setup_relative::describe(&self.world, &setup) {
+                        *self.status = match camcraft_app::setup_relative::describe(&self.world, &setup) {
                             Some(words) => format!("{setup}: {words}"),
                             None => format!("{setup} is no longer placed relative to another setup"),
                         };
@@ -4259,7 +4352,7 @@ impl State {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
                         let words = camcraft_app::setup_stock::describe(&self.world, &setup).unwrap_or_default();
-                        self.status = format!("{setup} stock: {words}");
+                        *self.status = format!("{setup} stock: {words}");
                     }
                     Err(err) => {
                         self.refuse(ErrorScope::Setup, format!("stock source not changed: {err}"));
@@ -4273,7 +4366,7 @@ impl State {
                             let label = camcraft_app::setup::wcs_label(&self.world, Some(&setup));
                             self.history.execute(&self.world, command);
                             self.doc_version += 1;
-                            self.status = format!(
+                            *self.status = format!(
                                 "{setup} {label} origin placed: {:.3} {:.3} {:.3} (rotation kept)",
                                 location.pos.x,
                                 location.pos.y,
@@ -4294,7 +4387,7 @@ impl State {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = format!(
+                        *self.status = format!(
                             "moved {name} to {}",
                             setup.as_deref().map_or_else(
                                 || "the first setup".to_owned(),
@@ -4313,7 +4406,7 @@ impl State {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = match &setup {
+                        *self.status = match &setup {
                             Some(s) => format!("marked {name} as {s}'s fixture"),
                             None => format!("marked {name} as a fixture"),
                         };
@@ -4327,7 +4420,7 @@ impl State {
                 Ok(command) => {
                     self.history.execute(&self.world, command);
                     self.doc_version += 1;
-                    self.status = format!("unmarked {name} - the solid is a plain model again");
+                    *self.status = format!("unmarked {name} - the solid is a plain model again");
                 }
                 Err(err) => {
                     self.refuse(ErrorScope::Setup, format!("fixture not unmarked: {err}"));
@@ -4337,7 +4430,7 @@ impl State {
                 Ok(command) => {
                     self.history.execute(&self.world, command);
                     self.doc_version += 1;
-                    self.status = format!("unlinked {name} - its file is no longer checked");
+                    *self.status = format!("unlinked {name} - its file is no longer checked");
                 }
                 Err(err) => self.refuse_drop(format!("not unlinked: {err}")),
             },
@@ -4346,7 +4439,7 @@ impl State {
                     Ok(command) => {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
-                        self.status = if fixed {
+                        *self.status = if fixed {
                             format!("{name} is fixed - it does not turn with the part")
                         } else {
                             format!("{name} turns with the part")
@@ -4366,7 +4459,7 @@ impl State {
                 Ok(command) => {
                     self.history.execute(&self.world, command);
                     self.doc_version += 1;
-                    self.status = format!("deleted fixture {name}");
+                    *self.status = format!("deleted fixture {name}");
                 }
                 Err(err) => {
                     self.refuse(ErrorScope::Setup, format!("fixture not deleted: {err}"));
@@ -4411,7 +4504,7 @@ impl State {
                             pitch_deg,
                             yaw_deg,
                         };
-                        self.status = with_warning(format!("moved {name}"), warning);
+                        *self.status = with_warning(format!("moved {name}"), warning);
                     }
                     Err(err) => self.refuse(ErrorScope::Setup, format!("part not moved: {err}")),
                 }
@@ -4426,7 +4519,7 @@ impl State {
                         self.history.execute(&self.world, command);
                         self.doc_version += 1;
                         self.repair_ui.last = Some((name.clone(), summary.clone()));
-                        self.status = format!("repaired {name}: {summary}");
+                        *self.status = format!("repaired {name}: {summary}");
                     }
                     Err(err) => self.refuse(ErrorScope::Setup, format!("{name} not repaired: {err}")),
                 }
@@ -4462,7 +4555,10 @@ impl State {
             CommandKind::AddDxfProfileDialog => self.add_dxf_profile_dialog(),
             CommandKind::ImportDxf { source, units } => self.import_dxf(source, units),
             CommandKind::ResolveDxfUnits(units) => self.resolve_dxf_units(units),
+            CommandKind::InsertTextProfile { setup, options } => self.insert_text_profile(setup.as_deref(), &options),
             CommandKind::MoveSketch { name, x, y, angle_deg } => self.move_sketch(&name, x, y, angle_deg),
+            CommandKind::MoveChainsToLayer { name, chains, layer } => self.move_chains_to_layer(&name, &chains, &layer),
+            CommandKind::SplitSketch { name } => self.split_sketch(&name),
             CommandKind::AddQuickOp { recipe, tool, depth } => self.add_quick_op(recipe, &tool, depth),
             CommandKind::EditSketchRecipe { name, recipe } => self.edit_sketch_recipe(&name, recipe),
             CommandKind::InsertBuiltinVise { setup, params, fit_stock, pos, yaw_deg } => {
@@ -4480,19 +4576,12 @@ impl State {
             }
             CommandKind::SetModJaw { name, params } => self.set_mod_jaw(&name, params),
             CommandKind::RefitModVise { adjustable } => self.refit_mod_vise(&adjustable),
-            CommandKind::SetupSheetDialog => {
-                if let Some(path) = save_sheet_dialog() {
-                    self.setup_sheet_path(path);
-                }
-            }
+            CommandKind::SetupSheetDialog => self.setup_sheet_dialog(),
             CommandKind::SetupSheetFile(path) => self.setup_sheet_path(path),
             CommandKind::ToolListExportDialog(setup) => self.tool_list_export_dialog(setup),
             CommandKind::ToolListExportFile { setup, path } => self.tool_list_export_path(setup.as_deref(), &path),
-            CommandKind::ExportStockDialog => {
-                if let Some(path) = save_stl_dialog() {
-                    self.export_stock_path(path);
-                }
-            }
+            CommandKind::SheetReportExport { setup, path } => self.sheet_report_export(setup, path),
+            CommandKind::ExportStockDialog => self.export_stock_dialog(),
             CommandKind::ExportStockFile(path) => self.export_stock_path(path),
         }
     }
@@ -4564,7 +4653,7 @@ impl State {
                 projection: self.cam.projection,
                 ..Camera::default().with_frame(self.cam.frame)
             };
-            self.status = String::from("nothing to frame");
+            *self.status = String::from("nothing to frame");
             return;
         }
         let center = std::array::from_fn(|i| (min[i] + max[i]) * 0.5);
@@ -4578,258 +4667,6 @@ impl State {
             projection: self.cam.projection,
             ..Camera::frame(center, radius).with_frame(self.cam.frame)
         };
-    }
-
-    fn import_path(&mut self, path: PathBuf) {
-        // Parsing happens at command construction, like everything else -
-        // it just happens to be off-thread now, so a heavy STEP tessellates
-        // while the window keeps painting.
-        if self.import_rx.is_some() {
-            self.status = format!("queued {} for import", file_label(&path));
-            self.import_queue.push_back(path);
-            return;
-        }
-        self.begin_import(path);
-    }
-
-    fn begin_import(&mut self, path: PathBuf) {
-        self.status = format!("importing {}…", file_label(&path));
-        self.import_file = Some(path.clone());
-        self.import_started = Some(Instant::now());
-        let (tx, rx) = mpsc::channel();
-        let worker_path = path.clone();
-        let budget = self.step_budget_for(&path);
-        // #1874: the unit chosen for a STEP file that states none.
-        let units = self.take_step_units(&path);
-        if let (Some(b), false) = (budget, self.step_budget.explicit) {
-            self.status = format!("importing {} under its recorded STEP facet budget of {b}…", file_label(&path));
-        }
-        let spawned = std::thread::Builder::new()
-            .name("camcraft-import".to_string())
-            .spawn(move || {
-                // No World here: pure file + geometry work, Send across.
-                let result = ImportModel::within_in(&worker_path, budget, units);
-                // A dropped rx means the document changed or we are closing;
-                // the command is simply never applied.
-                if tx.send(result).is_err() {
-                    diag_warn!("import: result discarded, no receiver");
-                }
-            });
-        match spawned {
-            Ok(_) => self.import_rx = Some(rx),
-            Err(err) => {
-                // Thread exhaustion must not lose the import: run inline.
-                diag_warn!("import: worker spawn failed ({err}); running inline");
-                let result = ImportModel::within_in(&path, budget, units);
-                self.finish_import(result);
-            }
-        }
-    }
-
-    /// Called on this thread when a worker result arrives (or inline
-    /// fallback completes). Execution stays a normal history command.
-    /// A model handed in by a host app (BluePrint Edition: a SolidCraft body, meshed in memory
-    /// from the live B-rep), landed as a file import does: one history step.
-    pub(crate) fn host_import(&mut self, file_name: &str, bytes: &[u8]) -> Result<(), String> {
-        let command = ImportModel::from_bytes(file_name, bytes, None).map_err(|e| e.to_string())?;
-        self.finish_import(Ok(command));
-        // Straight onto a setup: the first one, with box stock 2 mm round the model.
-        if camcraft_app::setup::names(&self.world).is_empty() {
-            self.pending.push_back(CommandKind::CreateSetup { name: None, datum_from: None });
-            if let Some((shape, pos)) =
-                model::solid_world_aabb(&self.world).and_then(|b| camcraft_app::stock::fit_box(&b, 2.0))
-            {
-                self.pending.push_back(CommandKind::SetStock { shape, pos: [pos.x, pos.y, pos.z], yaw_deg: 0.0 });
-            }
-        }
-        Ok(())
-    }
-
-    fn finish_import(&mut self, result: Result<ImportModel, CommandError>) {
-        // #662: the file a landed import came from joins the recent models.
-        let file = self.import_file.take();
-        let secs = self
-            .import_started
-            .take()
-            .map_or(0.0, |t| t.elapsed().as_secs_f64());
-        match result {
-            Ok(command) => {
-                // #2463: a file a model is linked to lands on that model,
-                // whatever the file is called. #3686: the link keeps its
-                // text (a relative link stays relative to the project).
-                let linked = file
-                    .as_deref()
-                    .and_then(|f| crate::model_link_watch::linked_to(&self.world, f, self.project_path.as_deref()));
-                let command = match linked {
-                    Some((linked, link)) => {
-                        let mut command = if linked == command.name { command } else { command.renamed(&linked) };
-                        if let Some(source) = command.source.as_mut() {
-                            // #3691: the folder the text is read against rides too.
-                            source.path = link.path;
-                            source.base = link.base;
-                        }
-                        command
-                    }
-                    None => command,
-                };
-                let name = command.name.clone();
-                // #1573 review: what the importer changed (a STEP face
-                // flipped to agree with its neighbours) is said by name.
-                let changed = if command.notes.is_empty() { String::new() } else { format!(" - {}", command.notes.join("; ")) };
-                let timed = |verb: &str, note: &str| {
-                    if secs >= 2.0 {
-                        format!("{verb} {name}{note} in {secs:.1}s")
-                    } else {
-                        format!("{verb} {name}{note}")
-                    }
-                };
-                // M3.1: a name that already carries a model is an UPDATE,
-                // not a silently-dropped re-import. The decision lives here,
-                // on the main thread, because only the world can say whether
-                // the name exists; the worker stayed world-blind on purpose.
-                // UpdateModel::new classifies further: setup furniture
-                // under this name is refused as Invalid, never overwritten.
-                // #339 slice 4: an import-as-fixture lands mesh and
-                // marker as ONE undo unit (`ImportFixture`) - one Ctrl+Z
-                // takes the whole import away.
-                if let Some(binding) = self.import_as_fixture.take() {
-                    match ImportFixture::new(&self.world, command, binding.as_deref()) {
-                        Ok(cmd) => {
-                            let verb = match cmd.update_summary() {
-                                Some(summary) => timed("updated", &format!(" ({summary})")),
-                                None => timed("imported", ""),
-                            };
-                            self.history.execute(&self.world, cmd);
-                            self.doc_version += 1;
-                            self.note_recent_model(file.as_deref());
-                            self.status = match &binding {
-                                Some(s) => format!("{verb}; marked as {s}'s fixture{changed}"),
-                                None => format!("{verb}; marked as a fixture{changed}"),
-                            };
-                        }
-                        Err(err) => self.refuse(ErrorScope::Setup, format!("fixture not imported: {err}")),
-                    }
-                    return;
-                }
-                if model::find_by_name(&self.world, &name).is_some() {
-                    let (coarse, budget, hole) = (command.coarse_mm, command.facet_budget, command.hole);
-                    match UpdateModel::new(&self.world, &name, command.mesh).map(|u| u.with_fidelity(coarse).with_file_tolerance(command.file_tolerance).with_hole(hole).with_budget(budget).with_step_source(command.step_source).with_source(command.source).with_source_faces(command.source_faces)) {
-                        Ok(upd) => {
-                            // #3915: with the picks that followed SolidCraft names.
-                            let summary = upd.summary();
-                            let lost = upd.follow_report().lost.clone();
-                            self.history.execute(&self.world, upd);
-                            self.host_link_broken.retain(|(n, _)| !lost.iter().any(|l| l.operation == n.operation && l.names == n.names));
-                            for note in lost {
-                                if let Some(op) = model::find_by_name(&self.world, &note.operation).and_then(|e| model::operation_of(&self.world, &e)) {
-                                    self.host_link_broken.push((note, op));
-                                }
-                            }
-                            self.doc_version += 1;
-                            self.note_recent_model(file.as_deref());
-                            self.status = format!("{}{changed}", timed("updated", &format!(" ({summary})")));
-                        }
-                        Err(err) => self.status = format!("import refused: {err}"),
-                    }
-                } else if self.refuse_model_group_name(&name) {} else {
-                    // Fresh model: the spawn path, unchanged.
-                    self.history.execute(&self.world, command);
-                    self.doc_version += 1;
-                    self.note_recent_model(file.as_deref());
-                    self.status = format!("{}{changed}", timed("imported", ""));
-                }
-                // #864: an import kept coarser than promised is said, not
-                // only logged.
-                if let Some((e, chord)) = model::find_by_name(&self.world, &name)
-                    .and_then(|e| camcraft_app::model_fidelity::chord_of(&self.world, &e).map(|c| (e, c)))
-                {
-                    let said = camcraft_app::mesh_open::summary(&self.world, &e, chord);
-                    self.status = format!("{} - {said}", self.status);
-                }
-            }
-            // #1874: a STEP file that states no length unit is never read
-            // in a guessed one: ask for the unit, then import it again.
-            Err(CommandError::Import(camcraft_app::geometry::ImportError::StepUnitsMissing)) if file.is_some() => {
-                let as_fixture = self.import_as_fixture.take();
-                if let Some(path) = file {
-                    self.ask_step_units(path, as_fixture);
-                }
-            }
-            Err(err) => {
-                // A refused import-as-fixture must not tag the NEXT import.
-                self.import_as_fixture = None;
-                self.status = format!("import refused: {err}");
-            }
-        }
-    }
-
-    /// Non-blocking worker check; call once per frame. Also starts the next
-    /// queued import when the worker is free.
-    fn poll_import(&mut self) {
-        // take() first so no borrow of self straddles the mutation arms.
-        let outcome = match &self.import_rx {
-            Some(rx) => match rx.try_recv() {
-                Ok(result) => Some(Ok(result)),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(())),
-            },
-            None => None,
-        };
-        match outcome {
-            Some(Ok(result)) => {
-                self.import_rx = None;
-                self.finish_import(result);
-            }
-            Some(Err(())) => {
-                // Thread died without sending (a panic in the parser): the
-                // Prime Directive says surface it, never hang waiting.
-                self.import_rx = None;
-                self.import_file = None;
-                self.import_started = None;
-                self.status = String::from("import failed: worker lost");
-                diag_warn!("import: worker thread exited without a result");
-            }
-            None => {}
-        }
-        // Still running: keep the elapsed readout honest in the status bar.
-        if self.import_rx.is_some()
-            && let Some(t0) = self.import_started
-        {
-            let secs = t0.elapsed().as_secs_f64();
-            if secs >= 1.0 {
-                let label = self
-                    .import_file
-                    .as_deref()
-                    .map_or_else(|| "model".to_string(), file_label);
-                self.status = format!("importing {label}… {secs:.0}s");
-            }
-        }
-        if self.import_rx.is_none()
-            && let Some(next) = self.import_queue.pop_front()
-        {
-            self.begin_import(next);
-        }
-    }
-
-    /// The shell polls a running import on a timer while otherwise idle.
-    pub(crate) fn import_in_progress(&self) -> bool {
-        self.import_rx.is_some() || !self.import_queue.is_empty()
-    }
-
-    /// Drop any live/queued imports because the document is being replaced.
-    /// A worker still running finishes in the background and discards itself.
-    fn abandon_imports(&mut self) {
-        // #2257: a generation of the old document never lands in the new.
-        self.gen_jobs.abandon();
-        if self.import_rx.take().is_some() {
-            diag_warn!("import: document changed; pending import discarded");
-        }
-        self.import_queue.clear();
-        self.import_file = None;
-        self.import_started = None;
-        self.import_as_fixture = None;
-        self.step_units_ask = None;
-        self.step_units_next = None;
     }
 
     /// Mount a `.mch` machine definition on the document (M2.3 C). The
@@ -4864,22 +4701,35 @@ impl State {
         self.theme_key = next.clone();
         match theme_files::resolve(&mut self.theme_cache, &next) {
             Ok((tokens, notes)) => {
+                // #5964: the colour-vision gate holds on every theme. A
+                // theme that the active remap cannot read (its warning or
+                // refusal text, as that eye sees it) is refused by name,
+                // as a remap that the theme cannot carry is refused.
+                let mode = camcraft_app::commands::color_vision_of(&self.world);
+                if let Some(why) = crate::egui_app::colorvision::gate(mode, &tokens) {
+                    // A backstop: `select_theme` gates every pick, so this
+                    // is reached only by a reference set another way (MCP,
+                    // a script).
+                    self.refuse(ErrorScope::Setup, format!("theme refused: {why} (keeping the current look)"));
+                    return;
+                }
                 theme::set_current(&tokens);
                 theme::apply(ctx);
                 if !notes.is_empty() {
                     // Reported, never silently dropped (B's law, kept
                     // through C's swap path): the first note rides the
                     // status line beside the theme's name.
-                    self.status = format!("theme: {} - {}", theme_label(&self.world), notes[0]);
+                    *self.status = format!("theme: {} - {}", theme_label(&self.world), notes[0]);
                 }
             }
             Err(why) => {
-                self.status = format!("theme refused: {why} (keeping the current look)");
+                *self.status = format!("theme refused: {why} (keeping the current look)");
             }
         }
     }
 
-    /// The switcher's rows (M6.1 C): the two built-ins, the discovered
+    /// The switcher's rows (M6.1 C): the two built-ins, the kit's
+    /// built-in themes (#5964), the discovered
     /// files (label: the descriptor name when it parses, the file stem
     /// when it does not - a listed file is pickable enough to name why
     /// not), and Browse for anywhere else. Labels are screen furniture;
@@ -4893,6 +4743,11 @@ impl State {
                 CommandKind::SelectTheme(ThemeRef::Named("light".into())),
             ),
         ];
+        // #5964: the kit's built-in themes, in the kit's order.
+        theme_files::install();
+        for k in theme_files::kit_themes() {
+            rows.push((k.name.clone(), CommandKind::SelectTheme(ThemeRef::Named(k.id.clone()))));
+        }
         for path in &self.theme_paths {
             let label = match self.theme_cache.peek_label(path) {
                 Some(name) => name,
@@ -4909,6 +4764,20 @@ impl State {
         }
         rows.push(("Browse...".into(), CommandKind::SelectThemeDialog));
         rows
+    }
+
+    /// The rows of the short theme lists (the ribbon's Theme door and View >
+    /// Theme): `theme_options` without the kit's themes (#5964), which only
+    /// the Settings window's list offers - thirty rows would run the door's
+    /// list off a 720-point window. The door adds one row that opens it.
+    #[must_use]
+    pub fn theme_door_options(&self) -> Vec<(String, CommandKind)> {
+        self.theme_options()
+            .into_iter()
+            .filter(|(_, cmd)| {
+                !matches!(cmd, CommandKind::SelectTheme(ThemeRef::Named(id)) if theme_files::kit_theme(id).is_some())
+            })
+            .collect()
     }
 
     /// The switcher's selected text: which row the document matches.
@@ -4944,13 +4813,13 @@ impl State {
                 self.history.mark_clean();
                 self.doc_version += 1;
                 // #342: what a migration changed is said, never silent.
-                self.status = if notes.is_empty() {
+                *self.status = if notes.is_empty() {
                     format!("opened {}", path.display())
                 } else {
                     format!("opened {} - {}", path.display(), notes.join("; "))
                 };
             }
-            Err(err) => self.status = format!("open failed: {}: {err}", path.display()),
+            Err(err) => *self.status = format!("open failed: {}: {err}", path.display()),
         }
     }
 
@@ -4961,8 +4830,7 @@ impl State {
         use camcraft_app::commands::{color_vision_of, color_vision_set, theme_set};
         theme_set(&loaded, &theme_of(&self.world));
         color_vision_set(&loaded, color_vision_of(&self.world));
-        self.reset_ai_document();
-        self.abandon_imports();
+        self.reset_document_work();
         self.setups_ui.guide = None;
         self.project_path = None;
         self.project_read_only = false;
@@ -4982,8 +4850,9 @@ impl State {
         self.post_last_dir = None;
         self.post_last_name = None;
         self.rename_draft = None;
+        self.hole_scan = HoleScan::default();
         self.reset_model_group_view();
-        self.dragging_op = None;
+        self.browser = solidcraft_ui_kit::browser::BrowserState::default();
         // #3608: the old document's stamp and a held Save are dropped; a
         // desktop open stamps its own file after this.
         self.save_guard = crate::save_guard::SaveGuard::default();
@@ -5044,7 +4913,7 @@ impl State {
                 self.post_refusal = None;
                 if !posted.bundle_files.is_empty() {
                     self.post_view = None;
-                    self.status = format!(
+                    *self.status = format!(
                         "Agie Wire EDM job prepared in {} ({} controller files, zero working steps)",
                         path.display(), posted.bundle_files.len()
                     );
@@ -5056,7 +4925,7 @@ impl State {
                     }
                     return;
                 }
-                self.status = format!(
+                *self.status = format!(
                     "posted {} op(s), {} lines in {} to {}",
                     posted.ops,
                     posted.lines,
@@ -5067,8 +4936,9 @@ impl State {
                 // only on its generator-time verdicts - and says so on
                 // the status line, never silently.
                 if let Some(line) = &posted.not_judged {
-                    self.status = format!("{} - WARNING: {line}", self.status);
+                    *self.status = format!("{} - WARNING: {line}", self.status);
                 }
+                self.append_post_warnings(posted.warnings.iter().map(String::as_str));
                 // The viewer shows what the gate just wrote - text and
                 // positions from the same engine run, so highlighting a
                 // line highlights the move that line posts.
@@ -5089,69 +4959,9 @@ impl State {
             // status line is overwritten by the next click or command.
             Err(err) => {
                 let reason = err.to_string();
-                self.status = format!("post refused: {reason}");
-                self.post_refusal = Some(crate::egui_app::post_refusal::PostRefusal {
-                    path,
-                    reason,
-                    doc_version: self.doc_version,
-                });
+                *self.status = camcraft_app::post_refusal_note::status_line(&reason);
+                self.post_refusal = Some(crate::egui_app::post_refusal::PostRefusal::new(self, path, reason));
             }
-        }
-    }
-
-    /// M7.2 D: extract the machined stock and write it as STL. The view
-    /// the viewport traces is reused when it is the whole program (the
-    /// mesh cache keys on it); otherwise - transport up, or no GPU eye
-    /// asked yet - the whole program is walked here. A refusal (no
-    /// stock, an open extraction, a write error) is the status line.
-    fn export_stock_path(&mut self, path: PathBuf) {
-        let fv = match &self.field_view {
-            Some(Ok(fv)) if self.sim.is_none() => std::sync::Arc::clone(fv),
-            _ => match camcraft_app::stock_view::field_view(&self.world) {
-                Ok(fv) => std::sync::Arc::new(fv),
-                Err(err) => {
-                    self.status = format!("stock export refused: {err}");
-                    return;
-                }
-            },
-        };
-        let (bytes, n) = match self.stock_mesh.get(&fv).and_then(|m| camcraft_app::stock_export::file_bytes(&m)) {
-            Ok(b) => b,
-            Err(err) => {
-                self.status = format!("stock export refused: {err}");
-                return;
-            }
-        };
-        match std::fs::write(&path, bytes) {
-            Ok(()) => self.status = format!("machined stock: {n} facets written to {}", path.display()),
-            Err(err) => self.status = format!("stock export write failed: {err}"),
-        }
-    }
-
-    /// Setup sheets (M3.2 stage D): write every setup's sheet as one
-    /// text file, form feeds between pages so any print path paginates
-    /// the same way the screen does. A pure read like posting - the
-    /// sheet is derived from the document, nothing about it goes in
-    /// the history, and the status line is the only effect.
-    fn setup_sheet_path(&mut self, path: PathBuf) {
-        let sheets = camcraft_app::setup_sheet::render_all(&self.world);
-        let mut out = String::new();
-        for (i, (_title, sheet)) in sheets.iter().enumerate() {
-            if i > 0 {
-                out.push('\u{0c}');
-                out.push('\n');
-            }
-            out.push_str(sheet);
-        }
-        match std::fs::write(&path, out) {
-            Ok(()) => {
-                self.status = format!(
-                    "{} setup sheet(s) written to {}",
-                    sheets.len(),
-                    path.display()
-                )
-            }
-            Err(err) => self.status = format!("sheet write failed: {err}"),
         }
     }
 }
@@ -5170,102 +4980,8 @@ impl Default for State {
     }
 }
 
-fn pick_mesh_file() -> Option<PathBuf> {
-    mesh_dialog().pick_file()
-}
-
-/// The model picker's filters - the native dialog and the browser's
-/// async picker (#31) ask with the same one.
-fn mesh_dialog() -> crate::file_dialog::FileDialog {
-    // STEP arrives tessellated through truck (mesh, not B-rep).
-    crate::file_dialog::FileDialog::new().add_filter("Mesh", MODEL_EXTENSIONS)
-}
-
-/// The model files Model > Open and a viewport drop read, lower case. A
-/// Solidcraft `.sc`/`.solidcraft` imports its cached final body; the browser
-/// build does not read it, so its picker does not offer it.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const MODEL_EXTENSIONS: &[&str] = &["stl", "obj", "step", "stp", "sc", "solidcraft"];
-#[cfg(target_arch = "wasm32")]
-pub(crate) const MODEL_EXTENSIONS: &[&str] = &["stl", "obj", "step", "stp"];
-
-fn project_dialog() -> crate::file_dialog::FileDialog {
-    crate::file_dialog::FileDialog::new().add_filter("CamCraft Project", &["camproj"])
-}
-
-fn pick_machine_file(user_dir: Option<&std::path::Path>) -> Option<PathBuf> {
-    // The `.mch` layout is the machine-definition JSON format we reuse
-    // by user instruction (M2.3 C); the filter just names it. #2358: it
-    // opens in the user machines folder when that exists.
-    let dialog = crate::file_dialog::FileDialog::new().add_filter("Machine Definition", &["mch"]);
-    match crate::egui_app::machines_pane::dialog_start(user_dir) {
-        Some(dir) => dialog.set_directory(dir),
-        None => dialog,
-    }
-    .pick_file()
-}
-
-fn pick_post_file() -> Option<PathBuf> {
-    // The `.cps` script format is the one we reuse by user instruction
-    // (M3.3 A) - plain JavaScript, the user's own; the filter names it.
-    crate::file_dialog::FileDialog::new()
-        .add_filter("Post Script", &["cps"])
-        .pick_file()
-}
-
+/// A built-in theme name as the switcher shows it: a kit theme's own
+/// name, else the name capitalised (#5964).
 fn titled(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
-}
-
-fn pick_theme_file() -> Option<PathBuf> {
-    // `.json` is OUR OWN `camcraft-theme/1` format (M6.1 B) - the
-    // filter names it; the selection-time parse decides it. The dialog
-    // opens on the discovered folder (`theme_dir`, M13.3) when there is
-    // one; `State::new` already said so on the status line when not.
-    let mut dialog = crate::file_dialog::FileDialog::new().add_filter("CamCraft Theme", &["json"]);
-    if let Ok(dir) = crate::theme_dir::from_process() {
-        dialog = dialog.set_directory(dir);
-    }
-    dialog.pick_file()
-}
-
-pub(crate) fn save_project_dialog(current: Option<&Path>) -> Option<PathBuf> {
-    let mut dialog = crate::file_dialog::FileDialog::new().add_filter("CamCraft Project", &["camproj"]);
-    if let Some(parent) = current.and_then(Path::parent) {
-        dialog = dialog.set_directory(parent);
-    }
-    let filename = current
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .unwrap_or("untitled.camproj");
-    dialog.set_file_name(filename).save_file()
-}
-
-/// Open the save-file picker for a single-program NC export with dialect extension (#258).
-pub(crate) fn save_program_dialog(target: &crate::post_file::PostTarget, ext: &str) -> Option<PathBuf> {
-    let mut dialog = crate::file_dialog::FileDialog::new().add_filter("NC Program", &[ext]);
-    if let Some(dir) = &target.dir {
-        dialog = dialog.set_directory(dir);
-    }
-    dialog.set_file_name(&target.file_name).save_file()
-}
-
-fn save_stl_dialog() -> Option<PathBuf> {
-    crate::file_dialog::FileDialog::new()
-        .add_filter("STL", &["stl"])
-        .set_file_name("machined-stock.stl")
-        .save_file()
-}
-
-fn save_sheet_dialog() -> Option<PathBuf> {
-    // Plain text on purpose: the sheet is meant to be read on paper
-    // next to the machine, so the format is whatever Notepad opens.
-    crate::file_dialog::FileDialog::new()
-        .add_filter("Text", &["txt"])
-        .set_file_name("setup-sheets.txt")
-        .save_file()
+    theme_files::named_label(s)
 }

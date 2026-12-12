@@ -81,6 +81,8 @@ fn every_entry_draws_a_valid_profile_with_its_flange_and_nose() {
             Clamp::Er(er) => (er.nut_d * 0.5, er.max_bore),
             Clamp::Weldon { bore, body_d } => (body_d * 0.5 + WELDON_SCREW, bore),
             Clamp::Shrink { bore, nose_d, .. } => (nose_d * 0.5 + SHRINK_MARGIN, bore),
+            // The hydraulic body is one straight cylinder from the nose face.
+            Clamp::Hydraulic { bore, body_d, .. } => (body_d * 0.5 + HYDRAULIC_MARGIN, bore),
         };
         let Some(t) = e.taper else {
             assert!((reach(gauge - 0.5) - nose_r).abs() < 1e-9, "{}: a standalone body runs at nut width", e.name());

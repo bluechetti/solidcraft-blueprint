@@ -61,11 +61,15 @@ impl ImportSvg {
             Some(name) => Some(name.to_owned()),
             None => crate::setup::active(world),
         };
-        if sketch::face_frame(world, setup.as_deref()).is_none() {
-            return Err(CommandError::Invalid(format!(
-                "{} has no stock - make a stock first, then place the SVG profile on it",
-                setup.as_deref().map_or_else(|| "the document".to_owned(), |s| format!("setup '{s}'"))
-            )));
+        match sketch::stock_face(world, setup.as_deref()) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(CommandError::Invalid(format!(
+                    "{} has no stock - make a stock first, then place the SVG profile on it",
+                    setup.as_deref().map_or_else(|| "the document".to_owned(), |s| format!("setup '{s}'"))
+                )));
+            }
+            Err(why) => return Err(CommandError::Invalid(why.into())),
         }
         let unit = options.units.map(|u| match u {
             Unit::Millimeters => dxf::Unit::Millimeters,
@@ -83,7 +87,7 @@ impl ImportSvg {
             other => CommandError::Svg(other.to_string()),
         })?;
         let name = profile_name(world, path, options.name.as_deref())?;
-        Ok(ImportSvg(ImportDxf::placed(name, Sketch { setup, data: Arc::new(data), recipe: None })))
+        Ok(ImportSvg(ImportDxf::placed(world, name, Sketch { setup, data: Arc::new(data), recipe: None })))
     }
 
     /// The name the profile lands under.
@@ -102,6 +106,12 @@ impl ImportSvg {
     #[must_use]
     pub fn data(&self) -> &SketchData {
         self.0.data()
+    }
+
+    /// Warning when the imported profile extends off the top face of its stock.
+    #[must_use]
+    pub fn warning(&self) -> Option<&str> {
+        self.0.warning()
     }
 }
 

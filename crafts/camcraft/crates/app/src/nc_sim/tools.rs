@@ -5,6 +5,8 @@
 
 use flecs_ecs::prelude::World;
 
+use camcraft_tools::holder_profile::{HolderBand, HolderProfile, HolderStack};
+
 use crate::model;
 use crate::tool_library::LibraryTool;
 use crate::tools::{Tool, ToolKind};
@@ -22,6 +24,33 @@ pub enum NcToolSource {
     Library,
 }
 
+/// The assembly a mapped tool is installed as (#5854): the tool as the
+/// judging laws read it (its holder widened to a body's enclosing
+/// cylinder), the body's bands and the drawn neck. A tool with no body
+/// and no neck is the plain holder cylinder.
+#[derive(Clone, Debug)]
+pub struct Installed {
+    pub judged: Tool,
+    pub body: Option<HolderProfile>,
+    pub neck: Vec<HolderBand>,
+}
+
+impl Installed {
+    /// The plain tool: no body, no neck.
+    #[must_use]
+    pub fn plain(tool: &Tool) -> Self {
+        Self { judged: tool.clone(), body: None, neck: Vec::new() }
+    }
+
+    /// What the fixture laws sweep above the tip: exactly the stack the post
+    /// gate builds (`fixture_struck::op_hits`).
+    #[must_use]
+    pub fn stack(&self, stored: &Tool) -> HolderStack {
+        let neck = camcraft_tools::neck::shank_with_body(&stored.geom(), self.body.as_ref(), self.neck.clone());
+        crate::tool_body::stack(&self.judged.geom(), self.body.as_ref()).with_neck(neck)
+    }
+}
+
 /// One `T` number with the cutter that the simulation sweeps for it.
 #[derive(Clone, Debug)]
 pub struct NcTool {
@@ -29,6 +58,8 @@ pub struct NcTool {
     pub name: String,
     pub tool: Tool,
     pub source: NcToolSource,
+    /// The holder body and neck that the mapping carries (#5854).
+    pub installed: Installed,
 }
 
 /// The result of the tool map: the mapped tools, the `T` numbers with no
@@ -77,20 +108,47 @@ fn library_named<'a>(library: &'a [LibraryTool], name: &str) -> Option<&'a Libra
     library.iter().find(|r| r.name == name)
 }
 
+/// The installed assembly of the document tool `name`: its body and drawn
+/// neck, judged as the post gate judges them.
+fn document_installed(world: &World, name: &str, tool: &Tool) -> Result<Installed, String> {
+    let Some(e) = model::find_by_name(world, name) else { return Ok(Installed::plain(tool)) };
+    let neck = crate::tool_cutter::neck_of(world, &e, tool);
+    let (judged, body) = crate::tool_body::judged(world, &e, tool.clone()).map_err(|why| format!("tool {name}: {why}"))?;
+    Ok(Installed { judged, body, neck })
+}
+
+/// The installed assembly of a library row: the body and drawn cutter that
+/// the file carries for it.
+fn library_installed(row: &LibraryTool) -> Result<Installed, String> {
+    let neck = row.cutter.as_ref().map(|s| camcraft_tools::neck::neck_bands(&row.tool, s)).unwrap_or_default();
+    let (judged, body) = crate::tool_body::judged_body(row.tool.clone(), row.body.clone()).map_err(|why| format!("tool {}: {why}", row.name))?;
+    Ok(Installed { judged, body, neck })
+}
+
 fn resolve(world: &World, number: u32, opts: &NcSimOptions, numbered: &[(String, u32)]) -> Result<NcTool, String> {
+    let source_of = |name: &str, source| -> Result<NcTool, String> {
+        let tool = document_tool(world, name).ok_or_else(|| format!("T{number}: document tool '{name}' has no definition"))?;
+        let installed = document_installed(world, name, &tool).map_err(|e| format!("T{number}: {e}"))?;
+        Ok(NcTool { number, name: name.to_owned(), tool, source, installed })
+    };
+    let from_row = |row: &LibraryTool, source| -> Result<NcTool, String> {
+        let installed = library_installed(row).map_err(|e| format!("T{number}: {e}"))?;
+        Ok(NcTool { number, name: row.name.clone(), tool: row.tool.clone(), source, installed })
+    };
     if let Some((_, name)) = opts.tool_map.iter().find(|(t, _)| *t == number) {
-        let tool = library_named(&opts.library, name)
-            .map(|r| r.tool.clone())
-            .or_else(|| document_tool(world, name))
-            .ok_or_else(|| format!("T{number}: the tool map names '{name}', which is no document tool and no library row"))?;
-        return Ok(NcTool { number, name: name.clone(), tool, source: NcToolSource::Explicit });
+        if let Some(row) = library_named(&opts.library, name) {
+            return from_row(row, NcToolSource::Explicit);
+        }
+        if document_tool(world, name).is_none() {
+            return Err(format!("T{number}: the tool map names '{name}', which is no document tool and no library row"));
+        }
+        return source_of(name, NcToolSource::Explicit);
     }
     if let Some((name, _)) = numbered.iter().find(|(_, n)| *n == number) {
-        let tool = document_tool(world, name).ok_or_else(|| format!("T{number}: document tool '{name}' has no definition"))?;
-        return Ok(NcTool { number, name: name.clone(), tool, source: NcToolSource::Document });
+        return source_of(name, NcToolSource::Document);
     }
     if let Some(row) = opts.library.iter().find(|r| r.number == Some(number)) {
-        return Ok(NcTool { number, name: row.name.clone(), tool: row.tool.clone(), source: NcToolSource::Library });
+        return from_row(row, NcToolSource::Library);
     }
     Err(format!("T{number}: no document tool, library row or map entry carries this number"))
 }

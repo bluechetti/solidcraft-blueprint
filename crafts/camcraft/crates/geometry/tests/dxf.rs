@@ -432,3 +432,49 @@ fn all_drawing_units_keep_both_persistence_code_apis() {
         assert_eq!(Units::Known(unit).code(), code, "drawing provenance");
     }
 }
+
+#[test]
+fn dxf_polyline_repeated_vertex_is_skipped_and_counted() {
+    // #5610: a repeated vertex is a zero-length segment. The reader skips it and counts it,
+    // in place of refusing the whole drawing. A closed polyline that ends on its first vertex
+    // skips its zero-length closing segment the same way.
+    let polyline = |vertices: &[(f64, f64)]| {
+        let mut text = format!("0\nLWPOLYLINE\n8\ncut\n90\n{}\n70\n1\n", vertices.len());
+        for (x, y) in vertices {
+            text += &format!("10\n{x}\n20\n{y}\n");
+        }
+        text
+    };
+    let repeated = polyline(&[
+        (0.0, 0.0),
+        (50.0, 0.0),
+        (50.0, 0.0),
+        (50.0, 30.0),
+        (0.0, 30.0),
+    ]);
+    let closing = polyline(&[
+        (0.0, 0.0),
+        (50.0, 0.0),
+        (50.0, 30.0),
+        (0.0, 30.0),
+        (0.0, 0.0),
+    ]);
+    let doc =
+        parse(drawing("", "", &(repeated + &closing)).as_bytes()).expect("both polylines read");
+    assert_eq!(
+        doc.primitives.len(),
+        8,
+        "four sides each: {:?}",
+        doc.primitives
+    );
+    for p in &doc.primitives {
+        let Primitive::Line { start, end } = p.primitive else {
+            panic!("{p:?}")
+        };
+        assert!(start != end, "{p:?}");
+    }
+    assert_eq!(
+        doc.summary.skipped.get("zero-length polyline segment"),
+        Some(&2)
+    );
+}

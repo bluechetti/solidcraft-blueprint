@@ -59,9 +59,24 @@ fn prism(n: usize, r: f64, z0: f64, z1: f64) -> Vec<Tri> {
 }
 
 fn file(tag: &str, ext: &str, text: &str) -> String {
-    let p = std::env::temp_dir().join(format!("camcraft-component-mesh-{}-{tag}.{ext}", std::process::id()));
+    static NEXT_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = NEXT_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("camcraft-component-mesh-{}-{serial}-{tag}.{ext}", std::process::id()));
     std::fs::write(&p, text).expect("write the mesh file");
     p.display().to_string()
+}
+
+#[test]
+fn repeated_mesh_tags_keep_independent_files() {
+    let first = file("isolation", "stl", "first fixture");
+    let second = file("isolation", "stl", "second fixture");
+
+    assert_ne!(first, second, "each mesh fixture needs its own path");
+    assert_eq!(std::fs::read_to_string(&first).expect("read first fixture"), "first fixture");
+    assert_eq!(std::fs::read_to_string(&second).expect("read second fixture"), "second fixture");
+
+    std::fs::remove_file(first).expect("remove first fixture");
+    std::fs::remove_file(second).expect("remove second fixture");
 }
 
 fn read(path: &str) -> ComponentMeshFile {

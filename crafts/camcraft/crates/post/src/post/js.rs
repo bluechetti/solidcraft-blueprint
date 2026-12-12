@@ -73,6 +73,10 @@ pub struct Script {
     /// reads `PARAM MillSpindle reverse` and starts the spindle M04 for
     /// a left-hand-cut mill. Without it such a section is refused.
     mill_spindle_reverse: bool,
+    /// The `leftHandTapping = true` manifest flag (#5137): the script
+    /// reads `PARAM TapHand left` and writes a left-hand tapping cycle
+    /// (G74). Without it such a section is refused by name.
+    left_hand_tapping: bool,
     /// The `wireEdm = true` manifest flag (#533): the script voices a
     /// wire EDM section (`PARAM EdmCondition`). Without it such a
     /// section is refused by name - a cutting post would write a wire
@@ -138,6 +142,7 @@ impl Script {
             thread_hands: false,
             continuous_threading: false,
             mill_spindle_reverse: false,
+            left_hand_tapping: false,
             wire_edm: false,
             output_budget,
             wcs_rotation: false,
@@ -173,6 +178,10 @@ impl Script {
             .unwrap_or(false);
         s.mill_spindle_reverse = s
             .eval("typeof millSpindleReverse !== \"undefined\" && millSpindleReverse === true")
+            .map(|v| is_true(&v))
+            .unwrap_or(false);
+        s.left_hand_tapping = s
+            .eval("typeof leftHandTapping !== \"undefined\" && leftHandTapping === true")
             .map(|v| is_true(&v))
             .unwrap_or(false);
         s.thread_hands = s
@@ -343,6 +352,11 @@ impl Script {
     /// True when the script declares `millSpindleReverse = true` (#988).
     pub fn voices_mill_spindle_reverse(&self) -> bool {
         self.mill_spindle_reverse
+    }
+
+    /// True when the script declares `leftHandTapping = true` (#5137).
+    pub fn voices_left_hand_tapping(&self) -> bool {
+        self.left_hand_tapping
     }
 
     /// True when the script declares `wireEdm = true` - it voices a

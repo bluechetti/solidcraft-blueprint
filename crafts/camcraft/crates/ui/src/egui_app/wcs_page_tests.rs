@@ -340,3 +340,20 @@ fn non_mill_setup_keeps_xy_wcs_tilt_and_turns_live() {
     let loc = location(h.state(), "G54");
     assert!(loc.rot[0].abs() > 0.1 || loc.rot[1].abs() > 0.1, "Turn X+ tilts non-mill WCS: {:?}", loc.rot);
 }
+
+#[test]
+fn each_disabled_quarter_turn_states_why() {
+    // #5494: on a milling setup the X and Y turns are disabled; each says
+    // why in its accessible description (the hover text says the same).
+    let h = page(with_stock());
+    for label in ["Turn X+", "Turn X-", "Turn Y+", "Turn Y-"] {
+        let node = h.get_by_label(label).accesskit_node();
+        assert!(node.is_disabled(), "{label} is disabled on a milling setup");
+        let why = node.description().unwrap_or_default();
+        assert!(why.contains("Part alignment") && why.contains("Setup page"), "{label}: {why:?}");
+    }
+    for label in ["Turn Z+", "Turn Z-"] {
+        let why = h.get_by_label(label).accesskit_node().description();
+        assert!(why.is_none(), "{label} is live and needs no reason: {why:?}");
+    }
+}

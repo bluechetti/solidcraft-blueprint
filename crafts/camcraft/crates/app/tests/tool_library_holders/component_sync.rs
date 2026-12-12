@@ -16,14 +16,18 @@ use camcraft_app::component_library::store::{self, ENV_VAR};
 use camcraft_app::component_library::{self as lib, LibraryComponent, SyncStatus, sync_status};
 use camcraft_app::operation::OpStatus;
 use camcraft_app::project;
+use camcraft_app::schema::{DocumentComponent, InsertRunning};
 use camcraft_app::tool_assembly::{component, components};
+use camcraft_tools::component::ToolComponent;
+use camcraft_tools::milling_cutter::MillingBody;
 use flecs_ecs::prelude::World;
 use serde_json::{Value, json};
 
 use super::assembly_cmds::{fly, holder, insert, op_status, shop, snapshot, A, B, INSERT};
+use super::multi_seat;
 
 fn entry((component, geometry): (camcraft_tools::component::ToolComponent, camcraft_tools::component_geometry::ComponentGeometry)) -> LibraryComponent {
-    LibraryComponent { component, geometry }
+    LibraryComponent::new(component, geometry)
 }
 
 fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + use<> {
@@ -59,13 +63,16 @@ fn the_store_round_trips_and_refuses_a_bad_file_whole_by_name() {
     assert!(e.contains("tool component 'fly-25'") && e.contains("'Q'"), "{e}");
     let e = with(&|v| v["components"][2]["library_ref"] = json!({ "id": INSERT, "content_hash": "x" }));
     assert!(e.contains(INSERT) && e.contains("library link"), "{e}");
-    let e = with(&|v| v["components"][2]["running"] = json!({ "tool_material": "carbide" }));
-    assert!(e.contains(INSERT) && e.contains("no running data"), "#3646 data stays in the document: {e}");
-    let (c, g) = insert("CCMT09T304");
-    let running = camcraft_app::schema::InsertRunning::default();
-    let row = camcraft_app::schema::DocumentComponent { running: Some(running), ..camcraft_app::schema::DocumentComponent::new(c, g) };
+    let e = with(&|v| v["components"][1]["running"] = json!({ "tool_material": "carbide" }));
+    assert!(e.contains("fly-25") && e.contains("not an insert"), "{e}");
+    let e = with(&|v| {
+        v["components"][2]["milling"] = json!({ "dc": 25.0, "kapr_deg": 90.0, "apmx": 10.0, "center_cutting": false });
+    });
+    assert!(e.contains(INSERT) && e.contains("not a cutter body"), "{e}");
+    let (c, g) = fly("fly-25", 12.5);
+    let row = DocumentComponent { running: Some(InsertRunning::default()), ..DocumentComponent::new(c, g) };
     let e = LibraryComponent::from_row(row).err().unwrap_or_default();
-    assert!(e.contains(INSERT) && e.contains("running data"), "a save never drops the data silently: {e}");
+    assert!(e.contains("fly-25") && e.contains("not an insert"), "{e}");
     let e = with(&|v| v["components"][0]["id"] = json!("builtin:holder:mine"));
     assert!(e.contains("built-in"), "{e}");
     let e = with(&|v| v["version"] = json!(2));
@@ -82,6 +89,106 @@ fn the_store_round_trips_and_refuses_a_bad_file_whole_by_name() {
     std::fs::write(&path, "{ not json").expect("write");
     assert!(store::load(&path).is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_old_library_entry_keeps_its_hash_and_omits_the_optional_keys() {
+    let old = r#"{"format":"camcraft-components","version":1,"units":"mm","components":[{"id":"legacy","name":"CCMT09T304","item":{"insert":{"code":"CCMT09T304"}}}]}"#;
+    let entries = lib::parse(old).expect("legacy library");
+    assert_eq!(entries[0].content_hash(), "fnv1a64:cfe3532ba9540d31");
+    assert_eq!((entries[0].milling, &entries[0].running), (None, &None));
+    let text = lib::to_text(&entries).expect("save legacy library");
+    let file: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(file["version"], json!(1));
+    let row = &file["components"][0];
+    assert!(row.get("milling").is_none() && row.get("running").is_none());
+    assert_eq!(lib::parse(&text).expect("reload legacy library"), entries);
+}
+
+#[test]
+fn legacy_library_sync_keeps_document_milling_and_running_data() {
+    let (w, mut h) = multi_seat::shop();
+    for (id, has_milling) in [("face-50", true), ("insert-scmt12", false)] {
+        let original = component(&w, id).expect("document row");
+        assert_eq!((original.milling.is_some(), original.running.is_some()), (has_milling, !has_milling));
+        let legacy = [LibraryComponent::new(original.component.clone(), original.geometry.clone())];
+        let link = SyncDocumentComponent::new(&w, id, &legacy).expect("link to legacy entry");
+        assert!(link.updated_tools().is_empty());
+        h.execute(&w, link);
+
+        let held = component(&w, id).expect("linked row");
+        assert_eq!((held.milling, &held.running), (original.milling, &original.running));
+        assert_eq!(sync_status(&held, &legacy), SyncStatus::UpToDate);
+        let Err(e) = SyncDocumentComponent::new(&w, id, &legacy) else { panic!("a second sync") };
+        assert!(e.to_string().contains("already up to date"), "{e}");
+
+        let mut newer = legacy;
+        newer[0].component =
+            ToolComponent::new(id, "Updated name", held.component.kind().clone()).expect("renamed component");
+        let hash = newer[0].content_hash();
+        assert_eq!(sync_status(&held, &newer), SyncStatus::UpdateAvailable { library_hash: hash.clone() });
+        let before = multi_seat::snapshot(&w);
+        h.execute(&w, SyncDocumentComponent::new(&w, id, &newer).expect("sync renamed entry"));
+        let after = multi_seat::snapshot(&w);
+        let synced = component(&w, id).expect("synced row");
+        assert_eq!(synced.component, newer[0].component);
+        assert_eq!((synced.milling, &synced.running), (original.milling, &original.running));
+        assert_eq!(synced.library_ref.as_ref().map(|link| &link.content_hash), Some(&hash));
+        assert_eq!(sync_status(&synced, &newer), SyncStatus::UpToDate);
+        assert!(h.undo(&w));
+        assert_eq!(multi_seat::snapshot(&w), before);
+        assert!(h.redo(&w));
+        assert_eq!(multi_seat::snapshot(&w), after);
+    }
+}
+
+#[test]
+fn library_milling_and_running_data_round_trip_and_sync_with_one_undo_each() {
+    let (w, mut h) = multi_seat::shop();
+    let body_id = "face-50";
+    let insert_id = "insert-scmt12";
+    let mut body = component(&w, body_id).expect("body row");
+    let mut insert = component(&w, insert_id).expect("insert row");
+    let old = [body.clone(), insert.clone()].map(|row| LibraryComponent::from_row(row).expect("old copy"));
+    for id in [body_id, insert_id] {
+        let link = SyncDocumentComponent::new(&w, id, &old).expect("link original content");
+        assert!(link.updated_tools().is_empty());
+        h.execute(&w, link);
+    }
+
+    body.milling = body.milling.map(|facts| MillingBody { apmx: 7.0, ..facts });
+    let run = insert.running.as_mut().expect("insert running data");
+    run.cutting[0].rpm = 7000.0;
+    let newer = [body, insert].map(|row| LibraryComponent::from_row(row).expect("new copy"));
+    let dir = temp_dir("milling-running");
+    let path = store::library_path(&dir);
+    store::save(&path, &newer).expect("save body and insert");
+    let library = store::load(&path).expect("reload body and insert");
+    assert_eq!(library, newer);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for (i, tools) in [vec!["FaceMill50"], vec!["EndMill25", "FaceMill50"]].into_iter().enumerate() {
+        let entry = &library[i];
+        let id = entry.component.id();
+        let before = multi_seat::snapshot(&w);
+        let hash = entry.content_hash();
+        assert_ne!(hash, old[i].content_hash());
+        let held = component(&w, id).expect("linked row");
+        assert_eq!(sync_status(&held, &library), SyncStatus::UpdateAvailable { library_hash: hash.clone() });
+        let cmd = SyncDocumentComponent::new(&w, id, &library).expect("accept newer library data");
+        assert_eq!(cmd.updated_tools(), tools);
+        h.execute(&w, cmd);
+        let after = multi_seat::snapshot(&w);
+        assert_ne!(after.1, before.1, "the same command updates the assemblies");
+        let synced = component(&w, id).expect("synced row");
+        assert_eq!(synced.library_ref.as_ref().map(|link| &link.content_hash), Some(&hash));
+        assert_eq!(sync_status(&synced, &library), SyncStatus::UpToDate);
+        assert_eq!(LibraryComponent::from_row(synced).expect("synced content"), *entry);
+        assert!(h.undo(&w));
+        assert_eq!(multi_seat::snapshot(&w), before);
+        assert!(h.redo(&w));
+        assert_eq!(multi_seat::snapshot(&w), after);
+    }
 }
 
 #[test]

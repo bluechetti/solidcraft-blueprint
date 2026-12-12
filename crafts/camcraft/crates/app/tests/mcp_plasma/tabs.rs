@@ -85,3 +85,67 @@ fn plasma_mcp_outline_held_by_one_tab_verifies_reopens_and_posts() {
     assert_eq!(nc.lines().filter(|line| *line == "M200").count(), 2, "{nc}");
     std::fs::remove_dir_all(dir).expect("clean temporary files");
 }
+
+/// #5169: one automatic tab of the 40 mm plate's outline is suppressed
+/// by the params patch, in one undo step. The cut keeps three tabs, the
+/// project file keeps the suppression, and the post lights the outline
+/// once per stretch. A suppression with no automatic tabs is refused when
+/// the edit is made; one that names no tab is refused at generation.
+#[test]
+fn plasma_mcp_suppresses_one_automatic_tab_undoably_and_posts_the_rest() {
+    let dir = tmp_dir("tabs-suppress");
+    let mut c = plasma_job(&dir);
+    c.ok("edit_operation", json!({ "name": "Plasma1", "params": auto_tabs() }));
+    let four = c.params();
+    c.ok("edit_operation", json!({ "name": "Plasma1", "params": { "tabs": { "suppress": [[0.0, -20.0]] } } }));
+    assert_eq!(c.params()["tabs"]["suppress"], json!([[0.0, -20.0]]), "{}", c.params());
+    c.ok("undo", json!({}));
+    assert_eq!(c.params(), four, "one undo step clears the suppression");
+    c.ok("redo", json!({}));
+    let generated = c.ok("generate", json!({ "name": "Plasma1" }));
+    assert_eq!(generated["generated"][0]["status"], json!("ok"), "{generated}");
+    assert!(generated.to_string().contains("3 tab(s)"), "{generated}");
+    let file = dir.join("suppress.camproj");
+    c.ok("save_project", json!({ "path": file }));
+    let mut d = Client::new();
+    d.ok("open_project", json!({ "path": file }));
+    assert_eq!(d.params(), c.params(), "the suppression round-trips the project file");
+    let out = dir.join("suppress.nc");
+    d.ok("post", json!({ "post": POST, "output": out }));
+    let nc = std::fs::read_to_string(&out).expect("posted file");
+    // The hole is lit once; the outline once per stretch between its 3 tabs.
+    assert_eq!(nc.lines().filter(|line| *line == "M200").count(), 4, "{nc}");
+    // No automatic tabs to suppress: refused by name, nothing changes.
+    let job = c.ok("get_job", json!({}));
+    let manual = json!({ "tabs": { "count": 1, "width": 2.0, "at": [[0.0, 20.0]], "auto": null, "suppress": [[0.0, -20.0]] } });
+    let why = c.refused("edit_operation", json!({ "name": "Plasma1", "params": manual }));
+    assert!(why.contains("no contour asks for automatic tabs"), "{why}");
+    assert_eq!(c.ok("get_job", json!({})), job, "a refused edit changes nothing");
+    // A suppression far from every automatic tab: the cut is refused.
+    c.ok("edit_operation", json!({ "name": "Plasma1", "params": { "tabs": { "suppress": [[0.0, 0.0]] } } }));
+    let generated = c.refused("generate", json!({ "name": "Plasma1" }));
+    assert!(generated.contains("suppressed tab 1 at X0.000 Y0.000 names no automatic tab"), "{generated}");
+    std::fs::remove_dir_all(dir).expect("clean temporary files");
+}
+
+/// #5169: an empty list clears the suppressions (and the overrides) in one
+/// undo step, although the project form leaves out an empty list; an
+/// unknown key in the tabs stays refused by name.
+#[test]
+fn plasma_mcp_clears_the_suppressed_tabs_with_an_empty_list() {
+    let dir = tmp_dir("tabs-suppress-clear");
+    let mut c = plasma_job(&dir);
+    c.ok("edit_operation", json!({ "name": "Plasma1", "params": auto_tabs() }));
+    let four = c.params();
+    c.ok("edit_operation", json!({ "name": "Plasma1", "params": { "tabs": { "suppress": [[0.0, -20.0]] } } }));
+    let one = c.params();
+    c.ok("edit_operation", json!({ "name": "Plasma1", "params": { "tabs": { "suppress": [] } } }));
+    assert_eq!(c.params(), four, "an empty list clears the suppression");
+    c.ok("undo", json!({}));
+    assert_eq!(c.params(), one, "one undo step brings the suppression back");
+    c.ok("edit_operation", json!({ "name": "Plasma1", "params": { "tabs": { "suppress": [], "overrides": [] } } }));
+    assert_eq!(c.params(), four, "{}", c.params());
+    let why = c.refused("edit_operation", json!({ "name": "Plasma1", "params": { "tabs": { "suppressed": [] } } }));
+    assert!(why.contains("unknown field tabs.suppressed"), "{why}");
+    std::fs::remove_dir_all(dir).expect("clean temporary files");
+}

@@ -17,10 +17,14 @@ enum Lines {
     Slice(Arc<[[f32; 6]]>),
 }
 
-/// The drawn head of one shared line list.
+/// The drawn run of one shared line list: `used` vertices from `start`.
 struct Part {
     lines: Lines,
+    start: usize,
     used: usize,
+    /// A cache's own allocation (#5933): the upload gate knows it by its
+    /// identity, not by its floats.
+    shared: bool,
 }
 
 impl Part {
@@ -29,7 +33,7 @@ impl Part {
             Lines::Vec(v) => v,
             Lines::Slice(s) => s,
         };
-        all.get(..self.used).unwrap_or(all)
+        all.get(self.start..self.start.saturating_add(self.used)).unwrap_or(&[])
     }
 }
 
@@ -43,18 +47,26 @@ impl Overlay {
     /// Draw a small producer's own lines: moved, not copied.
     pub(crate) fn own(&mut self, lines: Vec<[f32; 6]>) {
         let used = lines.len();
-        self.push(Lines::Vec(Arc::new(lines)), used);
+        self.push(Lines::Vec(Arc::new(lines)), 0, used, false);
     }
 
     /// Draw the first `used` vertices of a cache's lines.
     pub(crate) fn share(&mut self, lines: &Arc<Vec<[f32; 6]>>, used: usize) {
-        self.push(Lines::Vec(Arc::clone(lines)), used.min(lines.len()));
+        self.share_range(lines, 0, used);
+    }
+
+    /// Draw the vertices `start..end` of a cache's lines (#2261: one
+    /// path list holds its lines, its arrows and its marks).
+    pub(crate) fn share_range(&mut self, lines: &Arc<Vec<[f32; 6]>>, start: usize, end: usize) {
+        let end = end.min(lines.len());
+        let start = start.min(end);
+        self.push(Lines::Vec(Arc::clone(lines)), start, end - start, true);
     }
 
     /// [`Overlay::share`] for a cache that holds a slice: all of it.
     pub(crate) fn share_slice(&mut self, lines: Arc<[[f32; 6]]>) {
         let used = lines.len();
-        self.push(Lines::Slice(lines), used);
+        self.push(Lines::Slice(lines), 0, used, true);
     }
 
     /// Draw `other`'s parts after these.
@@ -62,9 +74,30 @@ impl Overlay {
         self.parts.extend(other.parts);
     }
 
-    fn push(&mut self, lines: Lines, used: usize) {
+    fn push(&mut self, lines: Lines, start: usize, used: usize, shared: bool) {
         if used > 0 {
-            self.parts.push(Part { lines, used });
+            self.parts.push(Part { lines, start, used, shared });
+        }
+    }
+
+    /// #5933: feed the upload gate. A shared part is held by identity (the
+    /// allocation and the range); a part a producer made this frame is fed
+    /// by its floats.
+    pub(crate) fn identify(&self, id: &mut crate::egui_app::scene_gate::Identity) {
+        use crate::egui_app::scene_gate::Held;
+        id.eat(self.parts.len() as u64);
+        for p in &self.parts {
+            if p.shared {
+                id.hold(match &p.lines {
+                    Lines::Vec(v) => Held::Lines(Arc::clone(v), p.start, p.used),
+                    Lines::Slice(s) => Held::Slice(Arc::clone(s), p.start, p.used),
+                });
+            } else {
+                id.eat(p.used as u64);
+                for f in p.slice().iter().flatten() {
+                    id.eat(u64::from(f.to_bits()));
+                }
+            }
         }
     }
 
@@ -115,7 +148,7 @@ impl Overlay {
 }
 
 /// The overlay is the SHARED law since M-e: `crate::interact::overlay_parts`
-/// — cached paths with chevrons, region outlines, draft height planes,
+/// — cached paths, region outlines, draft height planes,
 /// committed-pick outlines, and the gizmos, built by the same functions the
 /// imgui shell uploads. (The pre-M-e mirror skipped the gizmos and the
 /// `show_all_paths` dimming; this delegation closes both gaps for free.)
@@ -124,12 +157,15 @@ impl Overlay {
 /// overlay buffer loses toolpath detail at the cap, never the floor: the
 /// grid is what makes the empty viewport read as a machine table rather
 /// than a void, and it is depth-tested against the part like the rest of
-/// the buffer.
-pub(crate) fn scene_overlay(state: &State) -> Overlay {
+/// the buffer. The paths' direction arrows (#2261) go into `arrows` and
+/// their warning marks into `marks`: the viewport draws them over the
+/// lines. The arrows have their own ceiling; the marks count in the
+/// path budget of `crate::path_overlay`.
+pub(crate) fn scene_overlay(state: &State, arrows: &mut Overlay, marks: &mut Overlay) -> Overlay {
     use crate::frame_cost::time;
     let mut out = Overlay::default();
     out.own(time("scene/overlay.grid", || crate::interact::ground_grid_lines(state)));
-    let lines = crate::interact::overlay_parts(state);
+    let lines = crate::interact::overlay_parts(state, arrows, marks);
     time("scene/overlay.join", || {
         out.append(lines);
         out.capped()
@@ -139,7 +175,7 @@ pub(crate) fn scene_overlay(state: &State) -> Overlay {
 /// The overlay without the grid as one list, as the tests read it.
 #[cfg(test)]
 pub(crate) fn collect_overlay(state: &State) -> Vec<[f32; 6]> {
-    crate::interact::overlay_parts(state).capped().flat()
+    crate::interact::overlay_parts(state, &mut Overlay::default(), &mut Overlay::default()).capped().flat()
 }
 
 /// The lines before the paths: the gizmos, then the anchor crosses.

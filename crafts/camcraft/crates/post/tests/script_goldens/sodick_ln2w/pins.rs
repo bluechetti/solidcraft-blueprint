@@ -5,6 +5,7 @@
 //! Provenance: synthetic streams from our CNC intermediate contract; the
 //! expected words are the owner's statements and the LN manual facts that
 //! docs/decisions/4045-sodick-ln2w-dialect.md records.
+//! #5085: a text wire number is refused by name.
 //! Gate map: covers assets/posts/sodick-ln2w.cps, camcraft_post::post::engine,
 //! camcraft_post::post::cnc.
 
@@ -152,4 +153,25 @@ fn a_skim_pass_takes_the_low_flushing_word_and_its_own_condition() {
     let at = w.iter().position(|l| *l == "T85").expect("the skim's flushing word");
     assert_eq!(&w[at..at + 3], ["T85", "C002", "G01 X-25.02 Y10."], "{}", out.program);
     assert_eq!(w.iter().filter(|l| **l == "T91").count(), 1, "one threading for the section: {}", out.program);
+}
+
+/// #5085 (the #3265 law): the global `isFinite` read a text value as a
+/// number, so a hand-written `PARAM WireTaper ""` posted a vertical cut.
+/// Each text value is refused by name now, and the section writes no cut.
+#[test]
+fn a_text_wire_number_is_refused_by_name_and_writes_no_cut() {
+    let cut = |out: &engine::PostOutput| words(out).iter().any(|l| l.starts_with("G01"));
+    let mut r = head(&[("WireTaper", json!(0.0))]);
+    r.extend([mv(MoveKind::Feed, -25.0, 10.0), Record::Section { begin: false }]);
+    let stream = cnc::serialize(&r);
+    let control = engine::run(SCRIPT, &machine(json!({})), &stream).expect("runs");
+    assert!(control.warnings.is_empty() && cut(&control), "the vertical control posts: {:?}\n{}", control.warnings, control.program);
+    let placeholder = "PARAM WireTaper 0.000000";
+    assert!(stream.lines().any(|l| l == placeholder), "{stream}");
+    for (raw, said) in [("\"\"", "(an empty text)"), ("true", "(true)"), ("0x1A", "(0x1A)")] {
+        let text = stream.lines().map(|l| if l == placeholder { format!("PARAM WireTaper {raw}") } else { l.to_owned() }).collect::<Vec<_>>().join("\n");
+        let out = engine::run(SCRIPT, &machine(json!({})), &text).expect("runs");
+        assert!(out.warnings.iter().any(|w| w.contains(&format!("operation Punch1: PARAM WireTaper is not a finite number {said}"))), "{raw}: {:?}", out.warnings);
+        assert!(!cut(&out), "{raw}:\n{}", out.program);
+    }
 }

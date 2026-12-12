@@ -7,6 +7,7 @@ use crate::geometry::Point3;
 use crate::links::Links;
 
 use super::face::{GenError, band};
+use super::predrilled::PreHole;
 use super::levels::{Cert, Motion, run_level_walks, run_levels};
 use super::trace_picks;
 /// Slotting: a straight channel between two XY points, cleared in rows
@@ -133,10 +134,8 @@ impl SlotParams {
     }
 }
 
-/// Mill the slot between `a` and `b` (see [`SlotParams`] for the shape
-/// and the row law). One serpentine pass per level; `run_levels` lifts
-/// and plunges only between levels.
-pub fn slot(a: Point2, b: Point2, p: &SlotParams) -> Result<Toolpath, GenError> {
+/// [`super::slot`] with the proved pre-drilled `holes` (#1449, read when asked).
+pub fn slot_drilled(a: Point2, b: Point2, p: &SlotParams, holes: &[PreHole]) -> Result<Toolpath, GenError> {
     p.validate()?;
     let dx = b.x - a.x;
     let dy = b.y - a.y;
@@ -153,8 +152,7 @@ pub fn slot(a: Point2, b: Point2, p: &SlotParams) -> Result<Toolpath, GenError> 
     let u = Point2::new(dx / len, dy / len);
     let n = Point2::new(-u.y, u.x);
     let ds = band(-h, h, 0.0, p.stepover)?;
-    let mut pass: Vec<Point2> = Vec::with_capacity(2 * ds.len());
-    for (i, &d) in ds.iter().enumerate() {
+    let mut pass: Vec<Point2> = Vec::with_capacity(2 * ds.len());    for (i, &d) in ds.iter().enumerate() {
         let s = super::slot_lap::cap_point(a, u, n, h, d, false);
         let e = super::slot_lap::cap_point(b, u, n, h, d, true);
         // Even rows run a -> b under climb; odd rows return. The join is
@@ -180,7 +178,8 @@ pub fn slot(a: Point2, b: Point2, p: &SlotParams) -> Result<Toolpath, GenError> 
 
     let zs = super::equal_steps::cut_levels_for(p.top_z, &p.links.approach,p.bottom_z, p.stepdown)?;
     let mut bld = PathBuilder::approached(Point3::new(0.0, 0.0, p.clearance_z));
-    let mut motion = Motion::new(p.clearance_z, p.retract_z, p.feed, p.plunge_feed);
+    let mut motion = Motion::new(p.clearance_z, p.retract_z, p.feed, p.plunge_feed).with_holes(holes);
+    let seated = super::slot_predrilled::seat(&pass, holes, (a, b, h), p, &mut bld);
     // `Plunge` passes no center and the ladder dives at the pass start
     // as it always did - the goldens' shape. The ramped families certify
     // against the cutter-center stadium, the same band the rows walk:
@@ -191,8 +190,8 @@ pub fn slot(a: Point2, b: Point2, p: &SlotParams) -> Result<Toolpath, GenError> 
     // the ladder nothing, and says so once - the descent it then posts
     // is the correct one (the starter hole IS the plunge at h=0).
     // A tool that is not centre-cutting needs the stadium under a Plunge
-    // entry too: the helix or ramp that stands in proves against it.
-    let tess = if p.entry == Entry3D::Plunge && p.links.approach.center_cutting {
+    // entry too, and so does a seated pre-drilled hole (#1449).
+    let tess = if p.entry == Entry3D::Plunge && p.links.approach.center_cutting && seated.is_none() {
         None
     } else {
         motion = motion
@@ -223,8 +222,9 @@ pub fn slot(a: Point2, b: Point2, p: &SlotParams) -> Result<Toolpath, GenError> 
     // #2906 wall lap then follows the (rounded or sharp) rows.
     let area = if p.blend_turns { stadium_center(a, b, h) } else { None };
     let turns = super::slot_turns::round(&rows, p, area.as_ref(), &mut bld);
-    let runs = super::slot_turns::with_lap(&rows, turns, lap);
-    run_level_walks(&mut bld, &[pass], &zs, &motion, runs.as_deref(), center.as_ref(), link_cert.as_ref());
+    // #1449: a seated hole splits the walk on its nearest point.
+    let (passes, runs) = super::slot_predrilled::split(pass, super::slot_turns::with_lap(&rows, turns, lap), seated);
+    run_level_walks(&mut bld, &passes, &zs, &motion, runs.as_deref(), center.as_ref(), link_cert.as_ref());
     let cur = bld.at();
     bld.push(MoveKind::Rapid, Point3::new(cur.x, cur.y, p.clearance_z), None);
 

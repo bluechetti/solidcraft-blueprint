@@ -1,7 +1,7 @@
 //! #4081: the laser machine kind and the laser head at the app doors -
 //! the editor's validator, the blank draft, the tool door, the project
 //! round trip and the family gate. A laser machine admits only the
-//! Laser Profile, and no built-in post claims it.
+//! Laser Profile, and only a laser post claims it.
 //! Provenance: our own synthetic fixtures from the issue's rules.
 
 use camcraft_app::commands::{AddTool, CreateOperation, History, SetStock};
@@ -33,7 +33,7 @@ fn laser() -> Machine {
 }
 
 fn face() -> OpParams {
-    OpParams::Face { holes: Default::default(), tilt: None, blend_turns: false, blend_radius: None,
+    OpParams::Face { floor_stock: 0.0, holes: Default::default(), tilt: None, blend_turns: false, blend_radius: None,
         stepover: 3.0, clearance_z: Height::fixed(25.0), cut_z: Height::fixed(18.0), top_z: None,
         stepdown: None, feed: 1200.0, plunge_feed: 300.0, climb: true, picks: Default::default() }
 }
@@ -55,7 +55,7 @@ fn the_laser_validator_names_the_spindle_the_coolant_and_a_missing_axis() {
 }
 
 #[test]
-fn the_blank_laser_draft_is_valid_and_no_built_in_post_claims_it() {
+fn the_blank_laser_draft_is_valid_and_only_a_laser_post_claims_it() {
     let text = machine::draft::MachineDraft::blank(Kind::Laser).text();
     assert!(machine::validate::validate_text(&text).is_empty(), "{text}");
     let m = machine::parse_mch(&text).expect("the blank draft parses");
@@ -64,7 +64,8 @@ fn the_blank_laser_draft_is_valid_and_no_built_in_post_claims_it() {
     assert!(m.axis(0).is_some() && m.axis(1).is_some() && m.axis(2).is_none());
     assert_eq!((m.spindle_max, m.coolants.len()), (None, 0));
     for (name, _) in camcraft_app::posting::BUILTINS {
-        assert!(!camcraft_app::posting::post_serves(name, Kind::Laser), "{name} claims a laser");
+        let laser_post = camcraft_app::posting::LASER_POSTS.contains(name);
+        assert_eq!(camcraft_app::posting::post_serves(name, Kind::Laser), laser_post, "{name}");
     }
 }
 

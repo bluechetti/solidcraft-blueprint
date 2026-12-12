@@ -46,6 +46,7 @@ fn params(pick: Option<Point2>) -> ContourParams {
         blend_turns: false, blend_radius: None,
         links: Links::PLANAR,
         picks: PathPicks { start: pick.map(PathPick::xy).into_iter().collect(), exit: Vec::new() },
+        stock_footprint: None,
     }
 }
 

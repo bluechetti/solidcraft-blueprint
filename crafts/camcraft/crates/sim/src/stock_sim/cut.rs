@@ -170,6 +170,10 @@ pub fn simulate(dex: &mut Dexel, ops: &[SimOp]) -> Result<(), StockError> {
                 return Ok(());
             }
             Ok(None) => {}
+            // Past the exact read's budgets (a whole-model rough leaves thousands of sweeps) the columns
+            // take the cut, as `Body::carry_side` takes the column hull at the turn: refused, the app
+            // judged every later op against the uncut block. The history keeps its cuts, unread.
+            Err(e) if e == super::carry_exact::READ_BUDGET || e == super::carry_history::RAY_SPENT => h.active = false,
             Err(e) => {
                 h.cuts.truncate(n);
                 dex.history = history;
@@ -179,17 +183,23 @@ pub fn simulate(dex: &mut Dexel, ops: &[SimOp]) -> Result<(), StockError> {
     }
     let chord_tol = (dex.cell * 0.25).max(1e-9);
     for op in ops {
-        for m in op.moves {
-            match (op.cone, op.corner) {
-                (Some(cot), _) => dex.subtract_cone(m, op.radius, cot, chord_tol),
-                (None, Some(c)) => dex.subtract_bull(m, op.radius, c, chord_tol),
-                (None, None) if op.ball => dex.subtract_ball(m, op.radius, chord_tol),
-                (None, None) => dex.subtract(m, op.radius, chord_tol),
-            }
-        }
+        subtract_moves(dex, op, op.moves, chord_tol);
     }
     dex.history = history;
     Ok(())
+}
+
+/// Subtract `moves` (a contiguous slice of `op.moves`) from `dex` using
+/// `op`'s cutter atom. Shared by `simulate` and the NC rapid-stock probe.
+pub(crate) fn subtract_moves(dex: &mut Dexel, op: &SimOp, moves: &[Move], chord_tol: f64) {
+    for m in moves {
+        match (op.cone, op.corner) {
+            (Some(cot), _) => dex.subtract_cone(m, op.radius, cot, chord_tol),
+            (None, Some(c)) => dex.subtract_bull(m, op.radius, c, chord_tol),
+            (None, None) if op.ball => dex.subtract_ball(m, op.radius, chord_tol),
+            (None, None) => dex.subtract(m, op.radius, chord_tol),
+        }
+    }
 }
 
 /// The column engine's refusal of a tilted tool, said once so every

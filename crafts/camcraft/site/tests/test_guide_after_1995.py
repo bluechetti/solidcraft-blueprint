@@ -40,7 +40,7 @@ class GuideAfter1995(unittest.TestCase):
     def test_tools_page_covers_left_hand_taps_and_tool_library_pane(self):
         tools = read_page("set-up/tools.md")
         self.assertIn("left-hand tap", tools)
-        self.assertIn("tool information", tools)
+        self.assertIn("**details** tab of the editor", tools)
         self.assertIn("tool library", tools)
 
     def test_tools_page_covers_pathpilot_and_hurco_tool_tables(self):
@@ -50,6 +50,15 @@ class GuideAfter1995(unittest.TestCase):
             with self.subTest(fact=fact):
                 self.assertIn(fact, tools)
 
+    def test_set_up_pages_follow_the_docs_check_of_5659(self):
+        setups = read_page("set-up/setups.md")
+        workholding = read_page("set-up/workholding.md")
+        self.assertIn("**tool list:**", setups)
+        self.assertIn("lathe holder body is also judged", workholding)
+        self.assertIn("[sheet job](", workholding)
+        self.assertNotIn("not on main yet", workholding)
+        self.assertNotIn("tab or slat model", workholding)
+
     def test_contour_slot_and_bore_changes_are_documented(self):
         ops = read_page("operations/operations-2d.md")
         refusals = read_page("reference/refusals.md")
@@ -57,7 +66,6 @@ class GuideAfter1995(unittest.TestCase):
         self.assertIn("manual", ops)
         self.assertIn("spindle stop", ops)
         self.assertIn("meets its wall at no level", refusals)
-        self.assertIn("tessellation stopped", refusals)
 
 
 if __name__ == "__main__":

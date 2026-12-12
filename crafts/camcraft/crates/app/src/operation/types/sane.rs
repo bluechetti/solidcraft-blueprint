@@ -7,7 +7,11 @@ use crate::operation::types::sel::{lead_sane, FeatureSel};
 
 /// The refusal of pre-drilled entry on a kind that does not read it (#1449).
 pub const PREDRILLED_POCKET_ONLY: &str =
-    "pre-drilled entry is read by the 2D Pocket only so far - turn it off for this operation kind";
+    "pre-drilled entry is read by the 2D Pocket, the 2D Adaptive, the 3D Pocket and the Slot only so far - turn it off for this operation kind";
+
+/// The refusal of an explicit vertical retract feed on a kind other than 2D Pocket (#4719).
+pub const RETRACT_FEED_POCKET_ONLY: &str =
+    "retract feed is read by the 2D Pocket only so far - clear it for this operation kind";
 
 /// The refusal of the Adaptive strategy on 2D Pocket (#1517): Adaptive
 /// clearing lives in the 2D Adaptive operation only.
@@ -44,9 +48,20 @@ impl OpParams {
         (on && trochoidal).then_some(ARC_TURNS_TROCHOIDAL)
     }
 
-    /// Pre-drilled entry asked on a kind other than the 2-D Pocket.
+    /// Pre-drilled entry asked on a kind other than the 2-D Pocket, the
+    /// 2-D Adaptive (#1449, fourth slice), the Slot (third slice) and the 3D Pocket.
     fn predrilled_elsewhere(&self) -> bool {
-        !matches!(self, OpParams::Pocket { .. }) && self.links().is_some_and(|l| l.approach.predrilled)
+        !matches!(
+            self,
+            OpParams::Pocket { .. } | OpParams::Adaptive2D { .. } | OpParams::Slot { .. } | OpParams::Pocket3D { .. }
+        )
+            && self.links().is_some_and(|l| l.approach.predrilled)
+    }
+
+    /// Explicit vertical retract feed asked on a kind other than the 2-D Pocket (#4719).
+    fn retract_feed_elsewhere(&self) -> bool {
+        !matches!(self, OpParams::Pocket { .. })
+            && self.links().is_some_and(|l| l.approach.retract_feed.is_some())
     }
 
     /// A Bore's entry word: plunge, ramp or helix, by name otherwise.
@@ -60,21 +75,27 @@ impl OpParams {
             .then(|| "a Bore enters with plunge, ramp or helix; arc is not offered".to_string())
     }
 
-    /// The by-name refusal behind a failed [`Self::is_sane`], where a
-    /// kind can say it (#546: the sinker burn's wear rate and layer
-    /// step; the side burn's structural refusal, which names a wear rate
-    /// or layer step it does not support yet); `None` keeps the
-    /// commands' generic "not usable".
+    /// The by-name refusal behind a failed [`Self::is_sane`] that a saved
+    /// project is held to as well (#546: the sinker burn's wear rate and
+    /// layer step; the side burn's structural refusal); the command
+    /// doors add the create-and-edit bounds (`Self::named_refusal`, #4855).
+    /// `None` keeps the commands' generic "not usable".
     #[must_use]
-    pub fn named_refusal(&self) -> Option<String> {
+    pub fn stored_refusal(&self) -> Option<String> {
         if matches!(self, OpParams::Pocket { strategy: PocketStrategy::Adaptive, .. }) {
             return Some(POCKET_ADAPTIVE_RETIRED.into());
         }
-        if let Some(why) = self.tilt().and_then(|t| t.refusal()) {
+        if let Some(why) = self.tilt().and_then(|t| t.refusal()).or_else(|| self.floor_stock_refusal()) {
             return Some(why);
         }
         if self.predrilled_elsewhere() {
             return Some(PREDRILLED_POCKET_ONLY.into());
+        }
+        if let Some(why) = self.predrilled_only_refusal() {
+            return Some(why.into());
+        }
+        if self.retract_feed_elsewhere() {
+            return Some(RETRACT_FEED_POCKET_ONLY.into());
         }
         if let Some(why) = self.arc_turn_refusal() {
             return Some(why.into());
@@ -83,14 +104,23 @@ impl OpParams {
         if let Some(why) = crate::operation::rest_op::rest_refusal(self) {
             return Some(why);
         }
+        // #1449: a typed pre-drilled entry point, in its own words.
+        if let Some(why) = self.typed_hole_refusal() {
+            return Some(why);
+        }
         // #1448 / #3324: a start or exit pick on a kind whose capability
         // does not take it is refused here, by the kind's name, rather
         // than ignored (`operation::pick_kinds`).
         if let Some(why) = self.pick_refusal() {
             return Some(why);
         }
-        // #3745 / #4720 / #5098: the approach distance and the plunge's feed-start height, by name.
-        if let Some(why) = self.approach_or_feed_start_refusal() {
+        // #3745 / #4720 / #5098 / #4719: the approach distance, the plunge's
+        // feed-start height and the vertical retract feed, by name.
+        if let Some(why) = self.approach_or_feed_start_refusal().or_else(|| {
+            self.links()
+                .and_then(|l| camcraft_motion::fed_retract::retract_feed_refusal(l.approach.retract_feed))
+                .map(str::to_owned)
+        }) {
             return Some(why);
         }
         match self {
@@ -104,13 +134,29 @@ impl OpParams {
             // #4583: the path rules' numbers, in the generator's words.
             // #4585: the tabs' numbers, in the generator's words.
             // #4586: the lead plan's numbers, in the generator's words.
+            // #4584: then the corner loops and the overcut, by name.
             OpParams::PlasmaProfile(p) => p
                 .pick_refusal()
                 .or_else(|| p.rules_refusal())
                 .or_else(|| p.tabs_refusal())
-                .or_else(|| p.leads_refusal()),
-            OpParams::WaterjetProfile(p) => p.tabs.as_ref().and_then(|t| t.refusal(camcraft_motion::sheet::Voice::WATERJET)),
-            OpParams::LaserProfile(p) => p.tabs.as_ref().and_then(|t| t.refusal(camcraft_motion::sheet::Voice::LASER)),
+                .or_else(|| p.leads_refusal())
+                .or_else(|| {
+                    let control = p.comp == super::PlasmaComp::Control;
+                    p.finish.refusal_under(control).map(|why| format!("Plasma Profile: {why}"))
+                }),
+            // #5107: then the lead plan's numbers, in the generator's words.
+            OpParams::WaterjetProfile(p) => p
+                .tabs
+                .as_ref()
+                .and_then(|t| t.refusal(camcraft_motion::sheet::Voice::WATERJET))
+                .or_else(|| p.finish.refusal_under(p.control_comp).map(|why| format!("Waterjet Profile: {why}")))
+                .or_else(|| p.leads_refusal_with(None)),
+            OpParams::LaserProfile(p) => p
+                .tabs
+                .as_ref()
+                .and_then(|t| t.refusal(camcraft_motion::sheet::Voice::LASER))
+                .or_else(|| p.finish.refusal_under(p.control_comp).map(|why| format!("Laser Profile: {why}")))
+                .or_else(|| p.leads_refusal_with(None)),
             // #4587: a band or a dwell the mark cannot mean.
             OpParams::CenterPunch(p) => p.refusal(),
             OpParams::Pocket { corner_relief, .. }
@@ -136,9 +182,13 @@ impl OpParams {
                 Some("tip offset must be finite and non-negative".into())
             }
             // #4303: the finish sequence and the finish feed, by field and value.
-            OpParams::Contour { stock_to_leave, finish, finish_feed, .. } => finish
-                .and_then(|f| f.refusal(*stock_to_leave))
+            OpParams::Contour { stock_to_leave, finish, finish_feed, .. } => crate::machining2d::stock_to_leave_refusal(*stock_to_leave)
+                .or_else(|| finish.and_then(|f| f.refusal(*stock_to_leave)))
                 .or_else(|| crate::machining2d::finish_feed_refusal(*finish_feed)),
+            // #5639: the lean and the tilt cap, by field, range and value.
+            OpParams::MultiAxisDeburr { lead_deg, lag_deg, max_tilt_deg, .. } => {
+                crate::operation::multiaxis_deburr_op::lean_refusal(*lead_deg, *lag_deg, *max_tilt_deg)
+            }
             _ => None,
         }
     }
@@ -167,17 +217,21 @@ impl OpParams {
         // every ladder kind at once: the ramp angle where it is read, a
         // pitch and a stay-down limit that are zero or positive.
         let links_ok = self.links_sane();
-        // #1449: pre-drilled entry is read by the 2-D Pocket only - set
-        // on another kind it would be a silently dropped choice.
-        let links_ok = links_ok && !self.predrilled_elsewhere();
+        // #1449: pre-drilled entry is read by the 2-D Pocket and the 3D Pocket
+        // only; #4719: the retract feed by the 2-D Pocket only - set on another
+        // kind either would be a silently dropped choice.
+        // "Pre-drilled only" is read by the 2-D Pocket only.
+        let links_ok = links_ok && !self.predrilled_elsewhere() && self.predrilled_only_refusal().is_none();
+        let links_ok = links_ok && !self.retract_feed_elsewhere();
         // #1733: the corner-arc radius and the method that refuses it.
         let links_ok = links_ok && self.arc_turn_refusal().is_none();
         // #1489: a rest group the generator would refuse.
         let links_ok = links_ok && crate::operation::rest_op::rest_refusal(self).is_none();
+        // #1449: a typed pre-drilled entry point the door refuses.
+        let links_ok = links_ok && self.typed_hole_refusal().is_none();
         // #1448 / #3339: every pick coordinate finite, in bounds, and within the cap.
         let links_ok = links_ok && self.path_picks().refusal().is_none();
-        tilt_ok
-            && links_ok
+        tilt_ok && links_ok && self.floor_stock_refusal().is_none()
             && match self {
             // The plasma door (#670): the parameter set's own sanity.
             OpParams::PlasmaProfile(p) => p.is_sane(),
@@ -270,14 +324,9 @@ impl OpParams {
                 // Helix does, the generator certifies it against the
                 // bore's wall per level - dive room is the refusal of
                 // record there, said in the path's notes.
-                let overrides_ok = chain_overrides.iter().enumerate().all(|(i, o)| {
-                    !o.entity.is_empty()
-                        && !chain_overrides[..i]
-                            .iter()
-                            .any(|prev| prev.entity == o.entity && prev.chain == o.chain)
-                });
-                overrides_ok
+                super::sel::chain_overrides_sane(chain_overrides)
                     && nneg(*stock_to_leave)
+                    && crate::machining2d::stock_to_leave_refusal(*stock_to_leave).is_none()
                     && clearance_z.is_sane()
                     && retract_z.is_sane()
                     && top_z.is_sane()
@@ -553,10 +602,11 @@ impl OpParams {
                 pencil_reference,
                 fill_openings,
                 chord_tolerance,
+                stepdown,
                 ..
             } => {
-                // No stepdown to check: the scallop law derives it from
-                // tolerance and the tool radius, and the generator's
+                // A ball's stepdown is not stated: the scallop law derives
+                // it from tolerance and the tool radius, and the generator's
                 // level cap refuses a tolerance that would need more
                 // rings than the machine of record may hold.
                 pos(*tolerance)
@@ -577,6 +627,8 @@ impl OpParams {
                     // #1196: the land width is a diameter - finite
                     // and positive, or absent (no land model).
                     && fill_openings.is_none_or(pos)
+                    // #1531: a stated stepdown is a spacing too.
+                    && stepdown.is_none_or(pos)
                     && clearance_z.is_sane()
                     && retract_z.is_none_or(|r| r.is_sane())
                     && top_z.is_sane()
@@ -880,6 +932,7 @@ impl OpParams {
                 plunge_feed,
                 climb: _,
                 link_style: _,
+                lateral_shift,
                 lead_deg,
                 lag_deg,
                 max_tilt_deg,
@@ -900,7 +953,12 @@ impl OpParams {
                     && *max_tilt_deg > 0.0
                     && *max_tilt_deg <= 180.0
                     && direction(stated_axis)
+                    // #6037: any finite shift; its reach against the
+                    // work is the kernel's own refusal, by name.
+                    && lateral_shift.is_finite()
             }
+            // The guided passes' door (#6462): `sane_rotary_guided`.
+            OpParams::RotaryGuided { .. } => super::sane_rotary_guided::is_sane(self),
             // The wrap ladder's door (M5.1 stage E2): the Pocket3D
             // door's numbers - plain stepover, radial stepdown, the
             // helix and engagement read by the entry law - crossed

@@ -209,6 +209,8 @@ impl OpParams {
                     h.write(format!("{:?}", p.leads).as_bytes());
                     h.write_u8(0xfd);
                 }
+                super::write_chain_overrides(h, &p.chain_overrides);
+                stamp_finish(h, &p.finish);
             }
             // The waterjet profile (#1883): every stored number, the
             // optional ones and the tabs with a presence byte.
@@ -239,6 +241,10 @@ impl OpParams {
                     }
                     None => h.write_u8(0),
                 }
+                stamp_finish(h, &p.finish);
+                stamp_leads(h, &p.leads);
+                // #3047: the material that picks the recipe, only when on.
+                super::super::waterjet_recipe::stamp_material(world, setup, self, h);
             }
             // The laser profile (#4081): the waterjet's numbers with the
             // power in place of the abrasive delay.
@@ -269,6 +275,8 @@ impl OpParams {
                     }
                     None => h.write_u8(0),
                 }
+                stamp_finish(h, &p.finish);
+                stamp_leads(h, &p.leads);
             }
             // The center punch (#4587): the two planes, the band, the
             // dwell and the head.
@@ -282,6 +290,33 @@ impl OpParams {
             }
             _ => {}
         }
+    }
+}
+
+/// The lead plan of a waterjet or laser cut (#5107), only when it is not
+/// the default - a cut with the default plan keeps the stamp it had.
+fn stamp_leads(h: &mut std::hash::DefaultHasher, l: &crate::waterjet::LeadPlan) {
+    if !l.is_default() {
+        h.write(format!("{l:?}").as_bytes());
+        h.write_u8(0xfd);
+    }
+}
+
+/// The corner loops and the overcut of a sheet cut (#4584). A plain
+/// finish writes nothing, so no older operation's stamp moves.
+fn stamp_finish(h: &mut std::hash::DefaultHasher, f: &crate::sheet::ContourFinish) {
+    if f.is_plain() {
+        return;
+    }
+    h.write(b"finish");
+    w(h, f.overcut);
+    match f.corner_loops {
+        Some(l) => {
+            h.write_u8(1 + l.shape as u8);
+            w(h, l.min_angle);
+            w(h, l.size);
+        }
+        None => h.write_u8(0),
     }
 }
 
@@ -316,6 +351,15 @@ fn sheet_tabs(h: &mut std::hash::DefaultHasher, t: &crate::operation::JetTabsOp)
             w(h, o.near[0]);
             w(h, o.near[1]);
             auto(h, o.auto);
+        }
+    }
+    // #5169: the suppressed automatic tabs, only when one is stated.
+    if !t.suppress.is_empty() {
+        h.write(b"suppress");
+        h.write_usize(t.suppress.len());
+        for q in &t.suppress {
+            w(h, q[0]);
+            w(h, q[1]);
         }
     }
 }

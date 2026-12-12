@@ -61,6 +61,7 @@ fn each_sheet_profile_page_shows_the_automatic_and_override_rows() {
         at: vec![[10.0, 0.0]],
         auto: Some(AutoTabs::Count(4)),
         overrides: vec![TabOverrideOp { near: [5.0, 5.0], auto: Some(AutoTabs::Spacing(80.0)) }],
+        suppress: vec![[50.0, 0.0]],
     };
     for kind in KINDS {
         let mut h = page(kind, Some(tabs.clone()));
@@ -79,6 +80,10 @@ fn each_sheet_profile_page_shows_the_automatic_and_override_rows() {
             "Contour 1 tabs spacing",
             "Remove contour override 1",
             "Add contour override",
+            "Suppressed tab 1 X",
+            "Suppressed tab 1 Y",
+            "Remove suppressed tab 1",
+            "Suppress an automatic tab",
         ] {
             assert!(h.query_by_label(label).is_some(), "{kind:?}: {label} is on the page");
         }
@@ -107,4 +112,29 @@ fn the_tab_buttons_edit_the_plasma_draft() {
     assert_eq!((t.count, t.at.len(), t.overrides.len()), (1, 1, 0));
     press(&mut h, "Hold with tabs");
     assert_eq!(draft(&mut h), None, "the switch clears the tabs");
+}
+
+/// #5169: the suppressed automatic tabs show only with automatic tabs;
+/// the buttons add and remove them in the draft, and the automatic tabs
+/// turned off empty the list.
+#[test]
+fn the_suppressed_tab_rows_edit_the_draft_only_with_automatic_tabs() {
+    let manual = JetTabsOp { count: 1, width: 2.0, at: vec![[10.0, 0.0]], ..JetTabsOp::default() };
+    let mut h = page(OpType::PlasmaProfile, Some(manual));
+    h.run();
+    assert!(h.query_by_label("Suppress an automatic tab").is_none(), "no automatic tabs: nothing to suppress");
+    let auto = JetTabsOp { width: 2.0, auto: Some(AutoTabs::Count(4)), ..JetTabsOp::default() };
+    let mut h = page(OpType::PlasmaProfile, Some(auto));
+    h.run();
+    press(&mut h, "Suppress an automatic tab");
+    press(&mut h, "Suppress an automatic tab");
+    assert_eq!(draft(&mut h).expect("tabs on").suppress.len(), 2);
+    press(&mut h, "Remove suppressed tab 2");
+    assert_eq!(draft(&mut h).expect("tabs on").suppress, vec![[0.0, 0.0]]);
+    let mut stale = draft(&mut h).expect("tabs on");
+    stale.auto = None;
+    stale.at = vec![[10.0, 0.0]];
+    *tabs_of(&mut h.state_mut().op_ui.params) = Some(stale);
+    h.run();
+    assert!(draft(&mut h).expect("tabs on").suppress.is_empty(), "no automatic tabs: the list empties");
 }

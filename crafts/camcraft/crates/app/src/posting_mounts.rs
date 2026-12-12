@@ -20,7 +20,8 @@
 //!   and each file adds its own one-register clause. Every file is judged
 //!   before any is written; a refusal anywhere writes nothing.
 
-use super::per_op::{sanitise, write_all};
+use super::per_op::sanitise;
+use super::write::write_all;
 use super::{
     file_stem, join_streams, script_of, verification_report, viewer_map,
     wcs_slot, Posted,
@@ -290,7 +291,8 @@ fn post_each(
             None => script_of(&m.post).map(|(label, text)| (Some(label), text))?,
         });
     }
-    let streams = super::op_streams_by(world, explicit.is_none())?;
+    // #5769: an explicit script's own first-traverse order, not the mounts'.
+    let streams = super::op_streams_through(world, explicit.is_none(), &|_| explicit.map(|(_, c)| c.to_owned()))?;
     // #1190: each mount's own script opens only what a lathe may run;
     // #1232: and writes only for a machine kind it serves.
     let mut unserved = Vec::new();
@@ -308,13 +310,18 @@ fn post_each(
     let mut report = match explicit {
         Some((_, c)) => {
             let voice = crate::post::dialect::work_voice(c).map_err(|e| format!("post engine: {e}"))?;
-            crate::posting::verification_report_by(world, &|_| voice)
+            let mut report = crate::posting::verification_report_by(world, &|_| voice);
+            // PR #5824 review: the opening traverse in THIS script's order.
+            report.problems.extend(crate::operation::avoid::script_avoid_problems(world, &|_| Some(c.to_owned())));
+            report
         }
         None => verification_report(world),
     };
     report.problems.splice(0..0, unserved);
     for m in &mounts {
-        report.problems.extend(wcs_slot::shared_word_problems_in(world, Some(&m.setups)));
+        // Not read here yet: a mount's post options, so a trunnion that
+        // indexes still refuses a shared offset over several mounts.
+        report.problems.extend(wcs_slot::shared_word_problems_in(world, Some(&m.setups), false));
     }
     if !report.problems.is_empty() {
         return Err(format!("post blocked - {}", report.problems.join("; ")));
@@ -347,16 +354,18 @@ fn post_each(
             .map_err(|e| format!("{}: post engine: {e}", mount.label()))?;
         if !out.warnings.is_empty() {
             return Err(format!(
-                "post blocked - {}: {} warning(s): {}",
+                "post blocked - {}: {}",
                 mount.label(),
-                out.warnings.len(),
-                out.warnings.join("; ")
+                crate::post_refusal_groups::warning_list(&out.warnings)
             ));
         }
         let ext = sanitise(&engine::extension_of(&cps).map_err(|e| format!("post engine: {e}"))?, "nc");
         let path = dir.join(format!("{}.{ext}", file_stem(program, k + 1, &mount.setups.join("_"))));
         let ops = records.iter().filter(|r| matches!(r, cnc::Record::Section { begin: true })).count();
         let line_pos = viewer_map(&records, &out);
+        let warnings: Vec<String> = super::post_mismatch_warning(&mount.machine.1, mount_post, &cps)
+            .into_iter()
+            .collect();
         files.push(PostedMount {
             path,
             mount,
@@ -369,10 +378,11 @@ fn post_each(
                 line_pos,
                 blocks: out.blocks,
                 not_judged: report.not_judged.clone(),
+                warnings,
             },
         });
     }
     let texts: Vec<(&Path, &str)> = files.iter().map(|f| (f.path.as_path(), f.posted.program.as_str())).collect();
-    write_all(dir, program, &texts)?;
+    write_all(&texts)?;
     Ok(files)
 }

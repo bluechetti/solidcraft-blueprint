@@ -2,19 +2,16 @@
 //! CamCraft's own unnamed-widget check in place of kittest's built-in one.
 //!
 //! egui_kittest 0.37 fails a test when a visible input widget has no
-//! accessible name. egui_dock 0.22 (crates.io, unchanged) gives its
-//! resize handles (`Role::Splitter`) no name, and that is not ours to fix
-//! in the dock. So every harness turns kittest's check off
+//! accessible name. Every harness turns kittest's check off
 //! (`with_accessibility_check(false)`) and runs [`unnamed_widgets`]
 //! instead, at the same moments: after a `run` that settled, and before a
-//! snapshot. It is kittest's check with one exception, a resize handle
-//! that the dock draws ([`is_dock_splitter`]). Every other unnamed input
-//! still fails the test.
+//! snapshot. It is kittest's check with no exception: #5229 removed the old
+//! dock and its unnamed resize handles, the one widget it once skipped.
 //! Provenance: egui_kittest 0.37 `Harness::check_accessibility` (MIT OR
-//! Apache-2.0), read over the AccessKit tree; our own exception rule.
+//! Apache-2.0), read over the AccessKit tree.
 
 use egui::accessibility::is_input;
-use egui::accesskit::{Action, Role};
+
 use egui_kittest::kittest::{AccessKitNode, NodeT as _};
 use std::ops::{Deref, DerefMut};
 use std::time::Duration;
@@ -166,8 +163,8 @@ impl<'a, S> Harness<'a, S> {
     }
 }
 
-/// Every visible, editable input widget without an accessible name,
-/// except a resize handle of the dock. kittest's rule: a label or a
+/// Every visible, editable input widget without an accessible name.
+/// kittest's rule: a label or a
 /// placeholder that is not blank names a widget.
 pub(crate) fn unnamed_widgets<S>(h: &egui_kittest::Harness<'_, S>) -> Vec<String> {
     h.root()
@@ -176,7 +173,6 @@ pub(crate) fn unnamed_widgets<S>(h: &egui_kittest::Harness<'_, S>) -> Vec<String
         .filter(|node| is_input(node.role()) && !node.is_hidden())
         .filter(|node| !node.data().is_read_only())
         .filter(|node| !has_name(node))
-        .filter(|node| !is_dock_splitter(node))
         .map(|node| describe(&node))
         .collect()
 }
@@ -187,21 +183,6 @@ fn has_name(node: &AccessKitNode<'_>) -> bool {
     label || placeholder
 }
 
-/// A resize handle that egui_dock 0.22 draws between two dock nodes
-/// (`separator.rs`): `Role::Splitter` whose value is the split fraction
-/// (range exactly 0..1, with a step) and which takes Increment, Decrement
-/// and SetValue. egui's own panel handles carry a name and a range in
-/// points, so they never match; any other splitter is checked as usual.
-pub(crate) fn is_dock_splitter(node: &AccessKitNode<'_>) -> bool {
-    let d = node.data();
-    node.role() == Role::Splitter
-        && d.orientation().is_some()
-        && d.min_numeric_value() == Some(0.0)
-        && d.max_numeric_value() == Some(1.0)
-        && d.numeric_value().is_some_and(|v| (0.0..=1.0).contains(&v))
-        && d.numeric_value_step().is_some()
-        && [Action::Increment, Action::Decrement, Action::SetValue].into_iter().all(|a| d.supports_action(a))
-}
 
 fn describe(node: &AccessKitNode<'_>) -> String {
     let ancestor = std::iter::successors(node.parent(), AccessKitNode::parent)

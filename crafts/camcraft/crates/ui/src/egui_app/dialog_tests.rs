@@ -25,7 +25,7 @@ use crate::boundary_summary;
 use crate::state::{CommandKind, State, UiTarget};
 
 pub(super) fn pocket(entry: Entry3D) -> OpParams {
-    OpParams::Pocket { pass_start: Default::default(), rest: None,
+    OpParams::Pocket { floor_stock: 0.0, pass_start: Default::default(), rest: None,
         blend_radius: None,
         links: camcraft_app::links::Links::PLANAR,
         tilt: None,
@@ -50,7 +50,7 @@ pub(super) fn pocket(entry: Entry3D) -> OpParams {
 }
 
 pub(super) fn face() -> OpParams {
-    OpParams::Face { holes: Default::default(),
+    OpParams::Face { floor_stock: 0.0, holes: Default::default(),
         blend_turns: false, blend_radius: None,
         tilt: None,
         stepover: 3.0,
@@ -68,6 +68,12 @@ pub(super) fn face() -> OpParams {
 /// Stock 60x60x20, a 40x40x10 part, a 4 mm end mill and one operation
 /// named "Op" on the stock, opened on the page.
 pub(super) fn opened(params: OpParams) -> State {
+    opened_with(params, "EM-0400-2FL")
+}
+
+/// `opened` with the catalog tool `tool` (a hole kind needs a drill, a boring
+/// bar or a tap, not the end mill).
+pub(super) fn opened_with(params: OpParams, tool: &str) -> State {
     let mut state = State::new();
     state.pending.push_back(CommandKind::SetStock {
         shape: StockShape::Box { dx: 60.0, dy: 60.0, dz: 20.0 },
@@ -75,15 +81,15 @@ pub(super) fn opened(params: OpParams) -> State {
         yaw_deg: 0.0,
     });
     state.drain_actions();
-    let em = catalog().into_iter().find(|(n, _)| *n == "EM-0400-2FL").map(|(_, t)| t).expect("catalog entry");
-    state.history.execute(&state.world, AddTool::new(&state.world, "EM-0400-2FL", em).expect("tool"));
+    let em = catalog().into_iter().find(|(n, _)| *n == tool).map(|(_, t)| t).expect("catalog entry");
+    state.history.execute(&state.world, AddTool::new(&state.world, tool, em).expect("tool"));
     state.history.execute(
         &state.world,
         ImportModel::from_mesh("part", cube(Point3::new(-20.0, -20.0, 0.0), Point3::new(20.0, 20.0, 10.0))),
     );
     state.history.execute(
         &state.world,
-        CreateOperation::new(&state.world, "Op", "EM-0400-2FL", SrcRef::Stock, params).expect("operation"),
+        CreateOperation::new(&state.world, "Op", tool, SrcRef::Stock, params).expect("operation"),
     );
     state.pending.push_back(CommandKind::Select(Some("Op".into())));
     state.drain_actions();
@@ -94,7 +100,7 @@ pub(super) fn opened(params: OpParams) -> State {
 
 pub(super) fn page(state: State) -> Harness<'static, State> {
     Harness::builder()
-        .with_size(Vec2::new(620.0, 1400.0))
+        .with_size(Vec2::new(620.0, 2400.0))
         .build_ui_state(|ui, st: &mut State| super::pages::properties(ui, st, &super::theme::current()), state)
 }
 

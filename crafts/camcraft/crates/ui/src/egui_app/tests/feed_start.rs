@@ -10,7 +10,7 @@ use camcraft_app::links::FeedStart;
 use camcraft_app::operation::{KindInfo, OpType};
 use egui::accesskit::Role;
 
-use crate::egui_app::approach_page::{FEED_START_LABEL, FEED_START_MODES};
+use crate::egui_app::approach_page::{FEED_START_LABEL, FEED_START_MODES, RETRACT_FEED_LABEL};
 
 fn leads_of(ty: OpType) -> Harness<'static, ShellUi> {
     let mut harness = shell_harness();
@@ -50,4 +50,14 @@ fn feed_start_row_shows_on_2d_contour_and_pocket_only() {
     }
     let h = leads_of(OpType::Pocket3D);
     assert_eq!(h.query_all_by_label(FEED_START_LABEL).count(), 0, "a 3D kind has no Feed starts row");
+}
+
+#[test]
+fn retract_feed_row_shows_on_2d_pocket_only() {
+    let h = leads_of(OpType::Pocket);
+    assert_eq!(h.query_all_by_label(RETRACT_FEED_LABEL).count(), 1, "2D Pocket shows Retract feed");
+    for ty in [OpType::Contour, OpType::Adaptive2D, OpType::Pocket3D] {
+        let h = leads_of(ty);
+        assert_eq!(h.query_all_by_label(RETRACT_FEED_LABEL).count(), 0, "{ty:?} has no Retract feed row");
+    }
 }

@@ -85,7 +85,7 @@ fn expect_finish_refusal(world: &World, operation: Operation, form: &str) {
     let err = operation::generate(world, &operation, "").expect_err("unsupported finish form");
     let message = err.to_string();
     assert!(
-        message.contains("the finish sequence cuts picked closed rings only"),
+        message.contains("the finish sequence cuts picked closed rings, picked open runs or a whole-model source, not"),
         "{message}"
     );
     assert!(message.contains(form), "expected {form}: {message}");

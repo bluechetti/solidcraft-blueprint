@@ -1,9 +1,10 @@
-//! The Display menu's Graphics entries.
+//! The Display menu's Look at entries, and the line width and anti-aliasing
+//! of the Settings window.
 //!
-//! #2834 ("Done means"): each quality entry sets its state field, a preset
-//! sets its switches, the menu shows the active preset, the switches reach
-//! the view file, and "Look at a work plane" turns the view to face the
-//! plane of the clicked origin axis.
+//! #2834: "Look at a work plane" turns the view to face the plane of the
+//! clicked origin axis. The presets, the ground shadow and the ambient
+//! occlusion of #2834 moved to the Settings window (#5534): their tests are
+//! in `settings_graphics.rs`.
 //!
 //! #2958: the "Line width" and "Anti-aliasing" entries, since #4493 in the
 //! Graphics section of the Settings window (not the Display menu). A pick is a
@@ -23,27 +24,16 @@ use camcraft_app::view::{self, Antialias, FILE_NAME, LineWidth};
 use egui_kittest::kittest::{NodeT, Queryable};
 
 use super::*;
-use crate::display_quality::QualityPreset;
 use crate::egui_app::display_menu as menu;
 use crate::egui_app::settings_window as settings;
-use crate::state::DisplayMode;
-
-type Toggled = egui::accesskit::Toggled;
-
-const PERFORMANCE: &str = QualityPreset::Performance.label();
-const QUALITY: &str = QualityPreset::Quality.label();
 
 fn open_menu() -> Harness<'static, ShellUi> {
     let mut h = shell_harness();
     h.run();
-    let p = hud(h.state()).nav_rect(viewcube::Nav::Display).center();
+    let p = hud(h.state()).nav_rect(viewport_hud::Nav::Display).center();
     click_viewport(&mut h, p);
     assert!(h.state().state.display_menu_open, "a press on Display opens the menu");
     h
-}
-
-fn checked(h: &Harness<'static, ShellUi>, label: &str) -> Option<Toggled> {
-    h.get_by_label(label).accesskit_node().toggled()
 }
 
 fn press(h: &mut Harness<'static, ShellUi>, label: &str) {
@@ -55,104 +45,6 @@ fn press(h: &mut Harness<'static, ShellUi>, label: &str) {
     h.run_steps(10);
     h.get_by_label(label).click();
     h.run_steps(2);
-}
-
-/// (ground shadow, ambient occlusion) of the state.
-fn switches(h: &Harness<'static, ShellUi>) -> (bool, bool) {
-    let st = &h.state().state;
-    (st.ground_shadow, st.ambient_occlusion)
-}
-
-#[test]
-fn each_quality_switch_sets_its_field_and_shows_the_check() {
-    let mut h = open_menu();
-    for label in [PERFORMANCE, QUALITY, menu::GROUND_SHADOW, menu::AMBIENT_OCCLUSION, menu::LOOK_AT_PLANE] {
-        assert!(h.query_by_label(label).is_some(), "entry {label:?}");
-    }
-    assert_eq!(switches(&h), (false, false), "the two switches are off at the start");
-    assert_eq!(checked(&h, menu::GROUND_SHADOW), Some(Toggled::False));
-    assert_eq!(checked(&h, menu::AMBIENT_OCCLUSION), Some(Toggled::False));
-    press(&mut h, menu::GROUND_SHADOW);
-    assert_eq!(switches(&h), (true, false), "Ground shadow sets its field only");
-    assert_eq!(checked(&h, menu::GROUND_SHADOW), Some(Toggled::True));
-    press(&mut h, menu::AMBIENT_OCCLUSION);
-    assert_eq!(switches(&h), (true, true), "Ambient occlusion sets its field only");
-    assert_eq!(checked(&h, menu::AMBIENT_OCCLUSION), Some(Toggled::True));
-    press(&mut h, menu::GROUND_SHADOW);
-    assert_eq!(switches(&h), (false, true));
-    assert_eq!(checked(&h, menu::GROUND_SHADOW), Some(Toggled::False));
-    assert!(h.state().state.display_menu_open, "a switch keeps the menu open");
-    assert!(h.state().state.pending.is_empty(), "a quality switch is view state, never a command");
-}
-
-#[test]
-fn a_preset_sets_its_switches_and_one_changed_switch_leaves_no_preset() {
-    let mut h = open_menu();
-    let active = |h: &Harness<'static, ShellUi>| {
-        (checked(h, PERFORMANCE), checked(h, QUALITY))
-    };
-    assert_eq!(active(&h), (Some(Toggled::True), Some(Toggled::False)), "the start is Performance");
-    press(&mut h, QUALITY);
-    assert_eq!(switches(&h), (true, true), "Quality sets the two switches");
-    assert_eq!(active(&h), (Some(Toggled::False), Some(Toggled::True)));
-    assert_eq!(QualityPreset::active(h.state().state.effects()), Some(QualityPreset::Quality));
-    // One switch changed by hand: no preset is active.
-    press(&mut h, menu::AMBIENT_OCCLUSION);
-    assert_eq!(switches(&h), (true, false));
-    assert_eq!(active(&h), (Some(Toggled::False), Some(Toggled::False)), "no preset is active");
-    assert_eq!(QualityPreset::active(h.state().state.effects()), None);
-    press(&mut h, PERFORMANCE);
-    assert_eq!(switches(&h), (false, false), "Performance clears the two switches");
-    assert_eq!(active(&h), (Some(Toggled::True), Some(Toggled::False)));
-    assert!(h.state().state.pending.is_empty(), "a preset is view state, never a command");
-}
-
-#[test]
-fn wireframe_disables_the_two_switches_and_keeps_their_values() {
-    let mut h = open_menu();
-    press(&mut h, QUALITY);
-    assert!(!disabled(&h, menu::GROUND_SHADOW) && !disabled(&h, menu::AMBIENT_OCCLUSION));
-    // Both wireframe modes, "Wireframe, see-through" (#2636) included.
-    for mode in [DisplayMode::Wireframe, DisplayMode::WireframeSeeThrough] {
-        press(&mut h, mode.label());
-        assert!(disabled(&h, menu::GROUND_SHADOW), "{mode:?} draws no shadow, and the menu says so");
-        assert!(disabled(&h, menu::AMBIENT_OCCLUSION), "{mode:?} draws no lit face, and the menu says so");
-        assert_eq!(switches(&h), (true, true), "the values stay for the next shaded mode");
-        assert_eq!(checked(&h, menu::GROUND_SHADOW), Some(Toggled::True));
-    }
-    press(&mut h, DisplayMode::Shaded.label());
-    assert!(!disabled(&h, menu::GROUND_SHADOW) && !disabled(&h, menu::AMBIENT_OCCLUSION));
-}
-
-#[test]
-fn the_quality_switches_are_kept_in_the_view_file() {
-    let dir = std::env::temp_dir().join(format!("camcraft_display_quality_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("make the test folder");
-    let file = dir.join(view::FILE_NAME);
-    let mut h = shell_harness();
-    h.state_mut().state.load_view_from(&file);
-    h.run();
-    let p = hud(h.state()).nav_rect(viewcube::Nav::Display).center();
-    click_viewport(&mut h, p);
-    press(&mut h, menu::GROUND_SHADOW);
-    let (prefs, note) = view::load(&file);
-    assert_eq!(note, None);
-    assert!(prefs.ground_shadow && !prefs.ambient_occlusion, "one switch is written at once");
-    press(&mut h, QUALITY);
-    let (prefs, _) = view::load(&file);
-    assert!(prefs.ground_shadow && prefs.ambient_occlusion, "a preset is written at once");
-    assert_eq!(prefs.display, "shaded-edges", "the other kept settings are not lost");
-    // The next run starts with the same view.
-    let mut next = State::new();
-    next.load_view_from(&file);
-    assert!(next.ground_shadow && next.ambient_occlusion);
-    // An old file has no such keys: the two switches load off, with no note.
-    std::fs::write(&file, r#"{"format":"camcraft-view/1","view":{"display":"shaded"}}"#).expect("write the old file");
-    next.load_view_from(&file);
-    assert!(!next.ground_shadow && !next.ambient_occlusion, "an old file loads the defaults");
-    assert_eq!(next.display, DisplayMode::Shaded);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The camera's forward direction (into the screen).
@@ -235,7 +127,7 @@ fn arming_one_look_at_pick_disarms_the_other() {
     let mut h = open_menu();
     press(&mut h, menu::LOOK_AT_FACE);
     assert!(h.state().state.look_at_armed && !h.state().state.look_at_plane_armed);
-    let p = hud(h.state()).nav_rect(viewcube::Nav::Display).center();
+    let p = hud(h.state()).nav_rect(viewport_hud::Nav::Display).center();
     click_viewport(&mut h, p);
     press(&mut h, menu::LOOK_AT_PLANE);
     assert!(!h.state().state.look_at_armed && h.state().state.look_at_plane_armed, "one pick at a time");
@@ -263,7 +155,7 @@ fn open_menu_kept(file: &std::path::Path, offered: &[u32]) -> Harness<'static, S
     h.run_steps(4);
     h.get_by_label(settings::Section::Graphics.label()).click();
     h.run_steps(2);
-    assert!(h.state().state.settings_open, "a press on Settings opens the window");
+    assert!(h.state().state.settings.open, "a press on Settings opens the window");
     h
 }
 
@@ -287,6 +179,17 @@ fn the_settings_graphics_section_offers_the_line_widths_and_the_antialiasing() {
     assert!(h.query_by_label("Line width").is_some());
 }
 
+/// #5962 slice 2: the seam rows run left to right, so each choice row
+/// reads from the lightest choice to the heaviest, as it did before.
+#[test]
+fn the_graphics_choices_read_lightest_first() {
+    let h = open_menu_kept(&temp_dir("order").join(FILE_NAME), &[1, 4]);
+    for row in [&["1 pt", "1.5 pt", "2 pt", "3 pt"][..], &["Off", "2x", "4x"], &["Performance", "Quality"]] {
+        let x: Vec<f32> = row.iter().map(|l| h.get_by_role_and_label(egui::accesskit::Role::RadioButton, l).rect().min.x).collect();
+        assert!(x.windows(2).all(|w| w[0] < w[1]), "{row:?} reads left to right: {x:?}");
+    }
+}
+
 #[test]
 fn a_line_width_pick_is_kept_survives_a_restart_and_undo_leaves_it() {
     let file = temp_dir("width").join(FILE_NAME);
@@ -296,9 +199,10 @@ fn a_line_width_pick_is_kept_survives_a_restart_and_undo_leaves_it() {
     h.get_by_label("2 pt").click();
     h.run_steps(2);
     assert_eq!(h.state().state.line_width, LineWidth::Bold);
-    assert!(h.state().state.settings_open, "a choice applies at once and keeps the window open");
+    assert!(h.state().state.settings.open, "a choice applies at once and keeps the window open");
     assert!(h.state().state.pending.is_empty(), "a view setting queues no command");
-    assert_eq!(view::load(&file).0.line_width, LineWidth::Bold, "the pick goes out to the file at once");
+    super::settings_window::apply(&mut h);
+    assert_eq!(view::load(&file).0.line_width, LineWidth::Bold, "the pick goes out to the file on Apply");
     assert_eq!(h.state().state.history.is_dirty(), dirty, "a view setting is not an unsaved change");
     h.state_mut().state.pending.push_back(CommandKind::Undo);
     h.run_steps(3);
@@ -320,7 +224,8 @@ fn an_offered_antialias_pick_is_kept_and_an_unoffered_one_is_disabled() {
     h.get_by_label("Off").click();
     h.run_steps(2);
     assert_eq!(h.state().state.antialias, Antialias::Off);
-    assert_eq!(view::load(&file).0.antialias, Antialias::Off, "kept at once");
+    super::settings_window::apply(&mut h);
+    assert_eq!(view::load(&file).0.antialias, Antialias::Off, "kept on Apply");
     // A device that offers 2x enables the entry.
     let h = open_menu_kept(&file, &[1, 2, 4]);
     assert!(!disabled(&h, "2x"), "an offered 2x is live");

@@ -26,8 +26,59 @@ pub enum LatheAssemblyError {
         name: String,
         coupling: String,
     },
+    /// A VDI sleeve whose bore `port` does not run along the sleeve's
+    /// own +Z: the bar's station is not stated.
+    OffAxisBore {
+        name: String,
+        port: String,
+    },
+    /// The bar or adapter `name` in the bore `port` of `holder` (a
+    /// sleeve or an adapter) has no seat (`why`): no stated bore stop and
+    /// no stated overhang, or a seat so deep that the cutting point sits
+    /// in the bore.
+    SleeveSeat {
+        name: String,
+        holder: String,
+        port: String,
+        why: &'static str,
+    },
+    /// The stated overhang `overhang` mm of `name` in the bore `port` of
+    /// `holder` is refused (`why`).
+    BarOverhang {
+        name: String,
+        holder: String,
+        port: String,
+        overhang: f64,
+        why: &'static str,
+    },
+    /// The insert's parent `name` does not run along the axis of the
+    /// root `root` (a sleeve, or an adapter between them turns it across).
+    OffAxisBar {
+        name: String,
+        root: String,
+    },
+    /// The cutting point of the insert `name` stands `side` mm off the
+    /// axis of its bar `bar` along the turning +X, on the side that the
+    /// orientation `q` does not cut toward (a bar turned half a turn).
+    CutSide {
+        name: String,
+        bar: String,
+        side: f64,
+        q: u8,
+    },
+    /// The cutting point of the insert `name` stands `off` mm off the
+    /// turning plane (centre height).
+    OffCentre {
+        name: String,
+        off: f64,
+    },
     Station(LatheBodyError),
     SpunBody {
+        name: String,
+    },
+    /// A component with no lathe body in a stack where another component
+    /// states one: its steel would go into no clearance band.
+    NoBody {
         name: String,
     },
     /// A body point stands `reach` mm along the cutting direction on
@@ -58,10 +109,45 @@ impl core::fmt::Display for LatheAssemblyError {
                 f,
                 "the orientation of '{name}' cannot be derived from its coupling {coupling} - state the orientation (1 to 8)"
             ),
+            Self::OffAxisBore { name, port } => write!(
+                f,
+                "the bore '{port}' of the sleeve '{name}' does not run along the sleeve's axis - a boring-bar sleeve \
+                 holds its bar along the spindle, and no other lathe station is stated yet"
+            ),
+            Self::SleeveSeat { name, holder, port, why } => {
+                write!(f, "'{name}' in the bore '{port}' of '{holder}' has no seat: {why}")
+            }
+            Self::BarOverhang { name, holder, port, overhang, why } => write!(
+                f,
+                "the overhang {overhang:.3} mm of '{name}' in the bore '{port}' of '{holder}' is refused: {why}"
+            ),
+            Self::OffAxisBar { name, root } => write!(
+                f,
+                "'{name}' does not run along the axis of '{root}' - a bar in a sleeve or a bore runs \
+                 along the spindle, and no other lathe station is stated yet"
+            ),
+            Self::CutSide { name, bar, side, q } => write!(
+                f,
+                "the cutting point of the insert '{name}' stands {side:.3} mm from the axis of '{bar}' in X, on the \
+                 side that orientation {q} does not cut toward - check the turn of the bar in its bore (half a turn \
+                 mirrors it), the seat frame or the orientation"
+            ),
+            Self::OffCentre { name, off } => write!(
+                f,
+                "the cutting point of the insert '{name}' stands {off:.3} mm off centre height (the turning plane; \
+                 at most {tol} mm) - check the turn of the bar in its bore, the seat frame or the station",
+                off = off.abs(),
+                tol = super::CENTRE_TOL
+            ),
             Self::Station(e) => write!(f, "the lathe station is refused: {e}"),
             Self::SpunBody { name } => write!(
                 f,
                 "'{name}' has a revolved body - a lathe component's body is a box or a mesh, because it does not turn"
+            ),
+            Self::NoBody { name } => write!(
+                f,
+                "'{name}' has no lathe body, but another component of the stack has one - the clearance is read on \
+                 every body of the stack together, so give '{name}' a body (or remove the bodies of all components)"
             ),
             Self::BodyPastEdge { name, axis, reach, nose } => write!(
                 f,

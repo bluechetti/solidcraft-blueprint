@@ -10,16 +10,19 @@
 //!   refused by name: the resolver states no blade or thread values yet.
 //! - **The station comes from the root.** A rectangular shank sits
 //!   across the spindle (an OD holder), a round or Weldon shank along it
-//!   (a boring bar). Any other root coupling (a VDI sleeve) is refused by
-//!   name: its station is not stated in the document yet.
+//!   (a boring bar), and so does a VDI sleeve with a round bore along
+//!   its axis (a boring bar in a sleeve, its MCS on the sleeve's stated
+//!   bore stop or at its stated overhang; with neither it is refused by
+//!   name). Any
+//!   other root coupling (a VDI block) and a sleeve bore off the sleeve's
+//!   axis are refused by name: their station is not stated yet.
 //! - **The geometry states the orientation.** The resolver derives it
 //!   from the shank, the seat's hand and the insert. The record keeps the
 //!   kind's default as `None`, so a tool that a user types and the same
 //!   tool assembled are one record.
 //! - **Every resolver refusal is a refusal by name**, with the tool.
 
-use camcraft_tools::connection_code::ConnectionCode;
-use camcraft_tools::lathe_assembly::{LatheNode, LatheStation, resolve_lathe};
+use camcraft_tools::lathe_assembly::{LatheAssemblyError, LatheNode, LatheStation, ResolvedLathe, resolve_lathe, shank_of};
 use camcraft_tools::orientation;
 use camcraft_tools::tool_assembly::AssemblyNode;
 
@@ -29,6 +32,28 @@ use crate::tools::{Tool, ToolKind};
 
 use super::{ASSEMBLY_SOURCE, Derived};
 
+/// The turning stack `nodes` (with their table `rows`, in the same
+/// order) for the tool `name` of the kind `kind`, resolved: the lathe
+/// nodes and the resolver's result. Refused by name: a lathe-held kind
+/// that is not a turning insert, and each resolver refusal.
+pub(super) fn resolved(
+    name: &str,
+    kind: ToolKind,
+    nodes: Vec<AssemblyNode>,
+    rows: &[&DocumentComponent],
+) -> Result<(Vec<LatheNode>, ResolvedLathe), String> {
+    if kind != ToolKind::Turning {
+        return Err(format!(
+            "tool '{name}': a {kind} assembly is not resolved yet - only a turning insert in its holder is (#3643)"
+        ));
+    }
+    let station = station(name, &nodes)?;
+    let lathe: Vec<LatheNode> =
+        nodes.into_iter().zip(rows).map(|(node, row)| LatheNode { node, body: row.lathe_body.clone() }).collect();
+    let r = resolve_lathe(&lathe, station, None).map_err(|e| format!("tool '{name}': lathe assembly: {e}"))?;
+    Ok((lathe, r))
+}
+
 /// Resolve the turning stack `nodes` (with their table `rows`, in the
 /// same order) for the tool `name` (now `current`).
 pub(super) fn derive(
@@ -37,17 +62,8 @@ pub(super) fn derive(
     nodes: Vec<AssemblyNode>,
     rows: &[&DocumentComponent],
 ) -> Result<Derived, String> {
-    if current.kind != ToolKind::Turning {
-        return Err(format!(
-            "tool '{name}': a {} assembly is not resolved yet - only a turning insert in its holder is (#3643)",
-            current.kind
-        ));
-    }
-    let station = station(name, &nodes)?;
-    let lathe: Vec<LatheNode> =
-        nodes.into_iter().zip(rows).map(|(node, row)| LatheNode { node, body: row.lathe_body.clone() }).collect();
+    let (lathe, r) = resolved(name, current.kind, nodes, rows)?;
     let refused = |e: String| format!("tool '{name}': lathe assembly: {e}");
-    let r = resolve_lathe(&lathe, station, None).map_err(|e| refused(e.to_string()))?;
     let p = r.params;
     let mut tool = current.clone();
     let at = lathe.iter().position(|n| n.node.component.insert().is_some());
@@ -71,24 +87,20 @@ pub(super) fn derive(
         // The body keeps the pad, so a rebuild and the file keep it too.
         Some(crate::tool_body_lathe::build_padded(ASSEMBLY_SOURCE, r.placement, None, tris, r.pad).map_err(refused)?)
     };
-    Ok(Derived { tool, body, gauge_len: 0.0 })
+    Ok(Derived { tool, body, gauge_len: 0.0, seats: r.seats })
 }
 
-/// Where the root sits on the lathe, by its coupling. No root: the
-/// resolver names that refusal.
+/// Where the root sits on the lathe, by the stack's shank
+/// ([`shank_of`]). No root: the resolver names that refusal.
 fn station(name: &str, nodes: &[AssemblyNode]) -> Result<LatheStation, String> {
-    let Some(root) = nodes.iter().find(|n| n.mount.is_none()) else {
+    if !nodes.iter().any(|n| n.mount.is_none()) {
         return Ok(LatheStation::RADIAL_SHANK);
-    };
-    match root.component.mcs() {
-        Some(ConnectionCode::RectShank { .. }) => Ok(LatheStation::RADIAL_SHANK),
-        Some(ConnectionCode::Cylindrical { .. } | ConnectionCode::Weldon { .. }) => Ok(LatheStation::AXIAL_SHANK),
-        other => {
-            let coupling = other.map_or_else(|| "no".to_owned(), ToString::to_string);
-            Err(format!(
-                "tool '{name}': the root component '{}' has a {coupling} coupling - a turning stack starts at a rectangular shank or a round boring-bar shank (#3643)",
-                root.component.name()
-            ))
-        }
+    }
+    match shank_of(nodes) {
+        Ok(s) => Ok(s.station),
+        Err(LatheAssemblyError::NeedOrientation { name: root, coupling }) => Err(format!(
+            "tool '{name}': the root component '{root}' has the coupling {coupling} - a turning stack starts at a rectangular shank, a round boring-bar shank or a VDI sleeve with a round bore (#3643)"
+        )),
+        Err(e) => Err(format!("tool '{name}': lathe assembly: {e}")),
     }
 }

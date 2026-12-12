@@ -94,15 +94,17 @@ pub(super) fn group_body(ui: &mut Ui, state: &mut State) {
         return;
     }
     let mut set_stock = d.spec.stock.is_some();
-    prop_grid(ui, "stock_face_to_size_grid", |ui| {
+    prop_grid(ui, "stock_face_to_size_tool_grid", |ui| {
         ui.label("Tool");
         let mut idx = tools.iter().position(|t| *t == d.spec.tool).unwrap_or(0);
         super::fields::named(combo_owned(ui, "face_to_size_tool", &mut idx, &tools), "Facing tool");
         d.spec.tool = tools.get(idx).cloned().unwrap_or_default();
         ui.end_row();
-        ui.label("");
-        ui.checkbox(&mut set_stock, SET_STOCK);
-        ui.end_row();
+    });
+    // Its own row at the group's width: in the grid's value column its
+    // words ran past a narrow card's edge (UX review 4 Dec, finding 1).
+    ui.checkbox(&mut set_stock, SET_STOCK);
+    prop_grid(ui, "stock_face_to_size_grid", |ui| {
         if set_stock {
             for (label, v) in ["Block length (X)", "Block width (Y)", "Block height (Z)"].into_iter().zip(d.size.iter_mut()) {
                 ui.label(label);

@@ -335,6 +335,25 @@ fn shared_register(world: &World, name: &str, holding: &Holding) -> Vec<String> 
         .collect()
 }
 
+/// The gate's not-judged line (#5722): no check covers a contact of the
+/// active tool with the collet nose, or of the spinning stock with another
+/// table tool. It names each active setup that runs work; `None` when no
+/// setup does. It blocks nothing, and it is no pass.
+pub(crate) fn not_judged(world: &World) -> Option<String> {
+    let names: Vec<String> = setup::setups(world)
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| active(world, Some(name)) && ops_of(world, name).iter().any(|(_, op)| !op.suppressed))
+        .map(|name| format!("'{name}'"))
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "part-in-spindle (setup {}): contact of the active tool with the collet nose, and of the spinning stock with the other table tools, was not checked - this is not a pass; check these clearances yourself",
+            names.join(", ")
+        )
+    })
+}
+
 /// The program-level clause: each setup that states the mode, refused
 /// by name where its machine is not a mill, where it states no collet
 /// rating, where an operation's tool has no table station (#4486), where

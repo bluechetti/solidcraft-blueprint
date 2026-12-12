@@ -49,6 +49,10 @@ pub struct ApproachDto {
     pub ramp_feed: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plunge_feed: Option<f64>,
+    /// Explicit vertical retract feed rate in mm/min (#4719, 2D Pocket only);
+    /// absent is rapid (`None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retract_feed: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_feed_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,6 +77,11 @@ pub struct ApproachDto {
     /// Pre-drilled entry (#1449): written only when on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predrilled: Option<bool>,
+    /// "Pre-drilled only" (#1449): written only when on. Unlike the other
+    /// keys it steps the file to `PREDRILLED_ONLY_PROJECT_VERSION`: an
+    /// older reader would drop it and lose the refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predrilled_only: Option<bool>,
     /// Cutter compensation in the control (M13.11): written only when
     /// on; absent is in computer, every earlier file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,6 +100,25 @@ pub struct ApproachDto {
     /// absent is the remainder ladder, every earlier file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub equal_steps: Option<bool>,
+    /// A typed pre-drilled entry point (#1449): written only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predrilled_point: Option<TypedHoleDto>,
+}
+
+/// A typed pre-drilled entry point (#1449): the hole centre, its diameter
+/// and the Z it is open to at full diameter (mm, world coordinates; the
+/// WCS origin does not shift them), and
+/// the explicit choice "the hole exists". `hole_exists` is always
+/// written, so an MCP patch of `false` reads back.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TypedHoleDto {
+    pub x: f64,
+    pub y: f64,
+    pub diameter: f64,
+    pub bottom_z: f64,
+    #[serde(default)]
+    pub hole_exists: bool,
 }
 
 /// A stated feed-start height (#4720):
@@ -161,6 +189,7 @@ pub fn approach_to_dto(a: &Approach) -> Option<ApproachDto> {
         approach_distance: num(a.approach_distance, d.approach_distance),
         ramp_feed: num(a.ramp_feed, d.ramp_feed),
         plunge_feed: num(a.plunge_feed, d.plunge_feed),
+        retract_feed: a.retract_feed,
         lead_feed_pct: num(a.lead_feed_pct, d.lead_feed_pct),
         max_engagement: num(a.max_engagement, d.max_engagement),
         lead_out: a.lead_out.map(lead_dto),
@@ -172,11 +201,19 @@ pub fn approach_to_dto(a: &Approach) -> Option<ApproachDto> {
         axis_tol: num(a.axis_tol, d.axis_tol),
         arc_xy: flag(a.arc_xy, d.arc_xy),
         predrilled: flag(a.predrilled, d.predrilled),
+        predrilled_only: flag(a.predrilled_only, d.predrilled_only),
         control_comp: (a.compensation == Compensation::Control).then_some(true),
         wear_comp: (a.compensation == Compensation::Wear).then_some(true),
         start_point: None,
         exit_point: None,
         equal_steps: flag(a.equal_steps, d.equal_steps),
+        predrilled_point: a.typed_hole.map(|h| TypedHoleDto {
+            x: h.x,
+            y: h.y,
+            diameter: h.diameter,
+            bottom_z: h.bottom_z,
+            hole_exists: h.exists,
+        }),
     };
     (dto != ApproachDto::default()).then_some(dto)
 }
@@ -204,6 +241,7 @@ pub fn approach_from_dto(d: Option<&ApproachDto>) -> Approach {
         approach_distance: d.approach_distance.unwrap_or(a.approach_distance),
         ramp_feed: d.ramp_feed.unwrap_or(a.ramp_feed),
         plunge_feed: d.plunge_feed.unwrap_or(a.plunge_feed),
+        retract_feed: d.retract_feed,
         lead_feed_pct: d.lead_feed_pct.unwrap_or(a.lead_feed_pct),
         max_engagement: d.max_engagement.unwrap_or(a.max_engagement),
         lead_out: d.lead_out.map(lead_of),
@@ -215,6 +253,7 @@ pub fn approach_from_dto(d: Option<&ApproachDto>) -> Approach {
         axis_tol: d.axis_tol.unwrap_or(a.axis_tol),
         arc_xy: d.arc_xy.unwrap_or(a.arc_xy),
         predrilled: d.predrilled.unwrap_or(a.predrilled),
+        predrilled_only: d.predrilled_only.unwrap_or(a.predrilled_only),
         compensation: if d.control_comp == Some(true) {
             Compensation::Control
         } else if d.wear_comp == Some(true) {
@@ -223,6 +262,13 @@ pub fn approach_from_dto(d: Option<&ApproachDto>) -> Approach {
             Compensation::Computer
         },
         equal_steps: d.equal_steps.unwrap_or(a.equal_steps),
+        typed_hole: d.predrilled_point.map(|h| crate::links::TypedHole {
+            x: h.x,
+            y: h.y,
+            diameter: h.diameter,
+            bottom_z: h.bottom_z,
+            exists: h.hole_exists,
+        }),
         center_cutting: true,
         // #4739: runtime only - the generation lays the tool's corner over it.
         tool_corner: 0.0,

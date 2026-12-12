@@ -45,7 +45,7 @@ fn s_save() -> Value {
     obj(
         json!({
             "id": { "type": "string", "description": "A document component's id: save that component." },
-            "component": { "type": "object", "description": "A full component: {id, name, item, geometry?} as list_tool_components shows it, without library_ref." },
+            "component": { "type": "object", "description": "A full component: {id, name, item, geometry?, milling?, running?} as list_tool_components shows it, without library_ref." },
             "library": library_prop(),
         }),
         &[],
@@ -121,7 +121,7 @@ pub(super) fn row_json(scope: &str, dto: &ComponentDto, c: &ToolComponent) -> Va
 
 /// The wire form of a library entry.
 pub(super) fn library_dto(e: &LibraryComponent) -> ComponentDto {
-    component_to_dto(&DocumentComponent::new(e.component.clone(), e.geometry.clone()))
+    component_to_dto(&e.clone().into_row())
 }
 
 /// The checked component under `key`. A stated `library_ref` is

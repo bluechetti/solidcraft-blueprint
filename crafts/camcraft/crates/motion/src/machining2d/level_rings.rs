@@ -17,7 +17,7 @@
 //! side split, the order and the proofs are ours. No vendor material
 //! consulted.
 
-use crate::geo2d::{Loop, Point2, Region, RingClip};
+use crate::geo2d::{ARC_TOL, Loop, Point2, Region, RingClip};
 
 use super::face::GenError;
 use super::level_flanks::Material;
@@ -31,14 +31,14 @@ use super::ring_side::{mirror, share_ends};
 use super::ring::dist;
 
 /// How far (mm) the area's own boundary may stand from the start side
-/// and still be read as on it: 10 um, twice Clipper's 5 um arc flats
-/// (`ARC_TOL_UNITS`). #3824: the area and the start side flatten the
-/// same round joins apart, up to 5 um each; at the old micron a stretch
-/// of the part wall where the two flats part by more than that read as
-/// the other side - on fig8, two 0.117 mm slivers of the wall that the
-/// wall ring left as gaps and Outside cut first, each reached by a lift
-/// over the part and a plunge into material.
-pub(super) const SIDE_EPS: f64 = 1e-2;
+/// and still be read as on it: `4 * geo2d::ARC_TOL` (20 um at the 5 um
+/// arc flats). #3824/#3868: the area and the start side flatten the
+/// same round joins apart, up to `ARC_TOL` each (2x `ARC_TOL` total),
+/// and buffering the start side by `SIDE_EPS` itself flattens round
+/// joins at sharp corners by up to `ARC_TOL`, so a factor of 2 can
+/// leave zero margin there; 4x keeps a full `ARC_TOL` margin even at
+/// sharp corners while staying well below any real wall step.
+pub(super) const SIDE_EPS: f64 = 4.0 * ARC_TOL;
 
 /// Pieces shorter than this (mm) are dropped: a stub where a wall meets
 /// the start side, which the neighbouring pieces' discs already cover.
@@ -57,7 +57,7 @@ pub(super) fn ring_plan(
     side: &StartSide,
 ) -> Result<(Vec<Vec<Point2>>, Vec<String>), GenError> {
     let off = p.tool_diameter * 0.5 + p.stock_to_leave;
-    side_plan(region, center, (off, p.tool_diameter * 0.5), (p.tiling_step(), p.climb), strategy, side)
+    side_plan(region, center, (off, p.tool_diameter * 0.5), (p.tiling_step(), p.climb), strategy, side, &p.links)
 }
 
 /// The 3-D rough's level (#3361): [`ring_plan`] over a cutter-centre
@@ -72,9 +72,24 @@ pub fn level_ring_plan(
     strategy: PocketStrategy,
     side: &StartSide,
 ) -> Result<(Vec<Vec<Point2>>, Vec<String>), GenError> {
-    side_plan(center, center, (0.0, tool_r), (step, climb), strategy, side)
+    level_ring_plan_links(center, tool_r, step, climb, strategy, side, &crate::links::Links::PLANAR)
 }
 
+/// [`level_ring_plan`] with `links`'s stay-down limit applied to the
+/// planner join and edge route (#3821).
+pub fn level_ring_plan_links(
+    center: &Region,
+    tool_r: f64,
+    step: f64,
+    climb: bool,
+    strategy: PocketStrategy,
+    side: &StartSide,
+    links: &crate::links::Links,
+) -> Result<(Vec<Vec<Point2>>, Vec<String>), GenError> {
+    side_plan(center, center, (0.0, tool_r), (step, climb), strategy, side, links)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn side_plan(
     region: &Region,
     center: &Region,
@@ -82,13 +97,14 @@ fn side_plan(
     (step, climb): (f64, bool),
     strategy: PocketStrategy,
     side: &StartSide,
+    links: &crate::links::Links,
 ) -> Result<(Vec<Vec<Point2>>, Vec<String>), GenError> {
     let rings = matches!(strategy, PocketStrategy::Waterline | PocketStrategy::OffsetRings | PocketStrategy::Adaptive);
     if side.start != PassStart::Auto
         && rings
         && let Some(pieces) = level_pieces(region, center, off, step, climb, side, tool_r)?
     {
-        let plan = order(pieces, center, tool_r, side)?;
+        let plan = order(pieces, center, tool_r, side, links)?;
         let left = unswept(center, &plan.passes, tool_r)?;
         if left <= LEFT_TOL {
             return Ok((plan.passes, plan.notes));

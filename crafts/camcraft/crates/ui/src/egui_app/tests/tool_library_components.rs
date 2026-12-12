@@ -37,6 +37,9 @@ use super::*;
 use crate::egui_app::tool_library_dialog::{HOLDERS_PAGE, component_edit, components, holders, stack};
 use crate::state::{ComponentAction, CommandKind, ToolSource};
 
+// #6294: the "Delete from My library" decision prompt.
+mod delete_prompt;
+
 pub(super) const A: &str = "Fly25";
 pub(super) const B: &str = "Fly32";
 pub(super) const INSERT: &str = "insert-cc";
@@ -167,7 +170,7 @@ fn corner(h: &H, name: &str) -> f64 {
 fn user_holder(id: &str, name: &str) -> LibraryComponent {
     let (c, geometry) = holder();
     let component = ToolComponent::new(id, name, c.kind().clone()).expect("user holder");
-    LibraryComponent { component, geometry }
+    LibraryComponent::new(component, geometry)
 }
 
 /// "My library" lists the built-in holders and the user's file; deleting
@@ -190,6 +193,8 @@ fn my_library_lists_built_ins_and_the_user_file() {
     pick(&mut h, "user:holder:Mine");
     let before = done(&h);
     click_window_button(&mut h, components::DELETE_LIB);
+    h.get_by_label("Delete My BT40 holder").click();
+    h.run_steps(3);
     let left = store::load(&lib_file(&dir)).unwrap_or_else(|e| panic!("library file: {e}"));
     assert!(left.is_empty(), "the file no longer holds the component: {left:?}");
     assert!(!shows(&h, "My BT40 holder"), "the list reads the file again");
@@ -204,7 +209,7 @@ fn the_compatible_filter_shows_the_bodies_that_take_an_insert() {
     let dir = lib_dir("compatible");
     let own: Vec<LibraryComponent> = [holder(), fly("fly-25", 12.5), insert("CCMT09T304")]
         .into_iter()
-        .map(|(component, geometry)| LibraryComponent { component, geometry })
+        .map(|(component, geometry)| LibraryComponent::new(component, geometry))
         .collect();
     if let Err(e) = store::save(&lib_file(&dir), &own) {
         panic!("library file: {e}");
@@ -313,7 +318,7 @@ fn a_newer_library_copy_syncs_into_the_document_and_its_tools() {
     assert!(saved.iter().any(|c| c.component.id() == INSERT), "the file holds the insert");
     assert!(shows(&h, "up to date"), "the row is linked to its library copy");
     let (c, g) = insert("CCMT09T308");
-    if let Err(e) = store::put(&lib_file(&dir), LibraryComponent { component: c, geometry: g }) {
+    if let Err(e) = store::put(&lib_file(&dir), LibraryComponent::new(c, g)) {
         panic!("library file: {e}");
     }
     h.state_mut().state.reload_component_library();

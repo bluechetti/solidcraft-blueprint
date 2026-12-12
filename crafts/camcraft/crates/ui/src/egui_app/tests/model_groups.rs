@@ -3,14 +3,20 @@
 //! Provenance: CamCraft's own UI tests over the app's group commands.
 
 use crate::state::{
-    CommandKind, ModelGroupAction, ModelGroupPicker, State, TreeMenuTarget, UiTarget,
+    CommandKind, LayoutRequest, ModelGroupAction, ModelGroupPicker, Panel, State,
+    TreeMenuTarget, UiTarget,
 };
 use camcraft_app::commands::{CreateModelGroup, ImportModel, TagFixture};
 use camcraft_app::geometry::{Mesh, Point3, Triangle};
 use camcraft_app::{model, model_group};
 
+use std::collections::HashMap;
+
+use solidcraft_ui_kit::browser::BrowserState;
+
+use super::super::browser_kit::{self, Act};
 use super::super::browser_tree::{Leaf, browser_rows};
-use super::super::{painted, theme};
+use super::super::tree_rows;
 use super::*;
 
 fn import(state: &mut State, name: &str) {
@@ -48,34 +54,33 @@ fn model_rows(state: &State) -> Vec<(String, usize, Leaf)> {
         .collect()
 }
 
-fn tree_click(label: &str) -> painted::TreeHit {
-    let rows = vec![painted::Row {
+/// One model group row drawn by the kit Browser (#5952); the acts a click on
+/// the accessible node `label` produced.
+fn tree_click(label: &str) -> Vec<Act> {
+    let rows = vec![tree_rows::Row {
         label: "Assembly".into(),
         suffix: String::new(),
-        kind: painted::Kind::ModelGroup(false),
+        kind: tree_rows::Kind::ModelGroup(false),
         icon: None,
-        badge: None,
+        state: None,
         selected: false,
         hidden: false,
         depth: 1,
     }];
+    let leaves = vec![Leaf::ModelGroup("Assembly".into())];
     let mut harness = Harness::builder()
         .with_size(Vec2::new(320.0, 160.0))
         .build_ui_state(
-            move |ui, hit: &mut Option<painted::TreeHit>| {
-                let rect =
-                    egui::Rect::from_min_size(egui::pos2(20.0, 40.0), Vec2::new(260.0, 20.0));
-                let next = painted::tree(ui, rect, &rows, &theme::Tokens::DARK, None);
-                if next.row.is_some() || next.disclosure.is_some() {
-                    *hit = Some(next);
-                }
+            move |ui, (browser, acts): &mut (BrowserState, Vec<Act>)| {
+                let (_, next) = browser_kit::show(ui, browser, &rows, &leaves, &HashMap::new(), None);
+                acts.extend(next);
             },
-            None,
+            (BrowserState::default(), Vec::new()),
         );
-    harness.run();
+    harness.run_steps(3);
     harness.get_by_label(label).click();
-    harness.run();
-    harness.state_mut().take().expect("tree hit")
+    harness.run_steps(3);
+    std::mem::take(&mut harness.state_mut().1)
 }
 
 #[test]
@@ -90,7 +95,8 @@ fn model_rows_put_groups_then_stored_members_then_ungrouped_models() {
         &state.world,
         TagFixture::new(&state.world, "Fixture", None).expect("fixture"),
     );
-    state.model_groups.expanded_model_groups = vec![first.clone(), second.clone()];
+    state.set_model_group_expanded(&first, true);
+    state.set_model_group_expanded(&second, true);
     assert_eq!(
         model_rows(&state),
         vec![
@@ -107,7 +113,7 @@ fn model_rows_put_groups_then_stored_members_then_ungrouped_models() {
         .iter()
         .position(|leaf| leaf == &Leaf::Model("Fixture".into()))
         .expect("fixture row");
-    assert_eq!(rows[fixture].kind, painted::Kind::Fixture);
+    assert_eq!(rows[fixture].kind, tree_rows::Kind::Fixture);
 }
 
 #[test]
@@ -129,11 +135,9 @@ fn group_row_click_targets_only_group_and_disclosure_has_its_own_hit() {
     assert_eq!(model::selected_names(&state.world), vec![key]);
 
     let disclosure = tree_click("Expand model group Assembly");
-    assert_eq!(disclosure.disclosure, Some(0));
-    assert_eq!(disclosure.row, None);
+    assert_eq!(disclosure, vec![Act::Fold(0, true)], "the arrow folds and does not click the row");
     let row = tree_click("Browser: Assembly");
-    assert_eq!(row.row, Some(0));
-    assert_eq!(row.disclosure, None);
+    assert_eq!(row, vec![Act::Click(0)], "the row clicks and does not fold");
 }
 
 #[test]
@@ -153,12 +157,7 @@ fn create_then_rename_are_two_history_steps() {
         state.model_groups.rename_model_group,
         Some(("ModelGroup1".into(), "ModelGroup1".into())),
     );
-    assert!(
-        state
-            .model_groups.expanded_model_groups
-            .iter()
-            .any(|key| key == "ModelGroup1")
-    );
+    assert!(state.model_group_expanded("ModelGroup1"));
     assert!(state.model_groups.select_all_model_group_name);
     assert_eq!(
         model::selected_names(&state.world),
@@ -231,6 +230,8 @@ fn menus_open_ordered_choosers_and_group_delete_keeps_models() {
             .map(|(label, _)| label.as_str())
             .collect::<Vec<_>>(),
         [
+            "Model",
+            "Duplicate model",
             "Fixture",
             "Use as fixture",
             "Delete",
@@ -240,7 +241,7 @@ fn menus_open_ordered_choosers_and_group_delete_keeps_models() {
         ],
     );
     assert!(matches!(
-        &rows[5].1,
+        &rows[7].1,
         Some(CommandKind::ModelGroup(ModelGroupAction::SetMembers {
             key: row_key,
             members,
@@ -326,6 +327,36 @@ fn paste_operation_names_skip_group_and_operation_labels() {
     shell.state.paste_operation();
     shell.state.drain_actions();
     assert!(model::find_by_name(&shell.state.world, "Contour1 Copy 3").is_some());
+}
+
+#[test]
+fn duplicate_model_reopens_a_closed_properties_panel() {
+    let mut harness = shell_harness();
+    harness
+        .state_mut()
+        .dock
+        .apply(LayoutRequest::Toggle(Panel::Properties));
+    harness.run_steps(2);
+    assert!(
+        !harness.state().dock.is_open(&Tab::Properties),
+        "Properties starts closed"
+    );
+
+    harness
+        .state_mut()
+        .state
+        .pending
+        .push_back(CommandKind::DuplicateModel("Block".to_string()));
+    harness.run_steps(3);
+
+    assert!(
+        harness.state().dock.is_open(&Tab::Properties),
+        "duplicating a model opens Properties"
+    );
+    assert!(matches!(
+        harness.state().state.pane_target(),
+        UiTarget::Model(name) if name == "Block (2)"
+    ));
 }
 
 #[test]

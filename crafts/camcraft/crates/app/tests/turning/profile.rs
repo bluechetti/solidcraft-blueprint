@@ -74,15 +74,15 @@ fn cache(world: &World, name: &str) -> Option<camcraft_app::schema::Toolpath> {
 
 /// Revolve a meridian polyline about Z - the turning suites' one
 /// fixture law (the fit's coarseness note, stage A's idiom).
-fn revolve(meridian: &[(f64, f64)]) -> Mesh {
+fn revolve(meridian: &[(f64, f64)], segments: usize) -> Mesh {
     let v = |j: usize, r: f64, z: f64| {
-        let th = TAU * j as f64 / 16.0;
+        let th = TAU * j as f64 / segments as f64;
         Point3::new(r * th.cos(), r * th.sin(), z)
     };
     let mut facets = Vec::new();
     for seg in meridian.windows(2) {
         let ((ra, za), (rb, zb)) = (seg[0], seg[1]);
-        for j in 0..16 {
+        for j in 0..segments {
             let (a1, a2, b1, b2) = (v(j, ra, za), v(j + 1, ra, za), v(j, rb, zb), v(j + 1, rb, zb));
             if ra <= 1e-12 {
                 facets.push(Triangle::new(a1, b2, b1));
@@ -99,7 +99,7 @@ fn revolve(meridian: &[(f64, f64)]) -> Mesh {
 
 /// The stage-A bar: wall r6 to z 2, neck r5 to the top, z -16..16.
 fn bar_mesh() -> Mesh {
-    revolve(&[(0.0, -16.0), (6.0, -16.0), (6.0, 2.0), (5.0, 2.0), (5.0, 16.0), (0.0, 16.0)])
+    revolve(&[(0.0, -16.0), (6.0, -16.0), (6.0, 2.0), (5.0, 2.0), (5.0, 16.0), (0.0, 16.0)], 16)
 }
 
 /// The bar with a deeper shoulder - neck r3.5 - so the rough ladder
@@ -108,7 +108,7 @@ fn bar_mesh() -> Mesh {
 /// under the axis fit's domed-ground gate (the stage-B fixture law,
 /// recorded in RECOMMENDED.md).
 fn flanged_mesh() -> Mesh {
-    revolve(&[(0.0, -16.0), (6.0, -16.0), (6.0, 2.0), (3.5, 2.0), (3.5, 16.0), (0.0, 16.0)])
+    revolve(&[(0.0, -16.0), (6.0, -16.0), (6.0, 2.0), (3.5, 2.0), (3.5, 16.0), (0.0, 16.0)], 16)
 }
 
 fn machine(word: &str) -> Machine {
@@ -198,6 +198,60 @@ fn ride_signature(path: &camcraft_app::cl::Toolpath) -> (usize, bool, f64, f64) 
         }
     }
     (plunges, ascending, r_min, r_max)
+}
+
+#[test]
+fn profile_rough_generates_on_a_cone_with_square_shoulders() {
+    let bolt = revolve(
+        &[
+            (0.0, 0.0),
+            (6.0, 0.0),
+            (15.0, 8.0),
+            (15.0, 20.0),
+            (11.0, 20.0),
+            (11.0, 26.0),
+            (8.0, 26.0),
+            (8.0, 96.0),
+            (6.5, 96.0),
+            (6.5, 100.0),
+            (7.0, 100.0),
+            (7.0, 112.0),
+            (0.0, 112.0),
+        ],
+        180,
+    );
+    let world = new_world();
+    let mut history = History::default();
+    mount(&world, &mut history, "lathe");
+    history.execute(&world, ImportModel::from_mesh("bolt", bolt));
+    let stock = camcraft_app::stock::StockShape::Cylinder {
+        diameter: 32.0,
+        height: 115.0,
+    };
+    history.execute(
+        &world,
+        SetStock::new(&world, stock, Location::default()).expect("stock"),
+    );
+    add_tool(&world, &mut history, "TN-1600-0R8");
+    let params = camcraft_app::operation::seed_params(OpType::ProfileRough as usize);
+    let op = CreateOperation::new(
+        &world,
+        "Rough",
+        "TN-1600-0R8",
+        SrcRef::Entity("bolt".into()),
+        params,
+    );
+    history.execute(&world, op.expect("create Profile Rough"));
+    history.execute(
+        &world,
+        GenerateOperation::new(&world, "Rough").expect("generate Profile Rough"),
+    );
+    let path = cache(&world, "Rough").expect("cached toolpath").path;
+    assert!(
+        path.moves
+            .iter()
+            .any(|m| m.kind == camcraft_app::cl::MoveKind::Feed)
+    );
 }
 
 #[test]

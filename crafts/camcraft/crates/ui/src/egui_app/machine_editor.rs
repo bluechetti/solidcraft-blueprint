@@ -18,9 +18,11 @@
 use egui::{ComboBox, TextEdit, Ui};
 use camcraft_app::machine::{self, AxisDirection, Coolant, Kind, Machine};
 use camcraft_app::units::Unit;
+use solidcraft_ui_kit::Action;
 
 use super::{fields, pages};
 use crate::state::{CommandKind, State};
+use super::layout::{button, checkbox, list_row, text_field};
 
 /// The open window's whole state: the draft and where it was mounted
 /// from. Ephemeral like `tool_shape_editor` - never saved, never undoable;
@@ -48,63 +50,54 @@ pub(crate) fn window(ctx: &egui::Context, state: &mut State) {
     // span both. Re-attached at the end unless Apply or ✖ retires it.
     let Some(mut ed) = state.machine_editor.take() else { return };
     let u = state.units();
-    let mut apply = false;
-    let mut revert = false;
-    let mut open = true;
     let title = if ed.machine.model.trim().is_empty() {
         String::from("Machine")
     } else {
         format!("Machine: {}", ed.machine.model)
     };
-    super::window_chrome::window(ctx, title)
-        .id(egui::Id::unique("machine-editor"))
-        .open(&mut open)
-        .default_size([480.0, 560.0])
-        .show(ctx, |ui| {
+    // The kit window (#5958): the fields scroll in its bounded body; Apply
+    // and Revert stand in its footer. Enter and Escape never touch the
+    // draft; the title row's close drops it.
+    let (closed, answer) = super::kit_window::editor(
+        ctx,
+        egui::Id::unique("machine-editor"),
+        ("settings", &title),
+        940.0,
+        ("Apply", Some("Revert to mounted")),
+        |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label("Model");
-                fields::named(ui.add(TextEdit::singleline(&mut ed.machine.model).desired_width(150.0)), "Machine model");
-                ui.label("Vendor");
-                fields::named(ui.add(TextEdit::singleline(&mut ed.machine.vendor).desired_width(110.0)), "Machine vendor");
+                list_row(ui, "Model");
+                fields::named(text_field(ui, TextEdit::singleline(&mut ed.machine.model).desired_width(150.0)), "Machine model");
+                list_row(ui, "Vendor");
+                fields::named(text_field(ui, TextEdit::singleline(&mut ed.machine.vendor).desired_width(110.0)), "Machine vendor");
             });
-            // The fields scroll; Apply and Revert stay in reach (#535: the
-            // wire section makes the window taller than a short screen).
-            let max_h = (super::window_chrome::room(ctx).height() * 0.7).max(200.0);
-            egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
-                draw_kind(ui, &mut ed.machine);
-                // #535: a wire EDM has no spindle, tool changer or coolant -
-                // its own section (the wire keys, codes and conditions) stands
-                // in their place.
-                // #548: a sinker EDM likewise (`Machine::edm_sane`: no
-                // spindle or coolant) - its keys, orbits, conditions and codes.
-                match machine::kind(Some(&ed.machine)) {
-                    Kind::WireEdm => {
-                        super::machine_edm::section(ui, u, &mut ed.machine);
-                        draw_axes(ui, u, &mut ed.machine);
-                    }
-                    Kind::SinkerEdm => {
-                        super::machine_edm_editor::draw(ui, u, &mut ed.machine);
-                        draw_axes(ui, u, &mut ed.machine);
-                    }
-                    _ => {
-                        draw_spindle(ui, u, &mut ed.machine);
-                        draw_axes(ui, u, &mut ed.machine);
-                        draw_tooling(ui, u, &mut ed.machine);
-                        draw_coolants(ui, &mut ed.machine);
-                    }
+            draw_kind(ui, &mut ed.machine);
+            // #535: a wire EDM has no spindle, tool changer or coolant -
+            // its own section (the wire keys, codes and conditions) stands
+            // in their place.
+            // #548: a sinker EDM likewise (`Machine::edm_sane`: no
+            // spindle or coolant) - its keys, orbits, conditions and codes.
+            match machine::kind(Some(&ed.machine)) {
+                Kind::WireEdm => {
+                    super::machine_edm::section(ui, u, &mut ed.machine);
+                    draw_axes(ui, u, &mut ed.machine);
                 }
-                ui.separator();
-                super::machine_grid::machine_grid(ui, "machine_editor_overview", &ed.machine, u, &[], super::machine_grid::ROW_GAP);
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Apply").clicked() {
-                    apply = true;
+                Kind::SinkerEdm => {
+                    super::machine_edm_editor::draw(ui, u, &mut ed.machine);
+                    draw_axes(ui, u, &mut ed.machine);
                 }
-                if ui.button("Revert to mounted").clicked() {
-                    revert = true;
+                _ => {
+                    draw_spindle(ui, u, &mut ed.machine);
+                    draw_axes(ui, u, &mut ed.machine);
+                    draw_tooling(ui, u, &mut ed.machine);
+                    draw_coolants(ui, &mut ed.machine);
                 }
-            });
-        });
+            }
+            ui.separator();
+            super::machine_table::machine_table(ui, "machine_editor_overview", &ed.machine, u);
+        },
+    );
+    let (apply, revert, open) = (answer == Action::Ok, answer == Action::Apply, !closed);
     if apply {
         state.pending.push_back(CommandKind::EditMachineApply {
             path: ed.path.clone(),
@@ -162,26 +155,26 @@ fn draw_kind(ui: &mut Ui, m: &mut Machine) {
     if idx == 0 && m.kind.is_some() {
         m.kind = None;
     }
-    ui.label("auto follows the axes below: X/Y/Z is a mill, X/Z is a lathe, Y plus a rotary is a mill-turn; a plasma table must say plasma");
+    list_row(ui, "auto follows the axes below: X/Y/Z is a mill, X/Z is a lathe, Y plus a rotary is a mill-turn; a plasma table must say plasma");
 }
 
 fn draw_spindle(ui: &mut Ui, u: Unit, m: &mut Machine) {
     pages::field(ui, "Spindle (rpm)");
     ui.horizontal(|ui| {
-        ui.label("min");
+        list_row(ui, "min");
         opt(ui, "Spindle min rpm", fields::num_plain_named, &mut m.spindle_min);
-        ui.label("max");
+        list_row(ui, "max");
         opt(ui, "Spindle max rpm", fields::num_plain_named, &mut m.spindle_max);
     });
     ui.horizontal(|ui| {
-        ui.label("motor power");
-        ui.label("kW");
+        list_row(ui, "motor power");
+        list_row(ui, "kW");
         opt(ui, "Spindle motor power (kW)", fields::num_plain_named, &mut m.spindle_power);
-        ui.label("· body");
+        list_row(ui, "· body");
         opt(ui, "Spindle body diameter", |ui, v, n| fields::num_named(ui, u, v, n), &mut m.spindle_d);
-        ui.label("mm");
+        list_row(ui, "mm");
         opt(ui, "Spindle body length above holder", |ui, v, n| fields::num_named(ui, u, v, n), &mut m.spindle_len);
-        ui.label("mm above holder");
+        list_row(ui, "mm above holder");
     });
 }
 
@@ -191,34 +184,34 @@ fn draw_axes(ui: &mut Ui, u: Unit, m: &mut Machine) {
     for i in 0..m.axes.len() {
         let a = &mut m.axes[i];
         ui.horizontal(|ui| {
-            fields::named(ui.add(TextEdit::singleline(&mut a.name).desired_width(16.0).char_limit(2)), &format!("Axis {} name", i + 1));
+            fields::named(text_field(ui, TextEdit::singleline(&mut a.name).desired_width(16.0).char_limit(2)), &format!("Axis {} name", i + 1));
             let ax = {
                 let t = a.name.trim();
                 if t.is_empty() { format!("#{}", i + 1) } else { t.to_owned() }
             };
             if a.rotary {
-                ui.label("rotary");
+                list_row(ui, "rotary");
             }
-            ui.label("rapid");
+            list_row(ui, "rapid");
             opt(ui, &format!("Axis {ax} rapid"), |ui, v, n| fields::num_feed_named(ui, u, v, n), &mut a.rapid);
-            ui.label("feed");
+            list_row(ui, "feed");
             opt(ui, &format!("Axis {ax} feed"), |ui, v, n| fields::num_feed_named(ui, u, v, n), &mut a.feed);
-            ui.label("travel");
+            list_row(ui, "travel");
             let mut stated = a.travel.is_some();
-            if fields::named(ui.checkbox(&mut stated, ""), &format!("Axis {ax} travel stated")).changed() {
+            if fields::named(checkbox(ui, &mut stated, ""), &format!("Axis {ax} travel stated")).changed() {
                 a.travel = if stated { Some((0.0, 1.0)) } else { None };
             }
             if let Some((lo, hi)) = &mut a.travel {
                 fields::num_named(ui, u, lo, &format!("Axis {ax} travel min"));
-                ui.label("..");
+                list_row(ui, "..");
                 fields::num_named(ui, u, hi, &format!("Axis {ax} travel max"));
             }
-            ui.label("res");
+            list_row(ui, "res");
             opt(ui, &format!("Axis {ax} resolution"), |ui, v, n| fields::num_named(ui, u, v, n), &mut a.resolution);
             if !a.rotary {
                 draw_direction(ui, i, a);
             }
-            if ui.button("✖").clicked() {
+            if button(ui, "✖").clicked() {
                 remove = Some(i);
             }
         });
@@ -226,7 +219,7 @@ fn draw_axes(ui: &mut Ui, u: Unit, m: &mut Machine) {
     if let Some(i) = remove {
         m.axes.remove(i);
     }
-    if ui.button("add axis").clicked() {
+    if button(ui, "add axis").clicked() {
         m.axes.push(machine::AxisLimits {
             name: "U".to_owned(),
             ..Default::default()
@@ -241,7 +234,7 @@ fn draw_axes(ui: &mut Ui, u: Unit, m: &mut Machine) {
 /// A draft edit like every field - Apply's command is the undo step.
 fn draw_direction(ui: &mut Ui, i: usize, a: &mut machine::AxisLimits) {
     let (std_word, inv_word) = direction_words(&a.name);
-    ui.label(format!("{}+ moves", a.name.trim()));
+    list_row(ui, format!("{}+ moves", a.name.trim()));
     let shown = if a.direction.is_standard() { std_word } else { inv_word };
     let cb = ComboBox::from_id_salt(("axis-direction", i))
         .selected_text(shown)
@@ -258,7 +251,7 @@ fn draw_direction(ui: &mut Ui, i: usize, a: &mut machine::AxisLimits) {
         } else {
             "(posting refused for this axis)"
         };
-        ui.label(note);
+        list_row(ui, note);
     }
 }
 
@@ -275,15 +268,15 @@ fn direction_words(name: &str) -> (&'static str, &'static str) {
 fn draw_tooling(ui: &mut Ui, u: Unit, m: &mut Machine) {
     pages::field(ui, "Tooling");
     ui.horizontal(|ui| {
-        ui.label("max tool length");
+        list_row(ui, "max tool length");
         opt(ui, "Max tool length", |ui, v, n| fields::num_named(ui, u, v, n), &mut m.max_tool_length);
-        ui.label("· max diameter");
+        list_row(ui, "· max diameter");
         opt(ui, "Max tool diameter", |ui, v, n| fields::num_named(ui, u, v, n), &mut m.max_tool_diameter);
     });
     ui.horizontal(|ui| {
-        ui.label("changer");
+        list_row(ui, "changer");
         let mut stated = m.tool_count.is_some();
-        if fields::named(ui.checkbox(&mut stated, ""), "Tool changer slots stated").changed() {
+        if fields::named(checkbox(ui, &mut stated, ""), "Tool changer slots stated").changed() {
             m.tool_count = if stated { Some(1) } else { None };
         }
         if let Some(n) = &mut m.tool_count {
@@ -291,7 +284,7 @@ fn draw_tooling(ui: &mut Ui, u: Unit, m: &mut Machine) {
             let field = fields::numeric::Field { suffix: " slots", ..fields::numeric::Field::new(1.0) };
             fields::named(fields::numeric::add(ui, n, 0..=usize::MAX, field), "Tool changer slots");
         } else {
-            ui.label("unstated");
+            list_row(ui, "unstated");
         }
     });
 }
@@ -302,12 +295,12 @@ fn draw_coolants(ui: &mut Ui, m: &mut Machine) {
     for (i, c) in m.coolants.iter_mut().enumerate() {
         ui.horizontal(|ui| {
             coolant_name(ui, i, &mut c.name);
-            ui.label("M-code");
-            fields::named(ui.add(TextEdit::singleline(&mut c.m_code).desired_width(50.0)), &format!("Coolant {} M-code", i + 1));
+            list_row(ui, "M-code");
+            fields::named(text_field(ui, TextEdit::singleline(&mut c.m_code).desired_width(50.0)), &format!("Coolant {} M-code", i + 1));
             if c.m_code.is_empty() {
-                ui.label("(named only - posts nothing)");
+                list_row(ui, "(named only - posts nothing)");
             }
-            if ui.button("✖").clicked() {
+            if button(ui, "✖").clicked() {
                 remove = Some(i);
             }
         });
@@ -315,8 +308,7 @@ fn draw_coolants(ui: &mut Ui, m: &mut Machine) {
     if let Some(i) = remove {
         m.coolants.remove(i);
     }
-    if ui
-        .button("add coolant")
+    if button(ui, "add coolant")
         .clicked()
     {
         m.coolants.push(Coolant {
@@ -347,7 +339,7 @@ fn coolant_name(ui: &mut Ui, i: usize, name: &mut String) {
         });
     fields::named(cb.response, &format!("Coolant {} kind", i + 1));
     if !known {
-        fields::named(ui.add(TextEdit::singleline(name).desired_width(90.0).hint_text("name")), &format!("Coolant {} custom name", i + 1));
+        fields::named(text_field(ui, TextEdit::singleline(name).desired_width(90.0).hint_text("name")), &format!("Coolant {} custom name", i + 1));
     }
 }
 
@@ -357,13 +349,27 @@ fn coolant_name(ui: &mut Ui, i: usize, name: &mut String) {
 /// `name` names the value field; the checkbox is "`name` stated" (#1119).
 fn opt(ui: &mut Ui, name: &str, show: impl FnOnce(&mut Ui, &mut f64, &str), v: &mut Option<f64>) {
     let mut stated = v.is_some();
-    if fields::named(ui.checkbox(&mut stated, ""), &format!("{name} stated")).changed() {
+    if fields::named(checkbox(ui, &mut stated, ""), &format!("{name} stated")).changed() {
         *v = if stated { Some(1.0) } else { None };
     }
     match v {
         Some(x) => show(ui, x, name),
         None => {
-            ui.label("unstated");
+            list_row(ui, "unstated");
         }
+    }
+}
+
+/// A harness frame that draws only this window: it installs the theme
+/// (the kit window needs its fonts) on the first frame, then draws.
+#[cfg(test)]
+pub(crate) fn test_frame() -> impl FnMut(&mut Ui, &mut State) {
+    let mut themed = false;
+    move |ui, st| {
+        if !themed {
+            super::theme::apply(ui.ctx());
+            themed = true;
+        }
+        window(ui.ctx(), st);
     }
 }

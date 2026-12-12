@@ -3,6 +3,7 @@
 //! no clear air side is refused by name.
 
 use super::*;
+use super::super::contour_chain::contour_along_chain;
 use crate::cl::MoveKind;
 use crate::geo2d::Loop;
 use crate::machining2d::{Lead, Side};
@@ -30,6 +31,7 @@ fn params() -> ContourParams {
         blend_turns: false, blend_radius: None,
         links: crate::links::Links::PLANAR,
         picks: crate::path_picks::PathPicks::default(),
+        stock_footprint: None,
     }
 }
 

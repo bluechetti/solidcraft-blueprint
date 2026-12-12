@@ -1,7 +1,7 @@
 //! Viewport construction and target lifecycle.
 //! Provenance: our existing wgpu resource setup, from the wgpu documentation.
 
-use super::{View3D, UNIFORM_SIZE, line_px, pipes, shader::SHADER, wide};
+use super::{View3D, UNIFORM_SIZE, arrow, line_px, pipes, shader::SHADER, wide};
 use egui_wgpu::wgpu;
 
 impl View3D {
@@ -13,7 +13,9 @@ impl View3D {
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewport3d"),
-            source: wgpu::ShaderSource::Wgsl(format!("{SHADER}{}{}", wide::WIDE_SHADER, crate::shade_pass::WGSL).into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{SHADER}{}{}{}", wide::WIDE_SHADER, arrow::arrow_shader(), crate::shade_pass::WGSL).into(),
+            ),
         });
 
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -67,6 +69,8 @@ impl View3D {
         let index_buf = dummy("viewport3d-ibuf", wgpu::BufferUsages::INDEX);
         let edge_buf = dummy("viewport3d-ebuf", wgpu::BufferUsages::INDEX);
         let overlay_buf = dummy("viewport3d-obuf", wgpu::BufferUsages::VERTEX);
+        let arrow_buf = dummy("viewport3d-abuf", wgpu::BufferUsages::VERTEX);
+        let mark_buf = dummy("viewport3d-mbuf", wgpu::BufferUsages::VERTEX);
 
         let targets = pipes::make_targets(device, format, width, height, 1);
         // #2834 + #2958: the shade pipelines draw in this pass, so they take
@@ -94,6 +98,10 @@ impl View3D {
             model_edge_count: 0,
             overlay_buf,
             overlay_count: 0,
+            arrow_buf,
+            arrow_count: 0,
+            mark_buf,
+            mark_count: 0,
             shade,
             _msaa_tex: targets.msaa,
             msaa_view: targets.msaa_view,

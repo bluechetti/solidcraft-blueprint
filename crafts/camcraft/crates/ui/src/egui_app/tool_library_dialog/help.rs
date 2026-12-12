@@ -61,6 +61,12 @@ pub(crate) fn users(state: &State, name: &str) -> Users {
                     u.generated += 1;
                     u.stale += 1;
                 }
+                // #4480: a failed op with an old path counts as a stale one.
+                OpStatus::Failed if model::toolpath_nonempty(&state.world, &e) => {
+                    u.generated += 1;
+                    u.stale += 1;
+                }
+                OpStatus::Failed => {}
             }
         }
         *k = Some((name.to_owned(), state.doc_version, u));

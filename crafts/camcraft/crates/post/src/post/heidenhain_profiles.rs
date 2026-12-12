@@ -56,6 +56,30 @@ pub enum Dwell {
     Unknown,
 }
 
+/// The name text of cycle 247 in its Klartext `CYCL DEF` line (#4095
+/// step 3b). The cycle and its Q339 stay the same; the text changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Name247 {
+    /// `247 DATUM SETTING`.
+    DatumSetting,
+    /// `247 PRESETTING`.
+    Presetting,
+    Unknown,
+}
+
+/// The name text of the tapping cycles 206 and 207 in their Klartext
+/// `CYCL DEF` lines (#4095 step 3b). The Q lists stay the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TapNames {
+    /// `206 TAPPING NEW` and `207 RIGID TAPPING NEW`.
+    New,
+    /// `206 TAPPING` and `207 RIGID TAPPING`.
+    Short,
+    Unknown,
+}
+
 /// The finish/rough word of the tolerance cycle (#4226): ISO `G62 .. P01`,
 /// Klartext `CYCL DEF 32.2 HSC-MODE`. Sources are in
 /// `docs/decisions/4226-g62-smoothing.md`.
@@ -93,6 +117,14 @@ pub struct Flags {
     pub cycle247: Cycle247,
     /// The Klartext dwell form.
     pub dwell: Dwell,
+    /// Cycle 9 DWELL TIME is documented (also where `dwell` names the
+    /// newer `FUNCTION DWELL`, #4095 step 3b).
+    pub cycle9: Tri,
+    /// The name text of cycle 247 (#4095 step 3b).
+    #[serde(rename = "cycle247Name")]
+    pub cycle247_name: Name247,
+    /// The name text of cycles 206 and 207 (#4095 step 3b).
+    pub tap_names: TapNames,
     /// The finish/rough word of cycle 32 / G62 (#4226).
     pub g62_mode: HscMode,
     /// The largest tolerance T of cycle 32 / G62 in µm, on the 1 µm grid
@@ -149,10 +181,13 @@ const TNC310: Flags = Flags {
     drill_c200: Base,
     cycle247: Cycle247::None,
     dwell: Dwell::Unknown,
+    cycle9: Unknown,
+    cycle247_name: Name247::Unknown,
+    tap_names: TapNames::Unknown,
     g62_mode: HscMode::No,
     g62_t_max_um: T_NONE,
 };
-const TNC410: Flags = Flags { language_iso: Yes, m136_m137: No, dwell: Dwell::Cycle9, ..TNC310 };
+const TNC410: Flags = Flags { language_iso: Yes, m136_m137: No, dwell: Dwell::Cycle9, cycle9: Yes, ..TNC310 };
 const TNC426A: Flags = Flags {
     language_iso: Unknown,
     decimals: 4,
@@ -163,10 +198,13 @@ const TNC426A: Flags = Flags {
     drill_c200: Base,
     cycle247: Cycle247::Unknown,
     dwell: Dwell::Unknown,
+    cycle9: Unknown,
+    cycle247_name: Name247::Unknown,
+    tap_names: TapNames::Unknown,
     g62_mode: HscMode::No,
     g62_t_max_um: T_NONE,
 };
-const TNC426_472: Flags = Flags { language_iso: Yes, dwell: Dwell::Cycle9, g62_t_max_um: T_10, ..TNC426A };
+const TNC426_472: Flags = Flags { language_iso: Yes, dwell: Dwell::Cycle9, cycle9: Yes, g62_t_max_um: T_10, ..TNC426A };
 const TNC426_474: Flags = Flags { drill_c200: Q211, ..TNC426_472 };
 const TNC426_476: Flags = Flags { m140: Yes, cycle247: Cycle247::Datum, ..TNC426_474 };
 const ITNC_420: Flags = Flags {
@@ -179,10 +217,25 @@ const ITNC_420: Flags = Flags {
     drill_c200: Q211,
     cycle247: Cycle247::Datum,
     dwell: Dwell::Cycle9,
-    g62_mode: HscMode::Yes,
+    cycle9: Yes,
+    cycle247_name: Name247::Unknown,
+    tap_names: TapNames::Unknown,
+    g62_mode: HscMode::Option2,
     g62_t_max_um: T_10,
 };
-const ITNC_422: Flags = Flags { cycle247: Cycle247::PresetTable, ..ITNC_420 };
+/// #4095 step 3a: on 340 422 the finish/rough and rotary-axis parameters of
+/// cycle 32 belong to software option 2 (User's Manual 375 738-24, printed
+/// p6 and p451), the same as on 34049x-01 (533 190-20, printed p449).
+/// #4095 step 3b: each iTNC 530 release from 340 422 names the cycles
+/// `247 DATUM SETTING`, `206 TAPPING NEW` and `207 RIGID TAPPING NEW`
+/// (533 190-22 printed p352, p354, p492; 670388-24 for 60642x-04).
+const ITNC_422: Flags = Flags {
+    cycle247: Cycle247::PresetTable,
+    cycle247_name: Name247::DatumSetting,
+    tap_names: TapNames::New,
+    g62_mode: HscMode::Option2,
+    ..ITNC_420
+};
 const ITNC_49X: Flags = Flags { g62_mode: HscMode::Option2, ..ITNC_422 };
 const ITNC_49X_05: Flags = Flags { g62_t_max_um: T_WIDE, ..ITNC_49X };
 const ITNC_604: Flags = Flags { drill_c200: Q395, ..ITNC_49X_05 };
@@ -196,6 +249,9 @@ const TNC320_EARLY: Flags = Flags {
     drill_c200: Q211,
     cycle247: Cycle247::Unknown,
     dwell: Dwell::Cycle9,
+    cycle9: Yes,
+    cycle247_name: Name247::Unknown,
+    tap_names: TapNames::Unknown,
     g62_mode: HscMode::No,
     g62_t_max_um: T_NONE,
 };
@@ -203,21 +259,43 @@ const TNC320_03: Flags =
     Flags { cycle247: Cycle247::PresetTable, g62_mode: HscMode::Yes, g62_t_max_um: T_10, ..TNC320_EARLY };
 const TNC320_04: Flags = Flags { language_iso: Yes, g62_t_max_um: T_WIDE, ..TNC320_03 };
 const TNC320_77_OLD: Flags = Flags { drill_c200: Q395, ..TNC320_04 };
-const TNC320_77_04: Flags = Flags { dwell: Dwell::FunctionDwell, ..TNC320_77_OLD };
+/// #4095 step 3b: cycle 9 is checked for the TNC 640 only; where a newer
+/// TNC 320/620 release names FUNCTION DWELL, `cycle9` stays unknown.
+const TNC320_77_04: Flags = Flags { dwell: Dwell::FunctionDwell, cycle9: Unknown, ..TNC320_77_OLD };
 const TNC320_77: Flags = Flags { g62_t_max_um: T_10, ..TNC320_77_04 };
 const TNC620_EARLY: Flags =
     Flags { cycle247: Cycle247::PresetTable, g62_mode: HscMode::Yes, g62_t_max_um: T_10, ..TNC320_EARLY };
 const TNC620_MID: Flags = Flags { language_iso: Yes, g62_t_max_um: T_WIDE, ..TNC620_EARLY };
 const TNC620_817_OLD: Flags = Flags { drill_c200: Q395, ..TNC620_MID };
-const TNC620_817_04: Flags = Flags { dwell: Dwell::FunctionDwell, ..TNC620_817_OLD };
+const TNC620_817_04: Flags = Flags { dwell: Dwell::FunctionDwell, cycle9: Unknown, ..TNC620_817_OLD };
 const TNC620_817: Flags = Flags { g62_t_max_um: T_10, ..TNC620_817_04 };
-const TNC640_01: Flags = TNC620_MID;
+/// #4095 step 3b: the TNC 640 has M136/M137 and cycle 9 in each release;
+/// cycle 247 is `PRESETTING` from 34059x-08. Cycles 206/207 are `.. NEW` up
+/// to -08 and short from -11; the -09 and -10 manuals print both forms, so
+/// there the name is unknown. Sources: `docs/decisions/4095-tnc640.md`.
+const TNC640_01: Flags = Flags {
+    m136_m137: Yes,
+    cycle9: Yes,
+    cycle247_name: Name247::DatumSetting,
+    tap_names: TapNames::New,
+    ..TNC620_MID
+};
 const TNC640_02: Flags = Flags { tool_name_max: 32, ..TNC640_01 };
 const TNC640_B: Flags = Flags { drill_c200: Q395, ..TNC640_02 };
 const TNC640_C07: Flags = Flags { dwell: Dwell::FunctionDwell, ..TNC640_B };
-const TNC640_C: Flags = Flags { g62_t_max_um: T_10, ..TNC640_C07 };
-const TNC7_16: Flags = Flags { language_iso: No, ..TNC640_C };
-const TNC7: Flags = Flags { language_iso: Yes, ..TNC640_C };
+const TNC640_C08: Flags = Flags { g62_t_max_um: T_10, cycle247_name: Name247::Presetting, ..TNC640_C07 };
+const TNC640_C09: Flags = Flags { tap_names: TapNames::Unknown, ..TNC640_C08 };
+const TNC640_C: Flags = Flags { tap_names: TapNames::Short, ..TNC640_C08 };
+/// The TNC7 is not checked for these facts (its own slice of #4095).
+const TNC7_16: Flags = Flags {
+    language_iso: No,
+    m136_m137: Unknown,
+    cycle9: Unknown,
+    cycle247_name: Name247::Unknown,
+    tap_names: TapNames::Unknown,
+    ..TNC640_C
+};
+const TNC7: Flags = Flags { language_iso: Yes, ..TNC7_16 };
 
 const TNC426: &[&str] = &["TNC 426", "TNC 430"];
 const ITNC: &[&str] = &["iTNC 530"];
@@ -259,8 +337,10 @@ pub(super) const ROWS: &[Row] = &[
     row("tnc640-a", &["TNC 640"], fam(34059, 0, 5), Rels::List(&[2]), TNC640_02),
     row("tnc640-b", &["TNC 640"], fam(34059, 0, 5), Rels::Range(4, 6), TNC640_B),
     row("tnc640-c", &["TNC 640"], fam(34059, 0, 5), Rels::List(&[7]), TNC640_C07),
-    row("tnc640-c", &["TNC 640"], fam(34059, 0, 5), Rels::Range(8, 9), TNC640_C),
-    row("tnc640-d", &["TNC 640"], fam(34059, 0, 5), Rels::List(&[10, 11, 16, 17, 18]), TNC640_C),
+    row("tnc640-c", &["TNC 640"], fam(34059, 0, 5), Rels::List(&[8]), TNC640_C08),
+    row("tnc640-c", &["TNC 640"], fam(34059, 0, 5), Rels::List(&[9]), TNC640_C09),
+    row("tnc640-d", &["TNC 640"], fam(34059, 0, 5), Rels::List(&[10]), TNC640_C09),
+    row("tnc640-d", &["TNC 640"], fam(34059, 0, 5), Rels::List(&[11, 16, 17, 18]), TNC640_C),
     row("tnc7", &["TNC7", "TNC7 basic"], fam(81762, 0, 5), Rels::List(&[16]), TNC7_16),
     row("tnc7", &["TNC7", "TNC7 basic"], fam(81762, 0, 5), Rels::Range(17, 20), TNC7),
 ];

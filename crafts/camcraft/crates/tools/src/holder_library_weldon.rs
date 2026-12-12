@@ -35,6 +35,7 @@ pub enum PickerRow {
     Entry(HolderEntry),
     Weldon { taper: Taper, bores: Vec<f64> },
     Shrink { taper: Taper, bores: Vec<f64> },
+    Hydraulic { taper: Taper, bores: Vec<f64> },
 }
 
 impl PickerRow {
@@ -46,6 +47,7 @@ impl PickerRow {
             Self::Entry(e) => e.name(),
             Self::Weldon { taper, .. } => weldon_name(taper),
             Self::Shrink { taper, .. } => shrink_name(taper),
+            Self::Hydraulic { taper, .. } => hydraulic_name(taper),
         }
     }
 }
@@ -62,12 +64,20 @@ pub fn shrink_name(taper: &Taper) -> String {
     format!("{} Shrink", taper.name)
 }
 
-/// The two grouped kinds: Weldon side lock and shrink fit, each a
-/// fixed bore for one shank.
+/// The grouped hydraulic expansion pick's name for `taper`:
+/// "HSK-A63 Hydraulic".
+#[must_use]
+pub fn hydraulic_name(taper: &Taper) -> String {
+    format!("{} Hydraulic", taper.name)
+}
+
+/// The three grouped kinds: Weldon side lock, shrink fit and hydraulic
+/// expansion, each a fixed bore for one shank.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Weldon,
     Shrink,
+    Hydraulic,
 }
 
 impl Kind {
@@ -75,13 +85,16 @@ impl Kind {
         match self {
             Self::Weldon => "Weldon",
             Self::Shrink => "Shrink",
+            Self::Hydraulic => "Hydraulic",
         }
     }
 
     /// The entry's bore when it is of this kind.
     fn bore(self, c: Clamp) -> Option<f64> {
         match (self, c) {
-            (Self::Weldon, Clamp::Weldon { bore, .. }) | (Self::Shrink, Clamp::Shrink { bore, .. }) => Some(bore),
+            (Self::Weldon, Clamp::Weldon { bore, .. })
+            | (Self::Shrink, Clamp::Shrink { bore, .. })
+            | (Self::Hydraulic, Clamp::Hydraulic { bore, .. }) => Some(bore),
             _ => None,
         }
     }
@@ -94,23 +107,26 @@ impl Kind {
 pub fn picker_rows() -> Vec<PickerRow> {
     let mut rows: Vec<PickerRow> = Vec::new();
     for e in library() {
-        let grouped = [Kind::Weldon, Kind::Shrink].into_iter().find_map(|k| k.bore(e.clamp).map(|b| (k, b)));
+        let grouped = [Kind::Weldon, Kind::Shrink, Kind::Hydraulic].into_iter().find_map(|k| k.bore(e.clamp).map(|b| (k, b)));
         let (Some(t), Some((kind, bore))) = (e.taper, grouped) else {
             rows.push(PickerRow::Entry(e));
             continue;
         };
         let at = rows.iter().position(|r| match (kind, r) {
-            (Kind::Weldon, PickerRow::Weldon { taper, .. }) | (Kind::Shrink, PickerRow::Shrink { taper, .. }) => {
-                taper.name == t.name
-            }
+            (Kind::Weldon, PickerRow::Weldon { taper, .. })
+            | (Kind::Shrink, PickerRow::Shrink { taper, .. })
+            | (Kind::Hydraulic, PickerRow::Hydraulic { taper, .. }) => taper.name == t.name,
             _ => false,
         });
         match (at.and_then(|i| rows.get_mut(i)), kind) {
-            (Some(PickerRow::Weldon { bores, .. } | PickerRow::Shrink { bores, .. }), _) => bores.push(bore),
+            (Some(PickerRow::Weldon { bores, .. } | PickerRow::Shrink { bores, .. } | PickerRow::Hydraulic { bores, .. }), _) => {
+                bores.push(bore);
+            }
             // `position` only finds a grouped row.
             (Some(PickerRow::Entry(_)), _) => {}
             (None, Kind::Weldon) => rows.push(PickerRow::Weldon { taper: t, bores: vec![bore] }),
             (None, Kind::Shrink) => rows.push(PickerRow::Shrink { taper: t, bores: vec![bore] }),
+            (None, Kind::Hydraulic) => rows.push(PickerRow::Hydraulic { taper: t, bores: vec![bore] }),
         }
     }
     rows
@@ -127,6 +143,12 @@ pub fn weldon_for(taper: &str, shank_d: f64) -> Result<HolderEntry, LibraryError
 /// `shank_d`, refused by name as [`weldon_for`] refuses.
 pub fn shrink_for(taper: &str, shank_d: f64) -> Result<HolderEntry, LibraryError> {
     bore_for(taper, shank_d, Kind::Shrink)
+}
+
+/// The `taper`'s hydraulic entry whose bore takes a shank of
+/// `shank_d`, refused by name as [`weldon_for`] refuses.
+pub fn hydraulic_for(taper: &str, shank_d: f64) -> Result<HolderEntry, LibraryError> {
+    bore_for(taper, shank_d, Kind::Hydraulic)
 }
 
 fn bore_for(taper: &str, shank_d: f64, kind: Kind) -> Result<HolderEntry, LibraryError> {
@@ -154,6 +176,7 @@ pub fn resolve(name: &str, shank_d: f64) -> Result<HolderEntry, LibraryError> {
     match words.as_slice() {
         [taper, w] if w.eq_ignore_ascii_case("weldon") => weldon_for(taper, shank_d),
         [taper, w] if w.eq_ignore_ascii_case("shrink") => shrink_for(taper, shank_d),
+        [taper, w] if w.eq_ignore_ascii_case("hydraulic") => hydraulic_for(taper, shank_d),
         _ => find(name),
     }
 }

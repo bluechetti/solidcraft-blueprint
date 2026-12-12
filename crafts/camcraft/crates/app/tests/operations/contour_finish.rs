@@ -49,7 +49,7 @@ fn block_with_hole() -> Mesh {
     Mesh::from_facets(f)
 }
 
-fn world() -> (World, History) {
+pub(super) fn world() -> (World, History) {
     let world = new_world();
     let mut h = History::default();
     h.execute(&world, ImportModel::from_mesh("part", block_with_hole()));
@@ -61,7 +61,7 @@ fn world() -> (World, History) {
 }
 
 /// The hole's floor face: its ring is the hole's wall.
-fn hole(world: &World) -> SrcRef {
+pub(super) fn hole(world: &World) -> SrcRef {
     let e = model::find_by_name(world, "part").expect("model");
     let f = model::features_of(world, &e).expect("features");
     let face = f
@@ -77,8 +77,9 @@ fn hole(world: &World) -> SrcRef {
     SrcRef::Selection(vec![GeoSel { entity: "part".into(), feature: FeatureSel::Face(face.id) }])
 }
 
-fn contour(finish: Option<ContourFinish>, finish_feed: Option<f64>, tab_count: u32) -> OpParams {
+pub(super) fn contour(finish: Option<ContourFinish>, finish_feed: Option<f64>, tab_count: u32) -> OpParams {
     OpParams::Contour {
+        floor_stock: 0.0,
         stock_to_leave: 0.0,
         clearance_z: Height::fixed(40.0),
         retract_z: Height::fixed(25.0),
@@ -107,7 +108,7 @@ fn contour(finish: Option<ContourFinish>, finish_feed: Option<f64>, tab_count: u
     }
 }
 
-fn op(src: SrcRef, params: OpParams) -> Operation {
+pub(super) fn op(src: SrcRef, params: OpParams) -> Operation {
     Operation {
         tool: TOOL.into(),
         src,
@@ -199,12 +200,7 @@ fn forms_outside_this_slice_are_refused_by_name() {
     let f = Some(ContourFinish::DEFAULT);
     let err = generate(&world, hole(&world), contour(f, None, 2)).expect_err("tabs");
     assert!(err.contains("finish sequence") && err.contains("tabs"), "{err}");
-    let mut whole = contour(f, None, 0);
-    if let OpParams::Contour { side, .. } = &mut whole {
-        *side = Side::Auto;
-    }
-    let err = generate(&world, SrcRef::Entity("part".into()), whole).expect_err("whole model");
-    assert!(err.contains("finish sequence") && err.contains("whole-model source"), "{err}");
+    // #4308: a whole-model source takes the bands (contour_finish/whole_model.rs).
     // A rough band that the bore cannot hold refuses the operation.
     let f = ContourFinish { allowance: 6.0, passes: 1, spring_passes: 0 };
     let err = generate(&world, hole(&world), contour(Some(f), None, 0)).expect_err("rough band collapses");
@@ -247,3 +243,5 @@ fn the_command_door_refuses_bad_values_and_the_digest_moves() {
 mod review_pins;
 #[path = "contour_finish/open_runs.rs"]
 mod open_runs;
+#[path = "contour_finish/whole_model.rs"]
+mod whole_model;

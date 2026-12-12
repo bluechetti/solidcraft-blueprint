@@ -2,17 +2,20 @@
 //! #4586): where the cut starts on the kerf ring - a start pick, an
 //! outside corner, the point nearest the plate edge, or the middle of
 //! the longest edge - and the lead-in, the ride and the lead-out laid
-//! from it, with the programmed contour under G41/G42.
+//! from it, with the programmed contour under G41/G42, and the corner
+//! loops and the overcut of the contour (#4584).
 //!
 //! Provenance: moved out of `plasma::emit` (the leads and the G41/G42
 //! entry rule, see the module head of `super`); the lead styles, the
 //! corner start and the edge start are `crate::sheet::lead` and
-//! `crate::sheet::start` (#4586). Our own code.
+//! `crate::sheet::start` (#4586); the corner loops and the overcut are
+//! `crate::sheet::corner` (#4584). Our own code.
 
 use crate::cl::{CompSide, ContourRole};
 use crate::geo2d::{Point2, Region};
 use crate::machining2d::GenError;
 use crate::path_picks::PickRole;
+use crate::sheet::corner::{self, overcut_tail, ride_looped_spans, Detour};
 use crate::sheet::lead::{cross, lead, ride, LeadAsk, Piece, LEAD_TRIES};
 use crate::sheet::lead_plan::ContourLeads;
 use crate::sheet::nest::Contour;
@@ -40,6 +43,7 @@ pub(super) struct Seat<'a> {
     pub ask: Ask,
     pub ground: Ground<'a>,
     pub label: &'a str,
+    pub reverse: bool,
 }
 
 /// A seated cut: the pierce, the lit pieces (the lead-in, the ride, the
@@ -51,15 +55,34 @@ pub(super) struct Seated {
     pub comp: Option<(CompSide, Vec<Piece>)>,
     pub n_in: usize,
     pub n_out: usize,
+    /// The corner loops of the ride (#4584), from the start of the ride.
+    pub detours: Vec<Detour>,
 }
 
 fn invalid(why: String) -> GenError {
     Voice::PLASMA.invalid(why)
 }
 
+/// Why a seat gives no cut: no room for a lead there - another start
+/// can still have room - or a law of the contour's finish (#4584: the
+/// overcut, the corner loops, an exit inside the overcut), which a
+/// corner start never steps round in silence.
+enum Miss {
+    Room(GenError),
+    Law(GenError),
+}
+
+impl From<Miss> for GenError {
+    fn from(m: Miss) -> Self {
+        match m {
+            Miss::Room(e) | Miss::Law(e) => e,
+        }
+    }
+}
+
 impl Seat<'_> {
-    fn ccw(&self) -> bool {
-        (self.c.role == ContourRole::Inner) != self.p.reversed
+    pub(super) fn ccw(&self) -> bool {
+        ((self.c.role == ContourRole::Inner) != self.p.reversed) ^ self.reverse
     }
 
     /// Choose the start and lay the cut. A pick is never moved. A corner
@@ -79,13 +102,19 @@ impl Seat<'_> {
             let seats = corner_seats(self.c, self.ring, self.p.kerf * 0.5, self.ccw());
             for (seg, s) in &seats {
                 let mut own = Vec::new();
-                if let Ok(done) = self.at(*seg, *s, None, &mut own) {
-                    notes.extend(own);
-                    notes.push(format!(
-                        "plasma: {label} starts at its outside corner near X{:.3} Y{:.3} - the pierce mark stands in the scrap beside the corner",
-                        s.x, s.y
-                    ));
-                    return Ok(done);
+                match self.try_at(*seg, *s, None, &mut own) {
+                    Ok(done) => {
+                        notes.extend(own);
+                        notes.push(format!(
+                            "plasma: {label} starts at its outside corner near X{:.3} Y{:.3} - the pierce mark stands in the scrap beside the corner",
+                            s.x, s.y
+                        ));
+                        return Ok(done);
+                    }
+                    // #4584: a law of the finish is refused by name, not
+                    // stepped round to another start.
+                    Err(Miss::Law(e)) => return Err(e),
+                    Err(Miss::Room(_)) => {}
                 }
             }
             notes.push(if seats.is_empty() {
@@ -161,7 +190,7 @@ impl Seat<'_> {
         let mut lit = lead_in;
         lit.extend(ride(run));
         lit.extend(lead_out);
-        Ok(Seated { pierce, lit, comp: None, n_in, n_out })
+        Ok(Seated { pierce, lit, comp: None, n_in, n_out, detours: Vec::new() })
     }
 
     /// The edge start: a straight lead from off the plate to the start
@@ -206,13 +235,33 @@ impl Seat<'_> {
     /// pierce point of an edge start: the lead-in is then the straight
     /// line from it, already judged for room.
     fn at(&self, seg: usize, s: Point2, edge: Option<Point2>, notes: &mut Vec<String>) -> Result<Seated, GenError> {
+        self.try_at(seg, s, edge, notes).map_err(GenError::from)
+    }
+
+    /// [`Self::at`], with the kind of each refusal kept apart.
+    fn try_at(&self, seg: usize, s: Point2, edge: Option<Point2>, notes: &mut Vec<String>) -> Result<Seated, Miss> {
         let Seat { c, ring, p, leads, ask, label, .. } = self;
         let (ask, forbidden) = (*ask, self.ground.forbidden);
         let ccw = self.ccw();
         let walk = walk_from(ring, seg, s, ccw);
         // #3334: the cut runs on past its start to the exit pick; `e` is
         // where it leaves the ring (the start itself with no exit pick).
-        let ext = ask.exit.map_or_else(Vec::new, |q| run_on(&walk, nearest(ring, q.foot).1));
+        // #4584: with no exit pick the overcut is that run-on; an exit pick
+        // stands at or past the overcut, the small hole's overburn law.
+        let ext = match ask.exit {
+            None => overcut_tail(&walk, p.finish.overcut, Voice::PLASMA, label).map_err(Miss::Law)?,
+            Some(q) => run_on(&walk, nearest(ring, q.foot).1),
+        };
+        if let Some(q) = ask.exit
+            && length(s, &ext) + 1e-9 < p.finish.overcut
+        {
+            return Err(Miss::Law(invalid(format!(
+                "{}: the exit stands {:.3} mm past the start of {label}, inside its {:.3} mm overcut - move the exit point farther along the cut, shorten the overcut, or clear the exit point",
+                q.at(PickRole::Exit),
+                length(s, &ext),
+                p.finish.overcut
+            ))));
+        }
         let e = ext.last().copied().unwrap_or(s);
         let before_e = if ext.len() >= 2 { ext[ext.len() - 2] } else { s };
         let t_in = unit(s, walk.get(1).copied().unwrap_or(s));
@@ -244,11 +293,18 @@ impl Seat<'_> {
         };
         let ask_in = LeadAsk { s, t: t_in, n: n_in, len: leads.lead_in, style: style_in, entry: true };
         let ask_out = LeadAsk { s: e, t: t_out, n: n_out, len: leads.lead_out, style: style_out, entry: false };
-        let (pierce, lead_in) = self.enter(ask_in, edge, tries, notes, label).ok_or_else(|| refuse("in"))?;
-        let (_, lead_out) = lead(ask_out, forbidden, tries, notes, ("plasma", label)).ok_or_else(|| refuse("out"))?;
+        let (pierce, lead_in) = self.enter(ask_in, edge, tries, notes, label).ok_or_else(|| Miss::Room(refuse("in")))?;
+        let (_, lead_out) = lead(ask_out, forbidden, tries, notes, ("plasma", label)).ok_or_else(|| Miss::Room(refuse("out")))?;
         let mut lit = lead_in.clone();
-        lit.extend(ride(&walk));
+        // #4584: the ride with a loop at each sharp outside corner, then
+        // the overcut (or the run-on to the exit pick).
+        let looped = corner::Seat { c, r: p.kerf * 0.5, ccw, forbidden, voice: Voice::PLASMA, label };
+        let (ridden, detours) = ride_looped_spans(&walk, p.finish.corner_loops.as_ref(), looped, notes).map_err(Miss::Law)?;
+        lit.extend(ridden);
         lit.extend(ext.iter().copied().map(Piece::Line));
+        if ask.exit.is_none() && !ext.is_empty() {
+            notes.push(format!("plasma: {label} is cut on {:.3} mm past its start (overcut)", p.finish.overcut));
+        }
         lit.extend(lead_out.iter().copied());
         if let Some(q) = ask.start {
             notes.push(format!("plasma: {label} starts at the {} - the lead-in lands on its projection on the profile", q.at(PickRole::Start)));
@@ -274,6 +330,6 @@ impl Seat<'_> {
         } else {
             None
         };
-        Ok(Seated { pierce, lit, comp, n_in: lead_in.len(), n_out: lead_out.len() })
+        Ok(Seated { pierce, lit, comp, n_in: lead_in.len(), n_out: lead_out.len(), detours })
     }
 }

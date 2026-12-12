@@ -18,6 +18,13 @@ fn hsk() -> Vec<HolderEntry> {
     library().into_iter().filter(|e| e.taper.is_some_and(|t| t.name.starts_with("HSK-"))).collect()
 }
 
+/// The HSK ER and Weldon entries: the shrink-fit chucks are pinned in
+/// holder_library_shrink_tests.rs and holder_library_shrink_hsk_tests.rs,
+/// the hydraulic chucks (#3919 slice 9) in holder_library_hydraulic_tests.rs.
+fn er_weldon() -> Vec<HolderEntry> {
+    hsk().into_iter().filter(|e| !matches!(e.clamp, super::super::Clamp::Shrink { .. } | super::super::Clamp::Hydraulic { .. })).collect()
+}
+
 /// The dimension table, as recorded (mm): d1, f1, d2; no standoff.
 #[test]
 fn the_hsk_tapers_match_the_recorded_table() {
@@ -33,10 +40,9 @@ fn the_hsk_tapers_match_the_recorded_table() {
 #[test]
 fn the_hsk_entries_are_listed() {
     // The shrink-fit chucks (#3919, second slice) are counted in
-    // holder_library_shrink_tests.rs.
-    let count = |t: &str| {
-        hsk().iter().filter(|e| e.taper.is_some_and(|x| x.name == t) && !matches!(e.clamp, super::super::Clamp::Shrink { .. })).count()
-    };
+    // holder_library_shrink_tests.rs, the hydraulic chucks (slice 9) in
+    // holder_library_hydraulic_tests.rs.
+    let count = |t: &str| er_weldon().iter().filter(|e| e.taper.is_some_and(|x| x.name == t)).count();
     assert_eq!((count("HSK-A63"), count("HSK-F63"), count("HSK-E40"), count("HSK-E32")), (5 + 11, 5 + 11, 4 + 7, 3 + 3));
     for (name, gauge) in [
         ("HSK-A63 ER32", 100.0),
@@ -121,7 +127,7 @@ fn the_hsk_a100_and_a50_match_the_recorded_table() {
 /// and 1/2 in at 70). Neither has a shrink-fit chuck yet.
 #[test]
 fn the_hsk_a100_and_a50_entries_are_listed() {
-    let names = |t: &str| hsk().iter().filter(|e| e.taper.is_some_and(|x| x.name == t)).map(|e| e.name()).collect::<Vec<_>>();
+    let names = |t: &str| er_weldon().iter().filter(|e| e.taper.is_some_and(|x| x.name == t)).map(|e| e.name()).collect::<Vec<_>>();
     let a100 = [
         "ER16", "ER20", "ER25", "ER32", "ER40", "ER50", "Weldon 6 mm", "Weldon 8 mm", "Weldon 10 mm", "Weldon 12 mm", "Weldon 16 mm",
         "Weldon 20 mm", "Weldon 1/4 in", "Weldon 3/8 in", "Weldon 1/2 in", "Weldon 5/8 in", "Weldon 3/4 in",
@@ -129,14 +135,14 @@ fn the_hsk_a100_and_a50_entries_are_listed() {
     assert_eq!(names("HSK-A100"), a100.map(|n| format!("HSK-A100 {n}")));
     let a50 = ["ER16", "ER20", "ER25", "ER32", "Weldon 6 mm", "Weldon 8 mm", "Weldon 10 mm", "Weldon 12 mm", "Weldon 16 mm", "Weldon 1/4 in", "Weldon 3/8 in", "Weldon 1/2 in"];
     assert_eq!(names("HSK-A50"), a50.map(|n| format!("HSK-A50 {n}")));
-    for e in hsk().iter().filter(|e| e.taper == Some(HSK_A100)) {
+    for e in er_weldon().iter().filter(|e| e.taper == Some(HSK_A100)) {
         assert_eq!(e.gauge_len, 100.0, "{}", e.name());
     }
-    for e in hsk().iter().filter(|e| e.taper == Some(HSK_A50)) {
+    for e in er_weldon().iter().filter(|e| e.taper == Some(HSK_A50)) {
         let want = if matches!(e.clamp, super::super::Clamp::Er(_)) { 80.0 } else { 70.0 };
         assert_eq!(e.gauge_len, want, "{}", e.name());
     }
-    for gone in ["HSK-A50 ER40", "HSK-A50 ER50", "HSK-A50 Weldon 20 mm", "HSK-A50 Weldon 5/8 in", "HSK-A100 ER11", "HSK-A100 Shrink 12 mm"] {
+    for gone in ["HSK-A50 ER40", "HSK-A50 ER50", "HSK-A50 Weldon 20 mm", "HSK-A50 Weldon 5/8 in", "HSK-A100 ER11"] {
         assert!(find(gone).is_err(), "{gone}");
     }
 }
@@ -174,7 +180,7 @@ fn the_hsk_a80_a125_a40_and_e25_match_the_recorded_table() {
 /// and HSK-E50 and HSK-F80 are not in the library.
 #[test]
 fn the_hsk_a80_a125_a40_and_e25_entries_are_listed() {
-    let names = |t: &str| hsk().iter().filter(|e| e.taper.is_some_and(|x| x.name == t)).map(|e| e.name()).collect::<Vec<_>>();
+    let names = |t: &str| er_weldon().iter().filter(|e| e.taper.is_some_and(|x| x.name == t)).map(|e| e.name()).collect::<Vec<_>>();
     let big = [
         "ER16", "ER20", "ER25", "ER32", "ER40", "ER50", "Weldon 6 mm", "Weldon 8 mm", "Weldon 10 mm", "Weldon 12 mm", "Weldon 16 mm",
         "Weldon 20 mm", "Weldon 1/4 in", "Weldon 3/8 in", "Weldon 1/2 in", "Weldon 5/8 in", "Weldon 3/4 in",
@@ -187,7 +193,7 @@ fn the_hsk_a80_a125_a40_and_e25_entries_are_listed() {
     assert_eq!(names("HSK-E25"), e25.map(|n| format!("HSK-E25 {n}")));
     let er = |e: &HolderEntry| matches!(e.clamp, super::super::Clamp::Er(_));
     for (t, er_len, weldon_len) in [(HSK_A80, 100.0, 90.0), (HSK_A125, 120.0, 120.0), (HSK_A40, 70.0, 65.0), (HSK_E25, 50.0, 50.0)] {
-        for e in hsk().iter().filter(|e| e.taper == Some(t)) {
+        for e in er_weldon().iter().filter(|e| e.taper == Some(t)) {
             assert_eq!(e.gauge_len, if er(e) { er_len } else { weldon_len }, "{}", e.name());
             assert!(e.min_gauge() <= e.gauge_len, "{} draws at its default length", e.name());
         }
@@ -201,7 +207,8 @@ fn the_hsk_a80_a125_a40_and_e25_entries_are_listed() {
         "HSK-E25 ER20",
         "HSK-E25 Weldon 8 mm",
         "HSK-E25 Weldon 3/8 in",
-        "HSK-A80 Shrink 12 mm",
+        "HSK-A125 Shrink 12 mm",
+        "HSK-E25 Shrink 6 mm",
         "HSK-E50 ER16",
         "HSK-F80 ER32",
     ] {

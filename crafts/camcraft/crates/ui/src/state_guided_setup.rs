@@ -3,7 +3,8 @@
 use camcraft_app::commands::setup::guide::{SetupGuideBlock, SetupGuideDraft};
 use camcraft_app::geometry::Point3;
 use camcraft_app::machine::library::MachineSource;
-use camcraft_app::schema::Location;
+use camcraft_app::posting;
+use camcraft_app::schema::{Location, PostRef};
 use camcraft_app::stock::StockShape;
 use camcraft_app::{model, setup, setup_mount};
 
@@ -20,8 +21,14 @@ pub(crate) enum Step {
 impl Step {
     pub(crate) const ALL: [Self; 4] = [Self::Machine, Self::Stock, Self::Origin, Self::Review];
 
-    pub(crate) fn index(self) -> usize {
-        self as usize
+    /// The pages the guide shows: Stock and Work origin drop out when
+    /// "Set stock and WCS now" is off (#5393).
+    pub(crate) fn pages(set_stock_wcs: bool) -> &'static [Self] {
+        if set_stock_wcs {
+            &Self::ALL
+        } else {
+            &[Self::Machine, Self::Review]
+        }
     }
 
     pub(crate) fn title(self) -> &'static str {
@@ -44,6 +51,11 @@ pub(crate) struct GuidedSetup {
     pub(crate) machine_index: usize,
     pub(crate) document_machine: String,
     machine_sources: Vec<MachineSource>,
+    /// Post choices of the machine page: 0 follows the document, the rest are registry posts that serve the machine (#5393).
+    pub(crate) post_names: Vec<String>,
+    pub(crate) post_index: usize,
+    post_for: Option<usize>,
+    pub(crate) set_stock_wcs: bool,
     pub(crate) set_block: bool,
     pub(crate) block_size: [f64; 3],
     pub(crate) block_position: Point3,
@@ -58,8 +70,12 @@ pub(crate) struct GuidedSetup {
     pub(crate) validation_checks: usize,
 }
 
+const FOLLOW_POST: &str = "Follow the document";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Check {
+    post: usize,
+    set_stock_wcs: bool,
     revision: u64,
     step: Step,
     machine: usize,
@@ -103,6 +119,10 @@ impl GuidedSetup {
             machine_index: 0,
             document_machine: String::new(),
             machine_sources,
+            post_names: vec![FOLLOW_POST.to_owned()],
+            post_index: 0,
+            post_for: None,
+            set_stock_wcs: true,
             set_block: false,
             block_size,
             block_position,
@@ -142,7 +162,60 @@ impl GuidedSetup {
     }
 
     pub(crate) fn needs_confirmation(&self) -> bool {
-        self.affects_operations && (self.machine_index != 0 || self.set_block || self.set_origin)
+        self.affects_operations
+            && (self.machine_index != 0
+                || self.post_index != 0
+                || self.block_set()
+                || self.origin_set())
+    }
+
+    /// The stock block counts only while the Stock and Work origin pages are on.
+    pub(crate) fn block_set(&self) -> bool {
+        self.set_stock_wcs && self.set_block
+    }
+
+    pub(crate) fn origin_set(&self) -> bool {
+        self.set_stock_wcs && self.set_origin
+    }
+
+    /// The pages of this guide, in order.
+    pub(crate) fn pages(&self) -> &'static [Step] {
+        Step::pages(self.set_stock_wcs)
+    }
+
+    /// Offer the posts that serve the picked machine, and pick the machine's own post as the default (#5393).
+    /// Reads the machine file only when the machine choice changes.
+    pub(crate) fn sync_post(&mut self, state: &State) {
+        if self.post_for == Some(self.machine_index) {
+            return;
+        }
+        self.post_for = Some(self.machine_index);
+        let machine = match self
+            .machine_index
+            .checked_sub(1)
+            .and_then(|i| self.machine_sources.get(i))
+        {
+            Some(source) => {
+                camcraft_app::machine::library::read_for_assign(source).ok().map(|(_, m)| m)
+            }
+            None => setup_mount::document_machine(&state.world).1,
+        };
+        let kind = camcraft_app::machine::kind(machine.as_ref());
+        let named = machine
+            .and_then(|m| m.post)
+            .map(|n| posting::aliases::current_name(&n).to_owned());
+        let document = setup_mount::document_post(&state.world);
+        self.post_names = vec![FOLLOW_POST.to_owned()];
+        self.post_names.extend(
+            posting::BUILTINS
+                .iter()
+                .filter(|(n, _)| posting::post_serves(n, kind))
+                .map(|(n, _)| (*n).to_owned()),
+        );
+        self.post_index = named
+            .filter(|n| posting::post_name(&document) != Some(n.as_str()))
+            .and_then(|n| self.post_names.iter().position(|p| *p == n))
+            .unwrap_or(0);
     }
 
     fn draft(&self) -> SetupGuideDraft {
@@ -153,14 +226,19 @@ impl GuidedSetup {
                 .checked_sub(1)
                 .and_then(|i| self.machine_sources.get(i))
                 .cloned(),
-            block: (self.step >= Step::Stock && self.set_block).then(|| SetupGuideBlock {
+            post: self
+                .post_index
+                .checked_sub(1)
+                .and_then(|_| self.post_names.get(self.post_index))
+                .map(|n| PostRef::Named(n.clone())),
+            block: (self.step >= Step::Stock && self.block_set()).then(|| SetupGuideBlock {
                 size: self.block_size,
                 location: Location {
                     pos: self.block_position,
                     ..Default::default()
                 },
             }),
-            origin: (self.step >= Step::Origin && self.set_origin).then_some(self.origin),
+            origin: (self.step >= Step::Origin && self.origin_set()).then_some(self.origin),
             // Earlier steps validate inputs only. Review requires the real acknowledgement.
             confirm_unassigned_operations: self.step != Step::Review || self.confirm,
         }
@@ -171,6 +249,8 @@ impl GuidedSetup {
             revision: state.doc_version,
             step: self.step,
             machine: self.machine_index,
+            post: self.post_index,
+            set_stock_wcs: self.set_stock_wcs,
             block: self.set_block.then(|| {
                 (
                     self.block_size.map(f64::to_bits),
@@ -232,7 +312,7 @@ impl State {
         match guide.draft().finish(&self.world, &mut self.history) {
             Ok(name) => {
                 self.doc_version += 1;
-                self.status = format!("setup {name} created and active");
+                *self.status = format!("setup {name} created and active");
                 crate::actions::target(self, UiTarget::SetupNode(name, SetupPage::Settings));
             }
             Err(error) => {

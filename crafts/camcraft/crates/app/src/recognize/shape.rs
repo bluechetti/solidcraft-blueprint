@@ -51,9 +51,9 @@ fn cross(a: Point2, b: Point2) -> f64 {
 
 /// The floor read as a pocket or slot; None when its walls do not stand
 /// on opposite sides (a shoulder, a corner step, a plain top face).
-/// `islands` counts every inner ring; `bosses` only those that stand up
-/// out of the floor (a hole through the floor is no boss).
-pub(super) fn classify(model: &str, floor: FaceId, f: Floor, islands: usize, bosses: usize) -> Option<Pocket> {
+/// `bosses` counts the inner rings that stand up out of the floor;
+/// `holes` the rest (a hole through the floor is no boss).
+pub(super) fn classify(model: &str, floor: FaceId, f: Floor, bosses: usize, holes: usize) -> Option<Pocket> {
     let n = f.ring.len();
     let closed = f.wall.iter().all(|w| *w);
     if !closed && !opposed_walls(&f) {
@@ -76,7 +76,8 @@ pub(super) fn classify(model: &str, floor: FaceId, f: Floor, islands: usize, bos
         floor,
         kind,
         boundary: f.ring,
-        islands,
+        islands: bosses,
+        holes,
         floor_z: f.z,
         top_z: f.top,
         depth,

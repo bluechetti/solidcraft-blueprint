@@ -80,7 +80,7 @@ pub fn answer_line(state: &mut State, line: &str, track_ai_turn: bool) -> Option
         // A tool may have changed the document: every view keyed on
         // the document version refetches, the same as after an undo.
         state.doc_version += 1;
-        state.status = format!("agent: {tool}");
+        *state.status = format!("agent: {tool}");
     }
     if before_groups != camcraft_app::model_group::groups(&state.world) {
         state.note_external_model_group_change();

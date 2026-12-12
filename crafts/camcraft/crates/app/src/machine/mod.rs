@@ -70,6 +70,7 @@ pub mod chain;
 pub mod chain_view;
 pub mod draft;
 pub mod fields;
+mod marking_head_grid;
 pub mod order;
 pub mod store;
 // #647: a lathe's slides judged on the posted meridian radius.
@@ -163,6 +164,8 @@ pub fn check_ops(world: &World, machine: &Machine, program: &[(String, flecs_ecs
         .collect();
     out.check_tool_count(machine, &names.iter().map(String::as_str).collect::<Vec<_>>());
 
+    // #5767: the positions that each set-up reaches, for the span of its slides.
+    let mut spans: Vec<(Option<String>, camcraft_post::machine::Extent)> = Vec::new();
     for (name, e) in &ops {
         let op = model::operation_of(world, e).ok_or_else(|| format!("{name}: lost its operation"))?;
         let tool_entity = model::find_by_name(world, &op.tool)
@@ -217,10 +220,8 @@ pub fn check_ops(world: &World, machine: &Machine, program: &[(String, flecs_ecs
         // "Tool length" is the whole protrusion from the spindle nose
         // to the tip - what the magazine's clearance measures: cutter,
         // shank, and the holder the setup assumes above them.
-        out.check_tool_size(
-            machine, Some(SourceLocation::Operation(name)), &op.tool,
-            tool.flute_len + tool.shank_len + tool.holder_len, tool.diameter,
-        );
+        let length = tool.flute_len + tool.shank_len + tool.holder_len;
+        out.check_tool_size(machine, Some(SourceLocation::Operation(name)), &op.tool, length, tool.diameter);
         // The handoff step (M5.3 C): a parting op that asks for its
         // part to move to a second spindle wants steel the machine
         // may not have. Stated spindles check, unstated check
@@ -253,6 +254,18 @@ pub fn check_ops(world: &World, machine: &Machine, program: &[(String, flecs_ecs
             machine, Some(SourceLocation::Operation(name)), &cache.path,
             origin, flip, !lathe_judged,
         );
+        if !lathe_judged {
+            let at = spans.iter().position(|(setup, _)| *setup == op.setup).unwrap_or_else(|| {
+                spans.push((op.setup.clone(), camcraft_post::machine::Extent::new()));
+                spans.len() - 1
+            });
+            // #5903: the Z slide reaches the gauge line, tip plus this length.
+            spans[at].1.add_path(&cache.path, &op.tool, length);
+        }
+    }
+    for (setup, extent) in &spans {
+        let label = setup.as_ref().map_or_else(|| "the program".to_owned(), |n| format!("setup {n}"));
+        out.check_span(machine, &label, extent);
     }
     Ok(out)
 }

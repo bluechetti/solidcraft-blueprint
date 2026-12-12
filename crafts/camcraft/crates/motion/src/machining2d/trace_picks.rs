@@ -89,7 +89,14 @@ fn feet(rings: &[Vec<Point2>], q: Point2) -> Vec<Foot> {
 /// The foot of the pick of `role`; `Ok(None)` without that pick. Refused
 /// by name: a pick farther than `reach` from every loop, and a pick the
 /// same distance from two places of the trace.
-fn picked(rings: &[Vec<Point2>], picks: &PathPicks, role: PickRole, reach: f64) -> Result<Option<Foot>, GenError> {
+fn picked(
+    rings: &[Vec<Point2>],
+    picks: &PathPicks,
+    role: PickRole,
+    reach: f64,
+    kind: &str,
+    boundary: &str,
+) -> Result<Option<Foot>, GenError> {
     let Some(q) = picks.first(role).map(|k| k.xy) else {
         return Ok(None);
     };
@@ -97,18 +104,18 @@ fn picked(rings: &[Vec<Point2>], picks: &PathPicks, role: PickRole, reach: f64) 
     let at = format!("{what} point ({:.3}, {:.3})", q.x, q.y);
     let all = feet(rings, q);
     let Some(best) = all.iter().copied().min_by(|x, y| x.d.total_cmp(&y.d)) else {
-        return Err(GenError::Empty("empty trace region".into()));
+        return Err(GenError::Empty(format!("empty {kind} region")));
     };
     if best.d.is_nan() || best.d > reach {
         return Err(GenError::Invalid(format!(
-            "{at} is {:.3} mm from the traced line, farther than the {reach:.3} mm a {what} point \
+            "{at} is {:.3} mm from the {boundary} line, farther than the {reach:.3} mm a {what} point \
              may sit from it - pick on or beside the loop to {what} at",
             best.d
         )));
     }
     if all.iter().any(|f| (f.d - best.d).abs() <= TIE && dist(f.at, best.at) > SAME_PLACE) {
         return Err(GenError::Invalid(format!(
-            "{at} is the same distance from two places on the traced line - pick nearer the place to {what} at"
+            "{at} is the same distance from two places on the {boundary} line - pick nearer the place to {what} at"
         )));
     }
     Ok(Some(best))
@@ -156,21 +163,33 @@ pub fn trace_picked(region: &Region, p: &TraceParams, picks: &PathPicks, reach: 
     if region.is_empty() {
         return Err(GenError::Empty("empty trace region".into()));
     }
+    let passes = seat_closed_rings(rings(region, p.climb), picks, reach, "trace", "traced")?;
+    trace_passes(&passes, p)
+}
+
+/// Seat and order already oriented rings, without reversing or shortening them.
+/// Each input omits the repeated closing point. The output passes include it.
+pub(super) fn seat_closed_rings(
+    mut rings: Vec<Vec<Point2>>,
+    picks: &PathPicks,
+    reach: f64,
+    kind: &str,
+    boundary: &str,
+) -> Result<Vec<Vec<Point2>>, GenError> {
     if !reach.is_finite() || reach <= 0.0 {
-        return Err(GenError::Invalid(
-            "trace: the distance a start or exit point may sit from the traced line must be positive and finite".into(),
-        ));
+        return Err(GenError::Invalid(format!(
+            "{kind}: the distance a start or exit point may sit from the {boundary} line must be positive and finite"
+        )));
     }
-    let mut rings = rings(region, p.climb);
-    let start = picked(&rings, picks, PickRole::Start, reach)?;
-    let exit = picked(&rings, picks, PickRole::Exit, reach)?;
+    let start = picked(&rings, picks, PickRole::Start, reach, kind, boundary)?;
+    let exit = picked(&rings, picks, PickRole::Exit, reach, kind, boundary)?;
     if let (Some(s), Some(e), Some(q)) = (start, exit, picks.first(PickRole::Exit))
         && s.ring == e.ring
     {
         let at = format!("exit point ({:.3}, {:.3})", q.xy.x, q.xy.y);
         if rings.len() > 1 {
             return Err(GenError::Invalid(format!(
-                "{at}: its nearest loop is the loop that the start point puts first, and of the {} traced \
+                "{at}: its nearest loop is the loop that the start point puts first, and of the {} {boundary} \
                  loops that loop cannot also be cut last - pick the exit on another loop, or clear the exit \
                  point or the start point",
                 rings.len()
@@ -178,7 +197,7 @@ pub fn trace_picked(region: &Region, p: &TraceParams, picks: &PathPicks, reach: 
         }
         if dist(s.at, e.at) > SAME_PLACE {
             return Err(GenError::Invalid(format!(
-                "{at}: the traced loop is closed, so the pass that starts at ({:.3}, {:.3}) stops there, \
+                "{at}: the {boundary} loop is closed, so the pass that starts at ({:.3}, {:.3}) stops there, \
                  not at ({:.3}, {:.3}) where the exit point meets the loop - pick the exit at the start, \
                  or clear the exit point or the start point",
                 s.at.x, s.at.y, e.at.x, e.at.y
@@ -202,6 +221,5 @@ pub fn trace_picked(region: &Region, p: &TraceParams, picks: &PathPicks, reach: 
         order.retain(|&i| i != e.ring);
         order.push(e.ring);
     }
-    let passes: Vec<Vec<Point2>> = order.into_iter().filter_map(|i| rings.get(i).cloned()).map(closed).collect();
-    trace_passes(&passes, p)
+    Ok(order.into_iter().filter_map(|i| rings.get(i).cloned()).map(closed).collect())
 }

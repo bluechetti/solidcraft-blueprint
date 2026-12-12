@@ -8,6 +8,8 @@ mod recorded;
 #[path = "../linuxcnc_probe/mod.rs"]
 mod linuxcnc_probe;
 
+mod air_test;
+mod mazak_probe_guards;
 mod mazak_sequence_labels;
 mod probe_dialects;
 mod probe_g10_l20;
@@ -16,4 +18,5 @@ mod probe_report;
 mod probe_rotated_wcs;
 mod probe_spindle;
 mod probe_spindle_stop;
+mod probe_classic_options; // a Haas classic control: skip Z less the length, M78/M79, the probe by hand
 mod probe_tormach;

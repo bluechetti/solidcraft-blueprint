@@ -82,11 +82,15 @@ impl InsertOutlineText {
             Some(name) => Some(name.to_owned()),
             None => crate::setup::active(world),
         };
-        if sketch::face_frame(world, setup.as_deref()).is_none() {
-            return Err(CommandError::Invalid(format!(
-                "{} has no stock - make a stock first, then place the text on it",
-                setup.as_deref().map_or_else(|| "the document".to_owned(), |s| format!("setup '{s}'"))
-            )));
+        match sketch::stock_face(world, setup.as_deref()) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(CommandError::Invalid(format!(
+                    "{} has no stock - make a stock first, then place the text on it",
+                    setup.as_deref().map_or_else(|| "the document".to_owned(), |s| format!("setup '{s}'"))
+                )));
+            }
+            Err(why) => return Err(CommandError::Invalid(why.into())),
         }
         let OutlineTextOptions { x, y, angle_deg, .. } = *options;
         if !(x.is_finite() && y.is_finite() && angle_deg.is_finite()) {

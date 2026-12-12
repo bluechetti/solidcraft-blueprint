@@ -76,3 +76,17 @@ fn mcp_picked_closed_chain_chamfer_generates() {
     mcp_ok(&mut server, "generate", json!({ "name": "Break" }));
     std::fs::remove_dir_all(dir).expect("remove fixture");
 }
+
+#[test]
+fn mcp_refuses_a_chamfer_point_on_known_sketch_geometry_at_edit() {
+    let (dir, mut server, chain) = mcp_fixture("closed-chamfer-mcp-seam-refusal");
+    mcp_ok(&mut server, "set_operation_geometry", json!({
+        "operation": "Break", "picks": [{ "model": "rim", "id": chain }]
+    }));
+    let (err, body) = mcp_call(&mut server, "edit_operation", json!({
+        "name": "Break", "params": { "picks": { "exit": [[0.0, 15.0]] } }
+    }));
+    std::fs::remove_dir_all(dir).expect("remove fixture");
+    let why = body.to_string();
+    assert!(err && why.contains("2D Chamfer") && why.contains("closed model boundaries"), "{why}");
+}

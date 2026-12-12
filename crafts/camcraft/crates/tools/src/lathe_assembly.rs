@@ -24,15 +24,25 @@
 //! An assembly is resolved whole or refused by name: every refusal of
 //! the spindle chain (fits, frames, ports, cycles), a cutting item that
 //! is no insert, an insert with no nose radius, an orientation off 1-8
-//! or one that cannot be derived, a revolved body (a lathe body is a box
+//! or one that cannot be derived (a VDI block; a sleeve bore that does
+//! not run along the sleeve's axis), a revolved body (a lathe body is a box
 //! or a mesh), a holder body that reaches past the insert's cutting
 //! lines within one insert of the nose (a wrong hand, orientation or
-//! seat frame), and every refusal of the clearance bands - on the bodies of
-//! all components together, never on one alone. The insert's own plate
+//! seat frame), a cutting point off the turning plane (centre height,
+//! within [`CENTRE_TOL`]), a bar in a bore (a VDI sleeve, an adapter)
+//! with neither a stated bore stop nor a stated overhang at any level of
+//! the chain, an overhang that leaves no shank in the bore or pushes it
+//! past the stop (`lathe_assembly_overhang.rs`), a bar off the root's
+//! axis, a boring bar that cuts on the side of its axis that its
+//! orientation does not state (turned half a turn in its bore, with or
+//! without bodies; `lathe_assembly_sleeve.rs`), a component with no body
+//! in a stack where another component states one, and every refusal of the clearance bands - on
+//! the bodies of all components together, never on one alone. A stack
+//! where no component states a body has no bands. The insert's own plate
 //! is left out of the bands: the turning laws judge it by its cut model.
 
 use crate::component::{ComponentKind, CuttingItem};
-use crate::connection_code::ConnectionCode;
+use crate::frame::Frame;
 use crate::insert_codes::{Hand, InsertShape};
 use crate::insert_iso1832::Corner;
 use crate::lathe_holder::{LatheBodyError, LatheClearance, LathePlacement};
@@ -43,12 +53,24 @@ use crate::tool_assembly::{AssemblyNode, placed};
 #[path = "lathe_assembly_error.rs"]
 mod error;
 pub use error::LatheAssemblyError;
+#[path = "lathe_assembly_sleeve.rs"]
+mod sleeve;
+pub use sleeve::{BoreSeat, LatheShank, seat_warnings, shank_of, without_bar_overhangs};
 
 type Tri = [[f64; 3]; 3];
 
 /// How far (mm) a holder body may stand past the insert's cutting
 /// lines: float dust only.
 pub const EDGE_TOL: f64 = 1e-6;
+
+/// How far (mm) the cutting point may stand off the turning plane
+/// (centre height). A tip `e` off centre turns a radius `R` about
+/// `e^2 / 2R` too large and leaves a pip of about `e` when it faces to
+/// the centre: at 0.01 mm that is under 0.00005 mm on any radius of 1 mm
+/// or more, and the pip is within a facing finish. A turned bar or a
+/// wrong seat frame stands far more off (a bar turned 5 degrees with its
+/// insert 17 mm off its axis: 1.48 mm).
+pub const CENTRE_TOL: f64 = 0.01;
 
 /// An axis-aligned box in a component's own frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -186,6 +208,10 @@ pub struct ResolvedLathe {
     /// pad of the stack's bodies (a meshed body's chord deviation; 0 for
     /// boxes and given facets). `clearance` is already grown by it.
     pub pad: f64,
+    /// Each bar or adapter in a bore: its overhang and how it is seated.
+    pub seats: Vec<BoreSeat>,
+    /// Each node's MCS in the root's frame (the stack as placed).
+    pub frames: Vec<Frame>,
 }
 
 /// Resolve `nodes` on `station` (the module's law). `orientation`
@@ -195,8 +221,12 @@ pub fn resolve_lathe(
     station: LatheStation,
     orientation: Option<u8>,
 ) -> Result<ResolvedLathe, LatheAssemblyError> {
-    let plain: Vec<AssemblyNode> = nodes.iter().map(|n| n.node.clone()).collect();
+    let given: Vec<AssemblyNode> = nodes.iter().map(|n| n.node.clone()).collect();
+    let (stopped, seats) = sleeve::seated(&given)?;
+    let plain = sleeve::applied(stopped, &seats)?;
     let (frames, cut, cip) = placed(&plain)?;
+    sleeve::check_seated(&plain, &seats, &frames, cut, &cip)?;
+    let bore_seats = sleeve::report(&plain, &seats, &frames, (cut, &cip))?;
     let cutter = &nodes[cut].node;
     let name = || cutter.component.name().to_owned();
     let ComponentKind::CuttingItem(CuttingItem::Insert(spec)) = cutter.component.kind() else {
@@ -221,14 +251,24 @@ pub fn resolve_lathe(
     };
     let (ox, oz) = orientation::tip_offset(q).ok_or(LatheAssemblyError::Orientation { q })?;
     let axes = LathePlacement { radial: station.radial, along: station.along, tip: [0.0; 3] };
-    let [bx, _, bz] = axes.basis().map_err(LatheAssemblyError::Station)?;
+    let [bx, by, bz] = axes.basis().map_err(LatheAssemblyError::Station)?;
     let c = cip.origin();
     let r = nose_radius;
     let tip: [f64; 3] = core::array::from_fn(|k| c[k] - r * (ox * bx[k] + oz * bz[k]));
+    // The turning plane holds the spindle axis and the station's radial
+    // direction, through the root's origin: a tip off it cuts off centre.
+    let off: f64 = (0..3).map(|k| tip[k] * by[k]).sum();
+    if !(off.is_finite() && off.abs() <= CENTRE_TOL) {
+        return Err(LatheAssemblyError::OffCentre { name: name(), off });
+    }
     let placement = LathePlacement { tip, ..axes };
     placement.basis().map_err(LatheAssemblyError::Station)?;
     let mut all: Vec<Tri> = Vec::new();
     let mut pad = 0.0_f64;
+    // The bands are read on every body or on none: when one component
+    // states a body, a component with no body is an obstacle that nothing
+    // judges, so it is refused by name (#3643).
+    let judged = nodes.iter().enumerate().any(|(i, n)| i != cut && n.body.is_some());
     for (i, (n, f)) in nodes.iter().zip(&frames).enumerate() {
         if i == cut {
             continue; // the insert plate: judged by its cut model
@@ -237,7 +277,12 @@ pub fn resolve_lathe(
         if n.node.geometry.body().is_some() {
             return Err(LatheAssemblyError::SpunBody { name: named() });
         }
-        let Some(body) = &n.body else { continue };
+        let Some(body) = &n.body else {
+            if judged {
+                return Err(LatheAssemblyError::NoBody { name: named() });
+            }
+            continue; // no component states a body: no bands at all
+        };
         pad = pad.max(body.pad);
         let root: Vec<Tri> = body.facets().iter().map(|t| t.map(|p| f.map_point(p))).collect();
         let local = placement.place(&root).map_err(LatheAssemblyError::Station)?;
@@ -250,6 +295,9 @@ pub fn resolve_lathe(
         }
         all.extend(local);
     }
+    // After the bands (a body past the cutting line is named first): the
+    // side of the cut, which no body is needed for.
+    sleeve::check_side(&plain, &seats, &frames, (cut, &cip), (bx, bz), q)?;
     let clearance = if all.is_empty() {
         None
     } else {
@@ -265,7 +313,8 @@ pub fn resolve_lathe(
         clearance_deg: spec.clearance.degrees(),
         ic_mm,
     };
-    Ok(ResolvedLathe { params, placement, crp: [r * ox, 0.0, r * oz], clearance, placed: all, pad })
+    let crp = [r * ox, 0.0, r * oz];
+    Ok(ResolvedLathe { params, placement, crp, clearance, placed: all, pad, seats: bore_seats, frames })
 }
 
 /// The part of facet `t` within one insert of the nose centre in the
@@ -292,22 +341,11 @@ fn seat_of(nodes: &[AssemblyNode], cut: usize) -> Option<crate::insert_seat::Ins
     parent.seat(&port).copied()
 }
 
-/// The orientation from the root's shank (a rectangular shank is an OD
-/// holder, a round one a boring bar), the seat's hand (right cuts
-/// toward the chuck) and the insert (a round one is neutral).
+/// The orientation from the stack's shank ([`shank_of`]), the seat's
+/// hand (right cuts toward the chuck) and the insert (a round one is
+/// neutral).
 fn derive(nodes: &[AssemblyNode], hand: Hand, shape: InsertShape) -> Result<u8, LatheAssemblyError> {
-    let root = nodes
-        .iter()
-        .find(|n| n.mount.is_none())
-        .ok_or(LatheAssemblyError::Assembly(crate::tool_assembly::AssemblyError::NoRoot))?;
-    let outside = match root.component.mcs() {
-        Some(ConnectionCode::RectShank { .. }) => true,
-        Some(ConnectionCode::Cylindrical { .. } | ConnectionCode::Weldon { .. }) => false,
-        other => {
-            let coupling = other.map_or_else(|| "none".to_owned(), ToString::to_string);
-            return Err(LatheAssemblyError::NeedOrientation { name: root.component.name().to_owned(), coupling });
-        }
-    };
+    let outside = shank_of(nodes)?.outside;
     let hand = if shape == InsertShape::R { Hand::N } else { hand };
     Ok(match (outside, hand) {
         (true, Hand::R) => 2,

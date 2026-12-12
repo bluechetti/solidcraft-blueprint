@@ -1,4 +1,4 @@
-//! The rotation-axis finder of the rotary kinds (M5.1 stage E). A
+﻿//! The rotation-axis finder of the rotary kinds (M5.1 stage E). A
 //! turned part is a SURFACE OF REVOLUTION, and the classical law for
 //! one is written by its normals: every surface normal line meets the
 //! axis (on a cylinder it meets it squarely, on a cone or a bowl
@@ -94,12 +94,19 @@ pub fn fit(facets: &[Triangle]) -> Result<Axis, GenError> {
 /// [`fit`], with what it set aside and the plain fit it started from.
 pub fn fit_report(facets: &[Triangle]) -> Result<Fit, GenError> {
     let (data, _, a_total) = data_of(facets);
+    report_of(&data, a_total)
+}
+
+/// [`fit_report`] over claims already read: a caller that reads the
+/// facets once (the scoped stated-axis judge of `axis_stated.rs`) asks
+/// for the report about them instead of re-reading the mesh.
+pub(super) fn report_of(data: &[Datum], a_total: f64) -> Result<Fit, GenError> {
     if data.is_empty() || a_total <= 0.0 {
         return Err(GenError::Invalid(
             "rotary has no surface to read a rotation axis from".into(),
         ));
     }
-    let Some((vals, vecs)) = sym_eigen(moment(&data)) else {
+    let Some((vals, vecs)) = sym_eigen(moment(data)) else {
         return Err(GenError::Invalid(
             "the model's normals are not finite - the mesh is corrupt".into(),
         ));
@@ -125,11 +132,11 @@ pub fn fit_report(facets: &[Triangle]) -> Result<Fit, GenError> {
         cands.push(Point3::new(vecs[0][0], vecs[1][0], vecs[2][0]));
         cands.push(Point3::new(vecs[0][2], vecs[1][2], vecs[2][2]));
     }
-    let poles = super::axis_poles::candidates(&data, a_total);
+    let poles = super::axis_poles::candidates(data, a_total);
     // The directions the consensus pass retries when none passes (#113).
     let dirs: Vec<Point3> = if iso { Vec::new() } else { cands.iter().chain(&poles).copied().collect() };
-    let tries = cands.into_iter().map(|c| try_axis(&data, c, a_total).map(|s| (s, false)));
-    let tries = tries.chain(poles.into_iter().map(|c| super::axis_poles::try_pole(&data, c, a_total, iso).map(|s| (s, true))));
+    let tries = cands.into_iter().map(|c| try_axis(data, c, a_total).map(|s| (s, false)));
+    let tries = tries.chain(poles.into_iter().map(|c| super::axis_poles::try_pole(data, c, a_total, iso).map(|s| (s, true))));
     let mut best: Option<((f64, Axis), bool)> = None;
     for sol in tries.flatten() {
         if best.as_ref().is_none_or(|((r, _), _)| sol.0 .0 < *r) {
@@ -144,17 +151,17 @@ pub fn fit_report(facets: &[Triangle]) -> Result<Fit, GenError> {
     // isotropic part a pole axis IS its face normal (the moment names
     // no direction to refine toward), and is never tilted off it (#208).
     let best = best.map(|((r, ax), pole)| {
-        if (pole && iso) || !super::axis_refine::worth_refining(&data, ax, r, a_total) {
+        if (pole && iso) || !super::axis_refine::worth_refining(data, ax, r, a_total) {
             return (r, ax);
         }
-        let Some(v) = super::axis_refine::refine_dir(&data, ax.dir, ax.origin) else {
+        let Some(v) = super::axis_refine::refine_dir(data, ax.dir, ax.origin) else {
             return (r, ax);
         };
         let (c, d) = (v.dot(ax.dir), v.cross(ax.dir));
         if d.dot(d).sqrt().atan2(c.abs()) <= REFINE_FLOOR {
             return (r, ax);
         }
-        match try_axis(&data, v, a_total) {
+        match try_axis(data, v, a_total) {
             Some((r2, ax2)) if r2 <= r => (r2, ax2),
             _ => (r, ax),
         }
@@ -163,8 +170,8 @@ pub fn fit_report(facets: &[Triangle]) -> Result<Fit, GenError> {
     // dragged it, so the consensus pass reads the gate about the line
     // the revolved surface agrees on (axis_consensus.rs, #113).
     match best {
-        Some((_, ax)) => Ok(super::axis_robust::reweigh(&data, ax, a_total, OK_SHARE)),
-        None => super::axis_consensus::fit(&data, &dirs, a_total).map_or_else(|| refusal(iso), Ok),
+        Some((_, ax)) => Ok(super::axis_robust::reweigh(data, ax, a_total, OK_SHARE)),
+        None => super::axis_consensus::fit(data, &dirs, a_total).map_or_else(|| refusal(iso), Ok),
     }
 }
 

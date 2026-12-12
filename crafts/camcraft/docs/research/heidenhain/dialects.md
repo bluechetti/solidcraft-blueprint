@@ -55,6 +55,9 @@ Grouped by the branch that a post takes. "ISO" means the DIN/ISO post, "KT" the 
 | `preset.cycle247` | `"datum"` / `"presetTable"` | 247 sets a datum value (old) or activates a preset-table row |
 | `preset.select` | bool | `PRESET SELECT` exists |
 | `dwell` | `"cycle9"` / `"functionDwell"` | KT dwell form. ISO always uses `G04 F..` (cycle 9 (DWELL TIME)); `FUNCTION DWELL` in an ISO program is not confirmed for any version. |
+| `cycle9` | bool | cycle 9 (DWELL TIME) is documented, also where `dwell` is `functionDwell` (#4095 step 3b, `docs/decisions/4095-tnc640.md`) |
+| `cycle247Name` | `"datumSetting"` / `"presetting"` | KT text of the `CYCL DEF 247` line (TNC 640: `presetting` from 34059x-08) |
+| `tapNames` | `"new"` / `"short"` | KT text of the `CYCL DEF 206/207` lines: `.. NEW` or short (TNC 640: short from 34059x-11; unknown on -09/-10) |
 | `tolerance` | bool | cycle 32 (TOLERANCE) / ISO G62 |
 | `tilt` | `"none"` / `"cycle19"` / `"plane"` | working plane function; `plane` includes cycle 19 (WORKING PLANE) except on TNC7 (cycle 19 cannot be inserted from 81762x-17) |
 | `planeAxial`, `planeSym` | bool | PLANE AXIAL; SYM instead of SEQ |

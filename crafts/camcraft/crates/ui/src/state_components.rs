@@ -7,11 +7,9 @@
 //! `SyncDocumentComponent`). The user library file is not the document:
 //! "Save to My library" and "Delete from My library" write the file
 //! (`component_library::store`) and have no undo, as a machine file.
-//! Frame cost (`crates/ui/AGENTS.md`): the library file is read when the
-//! window opens or after a write of it, never on a still frame
-//! (`library_loads`).
-//! Provenance: our own view state and handlers over our own commands; no
-//! HSMWorks material involved.
+//! Frame cost (`crates/ui/AGENTS.md`): the library file is read when the window
+//! opens or after a write of it, never on a still frame (`library_loads`).
+//! Provenance: our own view state and handlers over our own commands; no HSMWorks material.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -58,6 +56,8 @@ pub struct ComponentsView {
     pub selected: Option<String>,
     /// The document row the action buttons act on.
     pub doc_selected: Option<String>,
+    /// #6294: the library row whose delete waits for the kit prompt's named confirm.
+    pub delete_ask: Option<String>,
 }
 
 /// The editor draft of one document component: what the user typed,
@@ -98,6 +98,8 @@ pub struct LoadedLibrary {
 #[derive(Clone, Debug, Default)]
 pub struct ComponentLib {
     pub dir: Option<PathBuf>,
+    /// #5396: the folder that the person chose (a preference).
+    pub custom: Option<PathBuf>,
     loaded: Option<Rc<LoadedLibrary>>,
 }
 
@@ -135,6 +137,8 @@ pub enum ComponentAction {
     SetStack { tool: String, links: Option<Vec<AssemblyLink>> },
     /// #4339: convert these standalone tools to stacks (one undo step).
     Convert { tools: Vec<String> },
+    /// #5396: move My library to `dir` (`None`: back to the default folder).
+    SetLocation { dir: Option<PathBuf> },
 }
 
 impl State {
@@ -148,7 +152,7 @@ impl State {
             c.set(c.get().saturating_add(1));
             c.get()
         });
-        let path = self.component_lib.dir.clone().or_else(store::user_dir).map(|d| store::library_path(&d));
+        let path = self.component_lib.dir.clone().or_else(|| self.component_lib.custom.clone()).or_else(store::user_dir).map(|d| store::library_path(&d));
         let (user, error) = match &path {
             Some(p) => match store::load(p) {
                 Ok(user) => (user, None),
@@ -156,7 +160,9 @@ impl State {
             },
             None => (Vec::new(), Some("no folder for the user component library on this system".to_owned())),
         };
-        let l = Rc::new(LoadedLibrary { generation, all: component_library::with_builtins(user), path, error });
+        let (all, builtin_error) = component_library::with_builtins_checked(user);
+        let error = match (error, builtin_error) { (Some(u), Some(b)) => Some(format!("{u}; {b}")), (u, b) => u.or(b) };
+        let l = Rc::new(LoadedLibrary { generation, all, path, error });
         self.component_lib.loaded = Some(Rc::clone(&l));
         l
     }
@@ -191,12 +197,13 @@ impl State {
             ComponentAction::DeleteFromLibrary { id } => self.delete_from_library(&id),
             ComponentAction::SetStack { tool, links } => self.set_stack(&tool, links),
             ComponentAction::Convert { tools } => self.convert_tools(&tools),
+            ComponentAction::SetLocation { dir } => self.set_library_location(dir),
         };
         if self.history.done_len() != done {
             self.doc_version += 1;
         }
         match out {
-            Ok(msg) => self.status = msg,
+            Ok(msg) => *self.status = msg,
             Err(e) => self.refuse(ErrorScope::Tool, e),
         }
     }
@@ -216,8 +223,7 @@ impl State {
         if ta::component(&self.world, id).is_some() {
             return Err(format!("the document holds the tool component '{id}' already - use Sync from library"));
         }
-        let add = UpsertDocumentComponent::new(&self.world, entry.component.clone(), entry.geometry.clone())
-            .map_err(|e| e.to_string())?;
+        let add = UpsertDocumentComponent::with_row(&self.world, entry.into_row()).map_err(|e| e.to_string())?;
         self.history.begin_group(format!("Add tool component {id}"));
         self.history.execute(&self.world, add);
         let lib = self.component_library();
@@ -248,15 +254,11 @@ impl State {
     }
 
     /// A document row copies whole - its cutter facts and running data
-    /// too - under the new id, with no library link; a library entry has
-    /// no such facts.
+    /// too - under the new id, with no library link.
     fn copy_as_user(&mut self, id: &str) -> Result<String, String> {
         let row = match ta::component(&self.world, id) {
             Some(row) => row,
-            None => {
-                let e = self.library_copy(id)?;
-                DocumentComponent::new(e.component, e.geometry)
-            }
+            None => self.library_copy(id)?.into_row(),
         };
         let kind = kind_word(&row.component);
         let new_id = self.free_user_id(row.component.name(), kind);

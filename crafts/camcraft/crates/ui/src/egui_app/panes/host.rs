@@ -8,7 +8,7 @@ use camcraft_app::operation::{KindInfo, Section};
 
 use crate::state::State;
 
-use super::cmd::{Cmd, ribbon_plan, text_of, tip_of};
+use super::cmd::{Cmd, text_of, tip_of};
 use super::gates::enabled;
 use super::run::run_direct;
 use super::table::{self, Menu, TABLE};
@@ -46,11 +46,15 @@ pub struct HostGroup {
     pub commands: Vec<HostCommand>,
 }
 
-/// The ribbon: the machine-mode tabs, then the groups of the mode shown.
+/// The ribbon: the workflow tabs of the machine mode, the groups of the tab shown, and the
+/// machine modes (the host offers them in a list, as CamCraft's mode button does).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostRibbon {
+    /// The workflow tabs (Setup, 2D, 3D, Drill…, Simulate, Post): `tab.<id>`.
     pub tabs: Vec<HostTab>,
     pub groups: Vec<HostGroup>,
+    /// The machine modes (Milling, Turning…): `mode.<caption>`.
+    pub modes: Vec<HostTab>,
 }
 
 /// A stable id for any command, the registry's included.
@@ -181,39 +185,37 @@ fn command(c: Cmd, state: &State) -> HostCommand {
     }
 }
 
-/// The ribbon as the host draws it: the machine-mode tabs, then each group of the plan with
-/// every command it would show in a window wide enough (the host's ribbon folds them). The
-/// View and Theme doors are CamCraft's window's own look and panels: the host's are the
-/// window's, so they are left out.
+/// The ribbon as the host draws it: the workflow tabs of the machine mode, each group of the
+/// tab shown with every command it would show in a window wide enough (the host's ribbon folds
+/// them), and the machine modes. The View and Theme doors are CamCraft's window's own look and
+/// panels: the host's are the window's, so they are left out, as are Undo, Redo and Save (the
+/// host's title bar's; Save As is in its File menu).
 pub fn ribbon(state: &State) -> HostRibbon {
     let machine = camcraft_app::machine::kind_of(&state.world);
-    let tabs = crate::machine_modes::MACHINE_MODES
+    let shown = state.ribbon_view.active(machine);
+    let tabs = crate::ribbon_tabs::tabs_for(machine)
+        .into_iter()
+        .map(|t| HostTab { id: format!("tab.{}", t.id()), label: t.label().to_owned(), active: t == shown })
+        .collect();
+    let modes = crate::machine_modes::MACHINE_MODES
         .iter()
         .map(|(kind, caption, _)| HostTab { id: format!("mode.{caption}"), label: (*caption).to_owned(), active: *kind == machine })
         .collect();
-    let mut groups: Vec<HostGroup> = ribbon_plan(machine, &camcraft_app::ribbon::pinned_of(&state.world))
+    let groups = super::workflow::tab_plan(shown, machine, &camcraft_app::ribbon::pinned_of(&state.world))
         .into_iter()
         .filter(|g| g.title != table::VIEW)
         .map(|g| HostGroup {
             title: g.title.to_owned(),
-            // Undo, Redo and Save are the host's title bar's (Save As is in its File menu); Post
-            // has a group of its own, below.
             commands: g
                 .cells
                 .into_iter()
-                .filter(|c| {
-                    !matches!(c, Cmd::View | Cmd::Theme | Cmd::More(_) | Cmd::Undo | Cmd::Redo | Cmd::Save | Cmd::SaveAs | Cmd::Post)
-                })
+                .filter(|c| !matches!(c, Cmd::View | Cmd::Theme | Cmd::More(_) | Cmd::Undo | Cmd::Redo | Cmd::Save | Cmd::SaveAs))
                 .map(|c| command(c, state))
                 .collect(),
         })
         .filter(|g| !g.commands.is_empty())
         .collect();
-    // Post, the step after Generate, stands beside Modify (where Generate is) so the program is
-    // one click from the toolpaths, not behind the File menu.
-    let at = groups.iter().position(|g| g.title == table::MODIFY).map_or(groups.len(), |i| i + 1);
-    groups.insert(at, HostGroup { title: "Output".to_owned(), commands: vec![command(Cmd::Post, state)] });
-    HostRibbon { tabs, groups }
+    HostRibbon { tabs, groups, modes }
 }
 
 /// The File menu's rows, `None` for a separator: what CamCraft's own File menu lists, less Quit
@@ -261,9 +263,15 @@ fn static_or_live(c: Cmd, state: Option<&State>) -> HostCommand {
     }
 }
 
-/// Run a command by its id, or switch to the machine mode `mode.<caption>`. Whether the id was
-/// one of CamCraft's.
+/// Run a command by its id, show the workflow tab `tab.<id>`, or switch to the machine mode
+/// `mode.<caption>`. Whether the id was one of CamCraft's.
 pub fn run(state: &mut State, id: &str) -> bool {
+    if let Some(tab) = id.strip_prefix("tab.") {
+        let machine = camcraft_app::machine::kind_of(&state.world);
+        let Some(t) = crate::ribbon_tabs::tabs_for(machine).into_iter().find(|t| t.id() == tab) else { return false };
+        super::mode_tabs::select(state, t);
+        return true;
+    }
     if let Some(caption) = id.strip_prefix("mode.") {
         let Some((kind, ..)) = crate::machine_modes::MACHINE_MODES.iter().find(|(_, c, _)| *c == caption) else { return false };
         crate::machine_modes::set_machine_mode(state, *kind);
@@ -298,7 +306,14 @@ mod tests {
         }
         assert!(file_rows(&state).iter().flatten().all(|c| c.id != "file.quit"), "Quit is the host's");
         let ribbon = ribbon(&state);
-        assert!(ribbon.tabs.iter().filter(|t| t.active).count() <= 1);
-        assert!(ribbon.groups.iter().any(|g| g.title == table::FILE));
+        assert_eq!(ribbon.tabs.iter().filter(|t| t.active).count(), 1, "one workflow tab is shown");
+        assert!(ribbon.modes.iter().filter(|t| t.active).count() <= 1);
+        assert!(ribbon.groups.iter().any(|g| g.title == table::FILE), "Setup is the first tab");
+        // Every workflow tab is one the host can show by its id.
+        let mut state = state;
+        for t in ribbon.tabs {
+            assert!(run(&mut state, &t.id), "{} shows no tab", t.id);
+            assert!(super::ribbon(&state).tabs.iter().any(|x| x.id == t.id && x.active));
+        }
     }
 }

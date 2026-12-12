@@ -111,7 +111,7 @@ Call 2:
 |---|---|
 | What may it change in the code? | Nothing: it reads, tests and reviews; Merge `main` into a conflicting branch; Fix review findings on our branches |
 | How does it get a decision? | It sends `ASK:` with a recommendation, and the main session relays it to the maintainer session; The main session asks the maintainer; It stops that task |
-| Which merges wait for the maintainer, more than AGENTS.md "Merge law" already holds (a safety PR by the two tests of AGENTS.md **A safety PR is read from the diff**: a diff that touches `crates/motion`, `crates/pathkernel`, `crates/sim`, `crates/post`, `crates/gcode`, `crates/cl` or `assets/posts/`, or a collision or gouge check in each other crate; `P1` PRs; outside PRs; `.github/`; breaking PRs at the cut; a process PR that loosens a rule)? (more than one) | None more; Each geometry PR; Each `feat` |
+| Which merges wait for the maintainer, more than AGENTS.md "Merge law" already holds (a change that loosens a rule; a CI change that merge loop condition 5 holds; a PR with `needs-maintainer` or `held-for-merge`; an outside PR that waits for the maintainer)? (more than one) | None more; Each geometry PR; Each `feat` |
 | Until when does this setup apply? | Until the maintainer changes it; Until the main session ends; Until the task list is empty |
 
 Do not offer an option that a rule of AGENTS.md forbids. If a typed answer
@@ -179,7 +179,7 @@ Each line starts with a verb word of AGENTS.md **Orders over coor**: `REQ`,
 | main | `ORDER <task>` | Take this task of the setup, or change the order of the work |
 | main | `STATUS` | Report the state of the tasks |
 | main | `HOLD <scope>: <reason>` / `GO <what>` | Stop or resume merges or builds. The scope is `merges`, `#N` or `all`. `STOP` is read as `HOLD`. A `HOLD` ends after 4 hours unless its sender sends it again |
-| main | `FREEZE <version>` / `UNFREEZE` | A cut is in progress: merge nothing to `main` except the listed items |
+| main | `FREEZE <what>` / `UNFREEZE` | Merge nothing to `main` until `UNFREEZE`. A cut sends none (AGENTS.md **No cut freeze**) |
 | second | `ACK <what>` | It has the line and starts. This is the first answer to each `REQ`, `ORDER`, `HOLD`, `GO` and `FREEZE` |
 | second | `ACK <what> done: <result>` | The result: the review URL and its verdict, the result of a run, what it read in a failed run |
 | second | `ACK <what> refused: <rule>` | It does not do it, and the rule that forbids it. Also: it cannot continue, and why |

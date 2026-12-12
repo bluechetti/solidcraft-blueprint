@@ -293,3 +293,17 @@ fn a_reentrant_die_of_lines_and_arcs_passes_the_laws_and_a_2um_gouge_does_not() 
         "{verdict:?}"
     );
 }
+
+#[test]
+fn a_punch_with_a_repeated_vertex_cuts_as_the_punch_does() {
+    // #5610: the punch with its (0, 0) corner written twice now reads, and the wire cuts it as
+    // the punch: a repeated vertex is no geometry the wire must clear, and no annotation.
+    assert_eq!(PUNCH.matches("10\n0\n20\n0\n").count(), 1);
+    let repeated = PUNCH
+        .replacen("90\n7\n", "90\n8\n", 1)
+        .replacen("10\n0\n20\n0\n", "10\n0\n20\n0\n10\n0\n20\n0\n", 1);
+    let punch = generated(&doc(PUNCH, FIXTURE, "C110", WireSide::Punch, (20.0, 0.0), true));
+    let again = generated(&doc(&repeated, FIXTURE, "C110", WireSide::Punch, (20.0, 0.0), true));
+    assert_eq!(again.moves, punch.moves);
+    assert_eq!(again.notes, punch.notes);
+}

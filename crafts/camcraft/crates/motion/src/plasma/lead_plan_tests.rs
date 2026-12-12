@@ -40,6 +40,7 @@ fn params(leads: LeadPlan) -> PlasmaParams {
         rules: Default::default(),
         tabs: None,
         leads,
+        finish: Default::default(),
     }
 }
 

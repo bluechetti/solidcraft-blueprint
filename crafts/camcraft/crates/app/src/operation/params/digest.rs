@@ -282,6 +282,10 @@ impl OpParams {
                 if a.predrilled {
                     h.write_u8(0xC7);
                 }
+                // #1449: "pre-drilled only" (refusal) - a byte only when on.
+                if a.predrilled_only {
+                    h.write_u8(0xCF);
+                }
                 // #3745: the approach distance outside the stock - bytes
                 // only when it differs from the default, so every earlier
                 // approach keeps its digest.
@@ -318,6 +322,22 @@ impl OpParams {
                         h.write_u8(0xCC);
                         w(h, v);
                     }
+                }
+                // #4719: explicit vertical retract feed - bytes only when stated,
+                // so None keeps the digest.
+                if let Some(rf) = a.retract_feed {
+                    h.write_u8(0xCD);
+                    w(h, rf);
+                }
+                // #1449: a typed pre-drilled entry point moves the entry
+                // - bytes only when set, so every earlier approach keeps
+                // its digest.
+                if let Some(t) = a.typed_hole {
+                    h.write_u8(0xDB);
+                    for v in [t.x, t.y, t.diameter, t.bottom_z] {
+                        w(h, v);
+                    }
+                    h.write_u8(u8::from(t.exists));
                 }
                 match a.lead_out {
                     None => h.write_u8(0xFF),

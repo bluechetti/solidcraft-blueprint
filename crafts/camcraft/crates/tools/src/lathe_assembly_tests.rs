@@ -1,7 +1,7 @@
 //! #3643: lathe tool assemblies resolved to the nose-centre tip, the
 //! orientation, the turning values and the clearance bands - pinned
-//! against today's placed-mesh lathe body and the tool record, stacked
-//! in a sleeve, and refused by name.
+//! against today's placed-mesh lathe body and the tool record, and
+//! refused by name. A bar in a sleeve: `lathe_assembly_sleeve_tests`.
 
 use crate::component::{ComponentKind, CuttingItem, InsertSeat, ToolComponent};
 use crate::component_fit::FitProperty;
@@ -10,20 +10,18 @@ use crate::connection_code::ConnectionCode;
 use crate::frame::Frame;
 use crate::insert_codes::Hand;
 use crate::insert_iso1832::InsertSpec;
-use crate::insert_seat::{Clamping, HolderDesignation, HolderStyle, InsertSeatSpec};
-use crate::lathe_assembly::{
-    BodyBox, LatheAssemblyError, LatheBody, LatheNode, LatheStation, ResolvedLathe, resolve_lathe,
-};
+use crate::insert_seat::HolderDesignation;
+use crate::lathe_assembly::{BodyBox, LatheAssemblyError, LatheBody, LatheNode, LatheStation, ResolvedLathe, resolve_lathe};
 use crate::lathe_holder::{LatheBodyError, LatheClearance, LathePlacement};
 use crate::spun::SpunPoint;
 use crate::tool_assembly::{AssemblyError, AssemblyNode, Mount};
 use crate::tools::{Tool, ToolKind, catalog};
 
-fn made(id: &str, kind: ComponentKind) -> ToolComponent {
+pub(crate) fn made(id: &str, kind: ComponentKind) -> ToolComponent {
     ToolComponent::new(id, id, kind).unwrap_or_else(|e| panic!("{id}: {e}"))
 }
 
-fn insert(code: &str) -> ToolComponent {
+pub(crate) fn insert(code: &str) -> ToolComponent {
     let spec = InsertSpec::parse(code).unwrap_or_else(|e| panic!("{code}: {e}"));
     made(code, ComponentKind::CuttingItem(CuttingItem::Insert(spec)))
 }
@@ -35,11 +33,11 @@ fn holder(code: &str) -> ToolComponent {
     made(code, ComponentKind::ToolItem { mcs, seats: vec![InsertSeat { port: "CSW1".into(), spec: h.seat }] })
 }
 
-fn bx(lo: [f64; 3], hi: [f64; 3]) -> BodyBox {
+pub(crate) fn bx(lo: [f64; 3], hi: [f64; 3]) -> BodyBox {
     BodyBox { lo, hi }
 }
 
-fn body(boxes: &[BodyBox]) -> LatheBody {
+pub(crate) fn body(boxes: &[BodyBox]) -> LatheBody {
     LatheBody::boxes(boxes).unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -55,12 +53,12 @@ fn holder_boxes() -> Vec<BodyBox> {
     vec![bx([-12.5, -25.0, -125.0], [12.5, 0.0, 0.0]), bx([CRP[0] + 1.0, -25.0, -149.0], [12.5, -5.0, -125.0])]
 }
 
-fn seat_at(crp: [f64; 3]) -> ComponentGeometry {
+pub(crate) fn seat_at(crp: [f64; 3]) -> ComponentGeometry {
     let f = Frame::new(crp, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]).unwrap_or_else(|e| panic!("{e}"));
     ComponentGeometry::new(vec![("CSW1".into(), f)], None, None).unwrap_or_else(|e| panic!("{e}"))
 }
 
-fn node(
+pub(crate) fn node(
     component: ToolComponent,
     geometry: ComponentGeometry,
     mount: Option<Mount>,
@@ -69,30 +67,30 @@ fn node(
     LatheNode { node: AssemblyNode { component, geometry, mount }, body }
 }
 
-fn on(parent: usize) -> Option<Mount> {
+pub(crate) fn on(parent: usize) -> Option<Mount> {
     Some(Mount { parent, port: None, z_rot_deg: 0.0, projection_mm: None })
 }
 
 /// `holder_code` with `insert_code` in its seat at [`CRP`].
-fn turning(holder_code: &str, insert_code: &str) -> Vec<LatheNode> {
+pub(crate) fn turning(holder_code: &str, insert_code: &str) -> Vec<LatheNode> {
     vec![
         node(holder(holder_code), seat_at(CRP), None, Some(body(&holder_boxes()))),
         node(insert(insert_code), ComponentGeometry::default(), on(0), None),
     ]
 }
 
-fn ok(nodes: &[LatheNode], station: LatheStation, q: Option<u8>) -> ResolvedLathe {
+pub(crate) fn ok(nodes: &[LatheNode], station: LatheStation, q: Option<u8>) -> ResolvedLathe {
     resolve_lathe(nodes, station, q).unwrap_or_else(|e| panic!("refused: {e}"))
 }
 
-fn refused(nodes: &[LatheNode], station: LatheStation, q: Option<u8>) -> LatheAssemblyError {
+pub(crate) fn refused(nodes: &[LatheNode], station: LatheStation, q: Option<u8>) -> LatheAssemblyError {
     match resolve_lathe(nodes, station, q) {
         Ok(r) => panic!("accepted: orientation {}", r.params.orientation),
         Err(e) => e,
     }
 }
 
-fn near(a: [f64; 3], b: [f64; 3]) -> bool {
+pub(crate) fn near(a: [f64; 3], b: [f64; 3]) -> bool {
     (0..3).all(|k| (a[k] - b[k]).abs() < 1e-9)
 }
 
@@ -200,67 +198,6 @@ fn hand_and_shape_give_the_orientation_and_a_stated_one_wins() {
     // A stated orientation wins and is reported as stated.
     let r = ok(&round, LatheStation::RADIAL_SHANK, Some(6));
     assert!(r.params.stated);
-}
-
-/// A VDI sleeve (a body 60 mm deep, 30 mm about its axis) with a
-/// 25 mm boring bar 200 mm long and its insert 17 mm off the bar axis.
-fn bar_in_sleeve(z_rot_deg: f64) -> Vec<LatheNode> {
-    let sleeve = made(
-        "VDI40 sleeve",
-        ComponentKind::AdaptiveItem {
-            mcs: ConnectionCode::Vdi { d: 40 },
-            csw: ConnectionCode::Cylindrical { d: 25.0 },
-        },
-    );
-    let seat = InsertSeatSpec {
-        clamping: Clamping::P,
-        shape: crate::insert_codes::InsertShape::C,
-        style: HolderStyle::from_letter('L').unwrap_or_else(|| panic!("style")),
-        clearance: crate::insert_codes::Clearance::N,
-        hand: Hand::R,
-        size: 12,
-        thickness: None,
-    };
-    let bar = made(
-        "S25 bar",
-        ComponentKind::ToolItem {
-            mcs: ConnectionCode::Cylindrical { d: 25.0 },
-            seats: vec![InsertSeat { port: "CSW1".into(), spec: seat }],
-        },
-    );
-    let sleeve_geo = ComponentGeometry::axial("CSW", 60.0, None).unwrap_or_else(|e| panic!("{e}"));
-    let mount = Some(Mount { z_rot_deg, ..on(0).unwrap_or_else(|| unreachable!()) });
-    vec![
-        node(sleeve, sleeve_geo, None, Some(body(&[bx([-30.0, -30.0, -60.0], [30.0, 30.0, 0.0])]))),
-        node(bar, seat_at([17.0, 0.0, -201.0]), mount, Some(body(&[bx([-12.5, -12.5, -200.0], [12.5, 12.5, 0.0])]))),
-        node(insert("CNMG120408"), ComponentGeometry::default(), on(1), None),
-    ]
-}
-
-#[test]
-fn a_boring_bar_in_a_sleeve_is_judged_as_one_body() {
-    let nodes = bar_in_sleeve(0.0);
-    // A VDI root says nothing of OD or ID: the orientation is stated.
-    assert!(matches!(
-        refused(&nodes, LatheStation::AXIAL_SHANK, None),
-        LatheAssemblyError::NeedOrientation { ref name, .. } if name == "VDI40 sleeve"
-    ));
-    let r = ok(&nodes, LatheStation::AXIAL_SHANK, Some(3));
-    // The bar's MCS sits 60 mm down the sleeve; orientation 3 puts the
-    // nose centre 0.8 mm in from the CRP and 0.8 mm away from the chuck.
-    assert!(near(r.placement.tip, [16.2, 0.0, -260.2]), "{:?}", r.placement.tip);
-    let clear = r.clearance.unwrap_or_else(|| panic!("no clearance"));
-    assert!((clear.z_hi() - 260.2).abs() < 1e-6, "the sleeve is in the bands: {}", clear.z_hi());
-    // The sleeve alone stands 200 mm from the tip: the tip gap is read
-    // on the whole stack, never on the sleeve by itself.
-    let sleeve = body(&[bx([-30.0, -30.0, -60.0], [30.0, 30.0, 0.0])]);
-    let alone = r.placement.place(sleeve.facets()).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(LatheClearance::of(&alone), Err(LatheBodyError::TipAway));
-    // Turned half a turn, the insert stands behind the bar.
-    assert!(matches!(
-        refused(&bar_in_sleeve(180.0), LatheStation::AXIAL_SHANK, Some(3)),
-        LatheAssemblyError::BodyPastEdge { ref name, axis: 'X', .. } if name == "S25 bar"
-    ));
 }
 
 #[test]

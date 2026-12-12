@@ -48,6 +48,7 @@ fn params(count: u32) -> ContourParams {
         blend_turns: false, blend_radius: None,
         links: Links::PLANAR,
         picks: PathPicks::default(),
+        stock_footprint: None,
     }
 }
 

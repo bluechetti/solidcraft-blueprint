@@ -2,7 +2,9 @@
 //! Provenance: our own test layout (AGENTS.md "New tests join a directory suite", #919); each
 //! module keeps its own provenance and Gate map.
 
+mod joint_letters;
 mod plasma_laws;
+mod plasma_loop_rings;
 mod plasma_program;
 mod play_keys;
 mod play_precalc;

@@ -264,8 +264,10 @@ pub fn log_mesh_refusals(fixtures: &[MeshedFixture]) {
 /// machine's stated rotary line, each anchored through the work
 /// offset origin and judged against the source model's world facets
 /// (`multiaxis::axis_stated` - the generator judged the same line
-/// before a move existed). A stated line that is refused or that the
-/// model's faces disagree with leaves no axis here: the generator has
+/// before a move existed; the Rotary Flow kind through the scoped
+/// conflict detector, #2772, every other rotary kind through the
+/// whole-model revolution gate). A stated line that is refused or
+/// that the model's faces disagree with leaves no axis here: the generator has
 /// refused the op by name already, and a silent fall back to a free
 /// fit would judge the turning steel about a line the path never
 /// turned about. Nothing stated keeps the free fit (`axis::fit`, a
@@ -279,7 +281,8 @@ pub fn rotary_axis_of(
     op: &crate::schema::Operation,
 ) -> Option<camcraft_sim::verify::RotaryAxis> {
     use crate::operation::{OpParams, SrcRef};
-    let flow = matches!(op.params, OpParams::RotaryFlow { .. });
+    // #6462: the guided passes read their axis the flow band's way.
+    let flow = matches!(op.params, OpParams::RotaryFlow { .. } | OpParams::RotaryGuided { .. });
     if !matches!(
         op.params,
         OpParams::RotaryContour { .. } | OpParams::RotaryParallel { .. } | OpParams::RotaryOffset { .. }

@@ -45,6 +45,7 @@ fn params(bottom_z: f64, stepdown: f64, tab_height: f64) -> ContourParams {
         blend_turns: false, blend_radius: None,
         links: Links::PLANAR,
         picks: Default::default(),
+        stock_footprint: None,
     }
 }
 
@@ -151,10 +152,9 @@ fn a_level_already_at_the_tab_top_adds_no_level() {
 
 #[test]
 fn a_tab_as_tall_as_the_cut_adds_no_level() {
-    // The tab top is at Top Z or above it: each level has the tabs.
+    // The tab top is at Top Z: each level has the tabs. A taller tab is
+    // refused (#5978, `contour_tab_depth`).
     let t = contour(&square(), &params(-4.0, 2.0, 4.0)).unwrap();
-    assert_eq!(level_zs(&t), vec![-2.0, -4.0]);
-    let t = contour(&square(), &params(-4.0, 2.0, 6.0)).unwrap();
     assert_eq!(level_zs(&t), vec![-2.0, -4.0]);
 }
 

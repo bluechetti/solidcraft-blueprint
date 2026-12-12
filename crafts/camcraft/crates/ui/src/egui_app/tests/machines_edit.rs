@@ -361,3 +361,40 @@ fn a_blank_mill_swaps_its_flood_for_air_m7_and_keeps_it_through_save_and_reload(
     assert_no_commands(&h);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #5546: the colour of the painted "New blank" and the fill under it.
+fn new_blank_paint(h: &Harness<'static, ShellUi>) -> (egui::Color32, egui::Color32) {
+    let room = h.get_by_label("New blank").rect().expand(1.0);
+    let (mut flat, mut todo): (Vec<egui::Shape>, Vec<_>) = (Vec::new(), h.output().shapes.iter().map(|s| s.shape.clone()).collect());
+    while let Some(s) = todo.pop() {
+        if let egui::Shape::Vec(v) = s { todo.extend(v) } else { flat.push(s) }
+    }
+    let text = flat.iter().find_map(|s| if let egui::Shape::Text(t) = s && t.galley.text() == "New blank" { Some(t) } else { None }).unwrap_or_else(|| panic!("no painted New blank"));
+    let at = text.visual_bounding_rect().center();
+    let fill = |s: &egui::Shape| if let egui::Shape::Rect(r) = s && r.fill.a() > 0 && r.rect.contains(at) && room.contains_rect(r.rect) { Some(r.fill) } else { None };
+    let under: Vec<_> = flat.iter().filter_map(fill).collect();
+    assert_eq!(under.len(), 1, "one filled rect under New blank: {under:?}");
+    let section = text.galley.job.sections.first().map_or(text.fallback_color, |s| s.format.color);
+    (text.override_text_color.unwrap_or(if section == egui::Color32::PLACEHOLDER { text.fallback_color } else { section }), under[0])
+}
+
+/// #5546: enabled, New blank reads 4.5:1 on its fill; disabled, it stays plain.
+#[test]
+fn the_new_blank_label_reads_at_the_body_tier_on_its_fill() {
+    let mut h = harness_with_user_dir(None);
+    h.run();
+    open_machines(&mut h);
+    for (t, name) in [(theme::Tokens::DARK, "dark"), (theme::Tokens::LIGHT, "light")] {
+        theme_set(&h.state_mut().state.world, &ThemeRef::Named(name.to_owned()));
+        h.state_mut().state.machines_pane.kind_filter = Some(0);
+        h.run_steps(4);
+        assert!(theme::current() == t, "the frame is painted in the {name} theme");
+        let (ink, fill) = new_blank_paint(&h);
+        let r = crate::egui_app::contrast::ratio(ink, fill);
+        assert!(r >= crate::egui_app::contrast::BODY, "{name}: {ink:?} on {fill:?} reads {r:.2}:1");
+        h.state_mut().state.machines_pane.kind_filter = None;
+        h.run_steps(4);
+        let (off_ink, off_fill) = new_blank_paint(&h);
+        assert!(off_fill != fill && off_fill != t.accent && off_ink != theme::on_accent(&t), "{name}: disabled keeps the plain button");
+    }
+}

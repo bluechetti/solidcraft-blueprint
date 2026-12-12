@@ -40,7 +40,7 @@ fn each_builtin_holder_outline_keeps_the_steel() {
         let csw = match e.clamp {
             Clamp::Er(er) => er.name.to_owned(),
             Clamp::Weldon { bore, .. } => format!("WELDON {bore}"),
-            Clamp::Shrink { bore, .. } => format!("CYL {bore}"),
+            Clamp::Shrink { bore, .. } | Clamp::Hydraulic { bore, .. } => format!("CYL {bore}"),
         };
         let (Some(taper), Ok(csw)) = (e.taper, ConnectionCode::parse(&csw)) else { continue };
         let Ok(mcs) = ConnectionCode::parse(taper.name) else { continue };

@@ -21,8 +21,8 @@ both sit between CAD and the machine, see
 |---|---|---|---|
 | Mill | Milling 2D, Milling 3D, Drilling, Multi-axis | every milling post | VMC 3-axis, Tilt-head 5-axis, Tormach, Carvera |
 | Router | the same operations as Mill, with router options | every milling post | Tormach 24R, xsTECH, Sienci AltMill |
-| Lathe | Turning, plus the axial Drill | Fanuc Lathe, Tormach PathPilot Lathe | Turning center 2-axis, Tormach 8L, 15L, 15LX |
-| Mill-turn (live tooling) | milling and turning | every post except plasma | Multitasking 5-axis |
+| Lathe | Turning, plus the axial Drill | Fanuc Lathe, Haas Lathe, Tormach PathPilot Lathe, Centroid CNC12 Lathe (drafted) | Turning center 2-axis, Tormach 8L, 15L, 15LX |
+| Mill-turn (live tooling) | milling and turning | every milling and lathe post, except Heidenhain Klartext | Multitasking 5-axis |
 | Plasma | Plasma Profile only | Tormach PathPilot Plasma | Tormach 1300PL |
 | Wire / sinker EDM | Wire Contour (wire EDM); Sinker Burn, Side Burn (sinker EDM) | Generic ISO Wire EDM, Sodick Wire EDM (Mark 21), Sodick Wire EDM (LN2W), Agie Wire EDM (AgieVision), G-EDM Wire EDM; Sinker EDM (ISO) | Sodick ALC400G, Sodick AQ600L (complete their EDM data), AGIECUT Classic 2S (template, for the Agie Wire EDM (AgieVision) post only), G-EDM Wire EDM (template, for the G-EDM Wire EDM post; enter your travels and conditions); supply a sinker machine file |
 
@@ -34,8 +34,10 @@ material and thickness: cut feed, kerf, pierce time, abrasive delay,
 re-pierce time and pierce method. The machine check judges X/Y travel and
 feed limits, including arc extremes, and says which Z and spindle checks do
 not apply. The [Waterjet Profile](@/guide/operations/operations-waterjet.md)
-operation cuts on it, and the generic ISO abrasive waterjet post
-(`waterjet-iso.cps`) posts it.
+operation cuts on it. CamCraft does not post it yet: the post gate refuses
+a waterjet operation by name, and no built-in post serves a waterjet
+machine. The supplied `waterjet-iso.cps` runs only through the standalone
+post tool, which runs no checks.
 
 A **laser** machine file has the same rules as a waterjet file: linear X
 and Y axes, an optional Z (the focus height), and no spindle, live
@@ -43,8 +45,9 @@ tooling, rotary axis or coolant. Its tool is a **Laser head**: no spindle
 (rpm zero), a positive kerf, and no cut recipes (the operation states the
 power and the feed). The machine check judges the same X/Y travel and
 feed limits. The [Laser Profile](@/guide/operations/operations-laser.md)
-operation cuts on it. No built-in post serves a laser cutter yet, so a
-laser program is not posted.
+operation cuts on it, and the built-in **Grbl 1.1 Laser** post
+(`grbl-laser.cps`, not verified on a control) posts it. The stock
+simulation does not judge laser removal, and the post gate says so.
 
 The picker lists posts for the setup's machine kind. A loaded post also
 refuses by name any operation or move that it cannot express.
@@ -66,12 +69,51 @@ Checked against the machine file at post, when it states them: axis travel
 tool length and diameter against the tool table, changer capacity, and
 rotary letters and angles.
 
+A machine file can also state the length of a slide (`stroke`, in mm, on
+an axis). Then the check judges the whole span that a program reaches in one
+set-up, not only each position: a move from X-300 to X+300 is refused on a
+500 mm slide. Rapids and arc bulges count. A program that fits still gets a
+note, because the file does not say where the preset stands on the slide:
+check at the control that the preset leaves the whole span on the slide.
+The shipped files that name a public source for their travel state their
+strokes: the Picomax 55, the Doosan DNM 5700 (both files), the EMCO
+VMC-200, the MAXICAM S0609 and the Mikron WF3 DCM. The other shipped files
+state none, so no span is judged on them.
+
+The Z slide carries the spindle, so its span is measured at the gauge line:
+the tip Z plus the length of the tool. Two tools of different lengths in one
+set-up move the Z slide by their difference too, even on a flat program. A
+tool that states no length cannot be judged on a Z stroke, and the check
+refuses it by name. The span check runs at post, on pattern copies, in the
+NC simulation of an external program (with the installed tool length) and
+in the simulation viewer.
+
 Posts: Fanuc (the default), Haas, Siemens 840D, Heidenhain, Mazak,
-Tormach PathPilot, Doosan DNM and Makera Carvera. Machine files:
+Tormach PathPilot, Doosan DNM, Makera Carvera and Centroid CNC12 Mill (drafted). Machine files:
 `3axis-vmc`, `vmc`, `tilthead`, the Carvera pair and the Tormach mills.
 To exchange tool tables with Tormach PathPilot (`.csv`) or Hurco WinMax
 (`.TCM`), see
 [Machine tool tables](@/guide/set-up/tools.md#machine-tool-tables-tormach-pathpilot-and-hurco-winmax).
+
+The library also has the **Makera Z1 Pro** (`makera-z1-pro.mch`), which
+posts through the Makera Carvera post. Its file states X and Y ±200 mm and
+Z ±100 mm of travel, a 13000 rpm spindle, and 2000 mm/min on each axis for
+the cutting feed and the rapid.
+
+The **3040 router (FluidNC)** (`fluidnc-3040.mch`) is a mill file for a
+generic 3040 hobby router, and posts through the **FluidNC** post. The post
+writes the Grbl 1.1 words, posts drill cycles as plain moves and a tool
+change as `M0`, and its header says that the post is not verified on a
+machine. If your FluidNC configuration has a manual ATC (`atc_manual:`),
+a tool changer, an `m6_macro:` or several spindles, set the post's
+**Tool change** option to **T M6**: each tool change is then `T<n> M6`
+after a lift, without an additional `M0` stop. A manual ATC still pauses
+for you to change the tool. The machine file holds typical values, not
+the data sheet of one maker: X ±300 mm, Y ±400 mm and Z ±70 mm of travel, an 800 W spindle from
+6000 to 24000 rpm, a manual collet change, no coolant and no safe retract.
+X and Y cut at 2000 mm/min with a 2500 mm/min rapid; Z cuts at 800 mm/min
+with a 1000 mm/min rapid. Confirm each value for your own machine in the
+Machines file editor before you post.
 **Doosan DNM 5700** is the 3-axis machine; **Doosan DNM 5700 + rotary
 table** is the separate rotary configuration. Pick the one that matches
 your installed hardware.
@@ -110,7 +152,11 @@ The post reads these control and tooling settings from the machine file.
   offset of zero, and a marking head on a different machine kind. A Center
   Punch that marks with the marking head needs this block.
 - `tooling.max_tool_number` is the highest tool number of the tool table.
-  Both Heidenhain posts refuse a higher tool number by name.
+  Every post refuses a higher tool number by name, before it writes the
+  program: "tool number ... is above the machine tool table maximum ...".
+  Renumber the tool, or state the control's real limit in the machine file.
+  A machine that states no limit keeps the post's own rule. The shipped
+  Tormach PathPilot mills state 1000, and the PathPilot lathes 99.
 - `tooling.d_number: "tool-number"` makes the Siemens 840D post write a
   cutting edge D equal to the tool number T.
 - `tooling.spindle_mount` states the taper of the spindle. Each taper of
@@ -131,7 +177,10 @@ The post reads these control and tooling settings from the machine file.
 
 The **Fehlmann Picomax 55** file states its travel limits, rigid tapping,
 5 preset rows, tool numbers up to 254 and the two flags of its manual tool
-change. The library also has the
+change. It also states a cutting feed limit for each axis: 11,000 mm/min
+for X and Y and 6,000 mm/min for Z. A milling feed above the limit of an
+axis is refused at post, and the message names the move and the axis. The
+library also has the
 **Haas VF-2SS YT** (`haas-vf2ssyt.mch`), with -508 to 508 mm of Y travel.
 
 In the browser's View controls, select **Show work envelope** to draw the
@@ -188,8 +237,17 @@ operation, posting and safety rules, using its stated travel, spindle
 range and tool table. The Tormach 24R, xsTECH, Sienci AltMill, Shapeoko, X-Carve and Genmitsu
 3030-PROVer Ultra files declare this kind.
 
-Router options stay on the **Milling** tab; there is no separate Router
-tab. On the Setups page, **Sheet job** groups the sheet size, thickness,
+The library also has the **Maxicam S0609** (`maxicam-s0609.mch`), a
+router with strokes of 600 mm in X, 900 mm in Y and 100 mm in Z from the work
+origin, a 6000 mm/min rapid in X and Y, a 1.5 kW spindle, one manual tool
+position and no rigid tapping. The file states no Z rapid, spindle speed,
+feed, coolant, tool mount or safe retract, so set those on the setup where
+the job needs them. Its description records a Weihong NK105 G2 control,
+without a software version, and the file names no post: choose the post in
+the setup.
+
+Router options stay in the **Milling** workspace; there is no separate
+Router tab. On the Setups page, **Sheet job** groups the sheet size, thickness,
 Z zero, spoilboard allowance and clamp clearance. The 2D clearing pages
 offer **Corner relief** for dogbone and T-bone reliefs. These controls are
 also offered when no machine is mounted. A plain mill does not offer a
@@ -253,16 +311,22 @@ on a lathe setup).
 >   centre, that also mills with driven tools in its turret, usually with
 >   a C axis and sometimes a Y axis. This is the machine kind that
 >   CamCraft calls **Mill-turn**: the built-in `millturn.mch`
->   (Multitasking 5-axis) and the **Mill-turning** tab on the ribbon.
+>   (Multitasking 5-axis) and the **Mill-turning** workspace.
 > - **Turning on a mill**: a mill used as a lathe. The part turns in the
 >   mill spindle, the lathe tools stand on the table, and each tool has
->   its own work offset. CamCraft does not support this yet (#2580).
+>   its own work offset. A setup on a mill states this as part-in-spindle
+>   mode, over MCP only (`set_part_in_spindle`, `set_table_station`). It
+>   admits turning and an axial Drill, needs the collet's maximum rpm, and
+>   posts through the Tormach PathPilot milling post. **The collet nose and
+>   the neighbouring table tools are not checked for collisions yet**
+>   ([issue #3408](https://github.com/NeoTech/Camcraft/issues/3408)): check
+>   those clearances yourself before you run the program.
 >
 > In this guide, "mill-turn" always means the live-tooling kind.
 
 Both families are admitted: turning on the work spindle and milling with
-live tooling on the tool spindle (the C axis). Its posts are every post
-except plasma. For a live-tool move the machine's C rate is what is judged,
+live tooling on the tool spindle (the C axis). Its posts are every milling
+and lathe post except Heidenhain Klartext. For a live-tool move the machine's C rate is what is judged,
 and the work's chuck rpm limit applies to sections that run on the work
 spindle. Each shipped post script declares its dialect in
 `capabilities` (1 = milling, 2 = turning).
@@ -308,15 +372,18 @@ rotary axis`.
 ## Laser
 
 A machine file can declare the `laser` kind, and a tool can be a laser
-head. There is no laser operation yet, so you cannot cut on a laser
-machine in this release.
+head. The [Laser Profile](@/guide/operations/operations-laser.md)
+operation cuts on it. The **Grbl 1.1 Laser** post, the default for a laser
+machine, is the only post that serves it. The 3D stock simulation does not
+judge laser removal, and the post gate says so. Machine file:
+`grbl-laser.mch`.
 
 ## Wire and sinker EDM
 
 The library includes **Sodick ALC400G** (`sodick-alc400g.mch`): X/Y
 travel is 400/300 mm and U/V travel is 150/150 mm, centred on zero in
 the file. Its stated taper maximum is 25 degrees at 130 mm work height.
-The file ships an example starter set (#3214): the conditions `C110`,
+The file ships an example starter set: the conditions `C110`,
 `C120` and `C130`, guide heights 0 and 130 mm, and automatic threading.
 These are not Sodick figures. Replace them with the rows of your
 control's condition table and your machine's guide heights before you
@@ -338,7 +405,7 @@ then the first `G01`. Set Z0 at the control to the height of the upper
 head above the part. The post writes no `G20` or `G21`, because the
 LN2W control refuses `G21`: it posts millimetre documents only, and the
 unit setting of the control must be millimetres. The post writes
-a constant taper as a 4-axis program (#4075): after the `C` word it
+a constant taper as a 4-axis program: after the `C` word it
 writes `TP` (the cut's bottom above the worktable), `TN` (the cut's
 top above the worktable) and `G74`. Each cut is `G01 X Y U V`: X Y on
 the cut's bottom, U V the top minus the bottom. `G75` follows the last

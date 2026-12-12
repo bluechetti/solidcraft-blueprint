@@ -17,12 +17,14 @@ use crate::entry::{Entry3D, disc_clears, dive_room, helix_about};
 use crate::entry_arc::{arc_lead_swept, push_arc_lead, seg_dir};
 use crate::geo2d::Point2;
 use crate::geometry::Point3;
-use crate::links::{helix_turns, plan_zig_capped, push_zig};
+use crate::links::helix_turns;
 
 use super::arcs::Seg;
 use super::contour_entry::{Engage, flatten};
+use super::contour_wall_ramp::zig_segs_onto;
 use super::descent::{Lvl, dive_link, feed_down, substituted_dive};
-use super::descent_dive::{along_pass, dive_point, links_to};
+use super::descent_dive::dive_point;
+use super::descent_pass_room::{along_pass, links_to};
 use super::slots::chord_clears;
 
 /// One bore-side descent's level facts.
@@ -81,7 +83,7 @@ pub(super) fn bore_entry(b: &mut PathBuilder, eng: &Engage, s: &BoreStep, lead: 
     // on the cut's own line (M11.3 owed: one descent per level, never the
     // floor's room and a second dive while the ring has room).
     let path = flatten(e2, &[lead, walk].concat());
-    let lvl = Lvl { cen: cert, passes: plan, pass: &path, walk: None, mat_top };
+    let lvl = Lvl { cen: cert, passes: plan, pass: &path, walk: None, mat_top, lift_mat_top: mat_top };
     let fd = a.descent_feed(p.feed);
     let pf = a.plunge(p.plunge_feed);
     let cur = b.at();
@@ -118,14 +120,14 @@ pub(super) fn bore_entry(b: &mut PathBuilder, eng: &Engage, s: &BoreStep, lead: 
                     feed_down(b, d, z, top_at(b, d), m, pf);
                     dive_link(b, &lvl, d, e2, z, m)
                 }
-                None => sub(b, "the disc fits nowhere here"),
+                None => sub(b, super::entry_warn::PLUNGE_NO_ROOM),
             }
         }
         Entry3D::Ramp if a.ramp_zigs() => {
             // M11.3 B: zig-zag at the angle along the lead-in and the
             // ring - every point on a path the room law proved.
             let zf = if a.ramp_to_depth { (p.entry_top() + a.plunge_height).min(prev_z) } else { from };
-            if zig_onto(b, &path, leg, tz, zf, z, a.ramp_angle, a.ramp_max_len, fd) {
+            if zig_segs_onto(b, e2, lead, walk, leg, tz, zf, z, a.ramp_angle, a.ramp_max_len, p.tolerance, fd) {
                 None
             } else {
                 sub(b, "the lead-in and ring are too short for the entry ramp's angle and length")
@@ -160,7 +162,7 @@ pub(super) fn bore_entry(b: &mut PathBuilder, eng: &Engage, s: &BoreStep, lead: 
                 b.push(MoveKind::Rapid, Point3::new(st.x, st.y, zf), None);
                 b.push(MoveKind::Feed, Point3::new(e2.x, e2.y, z), Some(fd));
                 None
-            } else if zig_onto(b, &path, leg, tz, zf, z, angle, a.ramp_max_len, fd) {
+            } else if zig_segs_onto(b, e2, lead, walk, leg, tz, zf, z, angle, a.ramp_max_len, p.tolerance, fd) {
                 None
             } else {
                 sub(b, "the lead-in and ring are too short to ramp at the angle")
@@ -278,21 +280,4 @@ pub(super) fn level_angle(deg: f64) -> f64 {
 fn within_angle(st: Point2, e: Point2, dz: f64, deg: f64) -> bool {
     let run = (e.x - st.x).hypot(e.y - st.y);
     run > 0.0 && run.is_finite() && dz <= deg.to_radians().tan() * run
-}
-
-/// Zig-zag from `zf` down to `z` along `path` (the lead-in and the ring
-/// from its start) at `deg` degrees, each leg within `max_len`: the tool
-/// moves to the start at `tz`, rapids to `zf` and ramps. `false` (nothing
-/// pushed) when the path is too short for the angle.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn zig_onto(b: &mut PathBuilder, path: &[Point2], leg: Point2, tz: f64, zf: f64, z: f64, deg: f64, max_len: f64, fd: f64) -> bool {
-    let (Some(&e), Some((pre, n))) = (path.first(), plan_zig_capped(path, zf - z, deg, max_len)) else {
-        return false;
-    };
-    if leg.x != e.x || leg.y != e.y {
-        b.push(MoveKind::Rapid, Point3::new(e.x, e.y, tz), None);
-    }
-    b.push(MoveKind::Rapid, Point3::new(e.x, e.y, zf), None);
-    push_zig(b, &pre, n, zf, z, fd);
-    true
 }

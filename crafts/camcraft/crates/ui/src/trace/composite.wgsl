@@ -24,6 +24,9 @@ struct C {
     // lattice's own (unturned) frame; the hit maps back through it.
     turn0: vec4<f32>,
     turn1: vec4<f32>,
+    // #5354: xy the view's top-left pixel in the target (the target
+    // covers the ground under the cards; the trace is the view's alone).
+    at: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> c: C;
 @group(0) @binding(1) var<storage, read> px: array<vec4<f32>>;
@@ -41,9 +44,14 @@ struct FOut {
 };
 
 @fragment
-fn fs_composite(@builtin(position) pos: vec4<f32>) -> FOut {
+fn fs_composite(@builtin(position) frag: vec4<f32>) -> FOut {
     let vw = max(c.fwd.w, 1.0);
     let vh = max(c.right.w, 1.0);
+    // #5354: the view's own pixel; outside the view nothing was marched.
+    let pos = frag.xy - c.at.xy;
+    if (pos.x < 0.0 || pos.y < 0.0 || pos.x >= vw || pos.y >= vh) {
+        discard;
+    }
     let k = max(c.up.w, 1.0);
     let tw = max(u32(c.frame.x), 1u);
     let th = max(u32(c.frame.y), 1u);

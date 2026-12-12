@@ -46,6 +46,7 @@ fn expected(file: &str, n: u32) -> String {
         "sinumerik.cps" if n > 4 => format!("G{}", 500 + n),
         "tormach.cps" | "tormach-plasma.cps" if n > 9 => format!("G54.1 P{n}"),
         "tormach.cps" | "tormach-lathe.cps" | "tormach-plasma.cps" if n > 6 => format!("G59.{}", n - 6),
+        "haas.cps" if n > 6 => format!("G154 P{}", n - 6),
         _ => format!("G{}", 53 + n),
     }
 }
@@ -54,6 +55,7 @@ fn max_of(file: &str) -> u32 {
     match file {
         "tormach.cps" | "tormach-plasma.cps" => 500,
         "tormach-lathe.cps" => 9,
+        "haas.cps" => 105,
         _ => 6,
     }
 }
@@ -296,4 +298,29 @@ fn a_recorded_toolpath_posts_under_each_offset() {
             None => assert!(out.warnings.iter().any(|w| w.contains(&format!("setup Fixture: uses work offset {n}"))), "{n}: {:?}", out.warnings),
         }
     }
+}
+
+// #1979: the Haas post writes a G154 offset on a line of its own after the
+// safe-start block, and refuses a probe result measured in one (its
+// variables are #14001.., not the #5221.. the result block reads).
+#[test]
+fn a_haas_g154_offset_goes_on_its_own_line() {
+    let (file, cps) = post!("haas.cps");
+    let out = run(file, cps, json!(25));
+    assert!(offset_warnings(&out.warnings).is_empty(), "{:?}", out.warnings);
+    let lines: Vec<&str> = out.program.lines().collect();
+    let at = lines.iter().position(|l| *l == "G17 G90 G94 G40 G49 G80").expect("the safe start without the offset");
+    assert_eq!(lines.get(at + 1), Some(&"G154 P19"), "{}", out.program);
+    assert!(!out.program.contains("G54"), "{}", out.program);
+}
+
+#[test]
+fn a_haas_probe_measured_in_a_g154_offset_is_refused() {
+    let (_, cps) = post!("haas.cps");
+    let rec = include_str!("../recorded/streams/probe.cnc");
+    assert!(rec.contains("PARAM WorkOffset 1.000000\n"));
+    assert!(engine::run(cps, &Value::Null, rec).is_ok(), "the same probe posts in G54");
+    let e = engine::run(cps, &Value::Null, &rec.replace("PARAM WorkOffset 1.000000\n", "PARAM WorkOffset 25\n"))
+        .expect_err("refused");
+    assert!(e.to_string().contains("measured in a G154 work offset is not built"), "{e}");
 }

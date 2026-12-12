@@ -170,5 +170,16 @@ impl View3D {
             pass.set_vertex_buffer(0, self.overlay_buf.slice(..));
             pass.draw(0..6, 0..self.overlay_count);
         }
+        if self.arrow_count > 0 {
+            pass.set_pipeline(&self.pipes.arrow_pipeline);
+            pass.set_vertex_buffer(0, self.arrow_buf.slice(..));
+            pass.draw(0..3, 0..self.arrow_count);
+        }
+        // #2261: the warning marks last, over the arrows.
+        if self.mark_count > 0 {
+            pass.set_pipeline(&self.pipes.wide_pipeline);
+            pass.set_vertex_buffer(0, self.mark_buf.slice(..));
+            pass.draw(0..6, 0..self.mark_count);
+        }
     }
 }

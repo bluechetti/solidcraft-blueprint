@@ -11,7 +11,7 @@ use flecs_ecs::prelude::*;
 
 use crate::cl::Toolpath as ClPath;
 use crate::geometry::{IDENTITY_Q, Point3, Triangle};
-use crate::operation::types::{AfterOperation, AreaControls, CoolantMode, GenStamp, OpParams, SrcRef};
+use crate::operation::types::{AfterOperation, AreaControls, CoolantMode, GenStamp, GeoSel, OpParams, SrcRef};
 use crate::stock::StockShape;
 use crate::tools::Tool;
 use crate::verify::Warning;
@@ -49,29 +49,22 @@ pub struct Facets {
     pub tris: std::sync::Arc<[Triangle]>,
 }
 
-/// How many times geometry has landed on this model. M3.1's shape was
-/// `1` at import, `+1` per `UpdateModel`; M5.3 A moved the increment
-/// into `model::set_facets`, so EVERY landing moves it - a write can
-/// never leave a fresh-looking memo entry behind, because the memo key
-/// moves with the write. Restore commands (`UpdateModel::invert`, the
-/// project loader) pin the counter back to a past value while landing
-/// the exact bytes that value carried - the pairing the memo trusts.
-/// Staleness is still derived from the stamp against the live facets,
-/// never from this counter (AGENTS.md: no stored stale flags); the
-/// counter only says when a derived digest may be REUSED, not what is
-/// true. Entities without the component read as revision 0, which is
-/// exactly what pre-v20 project files meant.
+/// How many times geometry has landed on this model. M3.1's shape was `1` at import, `+1` per
+/// `UpdateModel`; M5.3 A moved the increment into `model::set_facets`, so EVERY landing moves it - a
+/// write can never leave a fresh-looking memo entry behind, because the memo key moves with the write.
+/// Restore commands (`UpdateModel::invert`, the project loader) pin the counter back to a past value
+/// while landing the exact bytes that value carried - the pairing the memo trusts. Staleness is still
+/// derived from the stamp against the live facets, never from this counter (AGENTS.md: no stored stale
+/// flags); the counter only says when a derived digest may be REUSED, not what is true. Entities
+/// without the component read as revision 0, which is exactly what pre-v20 project files meant.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Revision(pub u64);
 
-/// The newest derived geometry signature of a model, paired with the
-/// revision it describes (M5.3 A). Valid exactly while `rev` is the live
-/// revision counter (which `set_facets` moves with every landing) and
-/// gated on the facets still being mounted. Derived state, never a
-/// stored stale flag: correctness is independent of hits (the
-/// FEATURES_CACHE law), and as a component it dies with the entity it
-/// describes - no cache outlives its subject. Not serialized: a fresh
-/// world re-derives on first read.
+/// The newest derived geometry signature of a model, paired with the revision it describes (M5.3 A).
+/// Valid exactly while `rev` is the live revision counter (which `set_facets` moves with every landing)
+/// and gated on the facets still being mounted. Derived state, never a stored stale flag: correctness
+/// is independent of hits (the FEATURES_CACHE law), and as a component it dies with the entity it
+/// describes - no cache outlives its subject. Not serialized: a fresh world re-derives on first read.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GeoSig {
     pub rev: u64,
@@ -89,6 +82,26 @@ pub struct FeatureNamesMemo {
     pub table: std::sync::Arc<crate::geometry::feature::FeatureNames>,
 }
 
+/// Why a STEP import kept a coarser mesh than `step::CHORD_CAP` (#4670).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoarseCause {
+    /// Budget-limited or file tolerance; advising a larger STEP facet budget can help.
+    #[default]
+    General,
+    /// A face hit the refinement evaluation cap (#1592); a larger facet budget does not help.
+    EvalCap,
+    /// A curved face could not be measured (#2733); a larger facet budget does not help.
+    Unmeasured,
+}
+
+impl CoarseCause {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::General)
+    }
+}
+
 /// A model whose mesh stands for its curved surfaces more coarsely than
 /// the STEP importer promises (#864): `chord_mm` is the chord error the
 /// import actually kept, always above `step::CHORD_CAP`. Present ONLY on
@@ -103,6 +116,8 @@ pub struct ReducedFidelity {
     pub chord_mm: f64,
     /// File tolerance alone caused this chord; false keeps the strict law.
     pub file_tolerance: bool,
+    /// Why the STEP import kept a coarser mesh (#4670).
+    pub cause: CoarseCause,
 }
 
 /// A person vouched for this model's mesh while it was of unknown fidelity
@@ -184,6 +199,10 @@ pub struct SourceFaces {
     pub len: usize,
     pub record: std::sync::Arc<crate::geometry::source_faces::SourceFaces>,
 }
+
+/// The B-rep face table of a STEP model (#6594): valid at (`rev`, `len`) as `SourceFaces` is, kept in memory only; read and written only through `brep_faces::{of, set}`.
+#[derive(Component, Debug, Clone)]
+pub struct BrepFaces { pub rev: u64, pub len: usize, pub table: std::sync::Arc<crate::geometry::brep_faces::BrepFaces> }
 
 /// Selection marker (tag). Only `SelectEntity` writes it (AGENTS.md: changes
 /// go through commands); the tree and viewport read it to highlight.
@@ -305,6 +324,17 @@ pub struct ToolDef {
 pub struct ToolPickerRevisions {
     pub(crate) tools: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) machines: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+pub(crate) type FirstTraverseSlots =
+    std::sync::Mutex<(u64, std::collections::HashMap<(u64, u64), std::sync::Arc<Vec<crate::verify::Warning>>>)>;
+
+/// Revision-keyed cache of live first-traverse clearance warnings (#5886),
+/// shared across UI frames so unchanged frames do not clone meshes.
+#[derive(Component, Clone, Default)]
+pub struct FirstTraverseCache {
+    pub(crate) rev: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) slots: std::sync::Arc<FirstTraverseSlots>,
 }
 
 /// A tool's modelled body (#368): a holder or assembly mesh (a vendor
@@ -433,6 +463,8 @@ pub struct LibraryRef {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct InsertRunning {
     pub tool_material: Option<camcraft_tools::cutting::ToolMaterial>,
+    /// #6120: insert grade (kept separate from the cutter body material).
+    pub insert_grade: Option<String>,
     pub cutting: Vec<camcraft_tools::cutting_rows::CuttingRow>,
 }
 
@@ -531,11 +563,20 @@ pub struct ToolAssembly(pub Vec<AssemblyLink>);
 /// the datum on the `C` platter centre. Read through
 /// [`crate::setup_trunnion`]; written only by `SetSetupTrunnion`, the
 /// datum transfer and the project loader.
+/// `wcs_from_pivot` (#5455) is the setup's WCS origin from the point its
+/// work-turning rotary pivots about (a point of the rotary line; for two
+/// rotaries, where their lines meet), mm along the document axes: the
+/// swing clauses measure the sweep from `origin - wcs_from_pivot`.
+/// `None`, the default and every earlier file, states none: the clauses
+/// read the WCS origin as the pivot, and the post says so. Read through
+/// [`crate::posting::swing_pivot`]; written only by
+/// `SetSetupWcsFromPivot`, `SetWcsOrigin` (which restates it by the
+/// origin's move, so the pivot stays put) and the project loader.
 /// `order` (#3447) is the setup's place in the program: `CreateSetup`
 /// writes the next number, so a setup added later posts later whatever
 /// its name. `None`, every earlier file, sorts first and by name
-/// ([`crate::setup::setups`]). Written only by `CreateSetup` and the
-/// project loader.
+/// ([`crate::setup::setups`]). Written only by `CreateSetup`,
+/// `ReorderSetup` (#3484) and the project loader.
 #[derive(Component, Debug, Clone, PartialEq)]
 pub struct SetupDef {
     pub stock: String,
@@ -545,6 +586,8 @@ pub struct SetupDef {
     pub part_alignment: Option<Location>,
     pub machine: Option<MachineDef>,
     pub post: Option<PostRef>,
+    /// #6542: who chose `post` (`Default` for every earlier file with a built-in post).
+    pub post_source: crate::post_source::PostSource,
     pub relative_to: Option<String>,
     pub stock_source: Option<crate::setup_stock::StockSource>,
     pub post_options: Option<PostOptions>,
@@ -555,6 +598,7 @@ pub struct SetupDef {
     pub part_in_spindle: Option<crate::part_in_spindle::PartInSpindle>,
     pub trunnion_pivot: Option<[f64; 3]>,
     pub work_datum: Option<crate::setup_trunnion::WorkDatum>,
+    pub wcs_from_pivot: Option<[f64; 3]>,
     pub order: Option<u32>,
 }
 
@@ -631,6 +675,26 @@ pub struct Operation {
     /// the post (and the program sim that judges it) skip it; it still
     /// generates, and un-suppressing restores it as it was.
     pub suppressed: bool,
+}
+
+/// Why the last generation of an operation failed (#4480). Written only by
+/// the `RecordGenerationFailure` command; a successful `GenerateOperation`
+/// removes it. The old cache (if any) stays for reference, but the post
+/// refuses the operation while the record applies. The record applies only
+/// while the live inputs still have its stamp (see `operation::failure`).
+#[derive(Component, Debug, Clone, PartialEq)]
+pub struct GenFailure {
+    /// The stamp of the inputs that the failed run read. Inputs that
+    /// cannot be stamped (the stock or the source is gone) get no record.
+    pub stamp: GenStamp,
+    /// The refusal, in the generator's words.
+    pub message: String,
+    /// The spot that the refusal names, world coordinates, if any.
+    pub at: Option<[f64; 3]>,
+    /// The program ahead was not ready (previous-operations rest mode):
+    /// the record then applies only while that stays true, so a repair of
+    /// the operation ahead ends it, also when it gives the same path.
+    pub ahead: bool,
 }
 
 /// User-facing operation label, explicit position within its setup, and
@@ -710,6 +774,20 @@ pub struct ModelGroupDef {
     pub members: Vec<String>,
 }
 
+/// A named pick list of the document (#5985), shared by reference. The
+/// entity's [`Name`] is the stable key `GeometryN`; the label is what a
+/// person sees. It belongs to the document, not to a setup, and has no
+/// type: each operation's kind decides what the picks mean.
+#[derive(Component, Debug, Clone, PartialEq)]
+pub struct GeometryDef {
+    /// User-facing label, unique among geometries.
+    pub label: String,
+    /// Stable display position among geometries.
+    pub order: u32,
+    /// The picks, never empty, without repeats.
+    pub items: Vec<GeoSel>,
+}
+
 /// The cached result of generating an operation: the path plus the
 /// warnings `verify` attached to it. Deleting the operation entity frees
 /// both through the Rust-owned drop hooks (AGENTS.md resource invariant).
@@ -763,24 +841,7 @@ pub struct MachineDef {
     pub machine: Option<crate::machine::def::Machine>,
 }
 
-/// Which post script the document runs (M3.3 A/B), a flecs singleton
-/// like `MachineDef`: setup furniture, never a browser row.
-/// `Builtin` is the app's own shipped default - the first registry
-/// entry, and the meaning of a project file with no post choice at
-/// all; `Named` addresses a shipped registry entry by name (M3.3 B:
-/// names are stable across registry growth, indices are not, so the
-/// document stores the name); `File` names the user's `.cps` by path -
-/// all validated when selected (the `SelectPost` constructor compiles
-/// files, checks names against the registry), re-read at post time and
-/// refused by name if they went missing, never silently swapped back
-/// to the default.
-#[derive(Component, Debug, Clone, Default, PartialEq)]
-pub enum PostRef {
-    #[default]
-    Builtin,
-    Named(String),
-    File(String),
-}
+pub use crate::post_source::PostRef; // moved with its source record (#6542)
 
 /// Per-post declared script option overrides (`declaredOptions`), keyed by
 /// canonical post key (`builtin:<Name>` or `file:<Path>`). Empty maps are pruned
@@ -1013,15 +1074,13 @@ pub struct ProgramInfo {
     pub comment: Option<String>,
 }
 
-/// The thread-output choice of [`PostOptions`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ThreadingOutput {
-    /// Every pass as synchronized G32 moves - the stream's own passes.
-    #[default]
-    G32Passes,
-    /// One G76 multi-pass threading cycle per thread record.
-    G76Cycle,
-}
+/// Document work-offset pick when no setup is declared (#6132; 0-based, `None` = offset 1).
+#[derive(Component, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DocumentWorkOffset(pub Option<usize>);
+
+#[path = "schema_post_enums.rs"]
+mod post_enums;
+pub use post_enums::ThreadingOutput;
 
 /// Which theme the user wears (M6.1 C), a flecs singleton. Since #877 a
 /// user preference, not a document setting: `app::prefs` keeps it per
@@ -1119,6 +1178,7 @@ pub fn register_schema(world: &World) {
     world.component::<MeshOpen>();
     world.component::<SolidRanges>();
     world.component::<SourceFaces>();
+    world.component::<BrepFaces>();
     world.component::<Selected>();
     world.component::<StockDef>();
     world.component::<StockSourceOnly>();
@@ -1129,6 +1189,7 @@ pub fn register_schema(world: &World) {
     world.component::<WcsFlip>();
     world.component::<ToolDef>();
     world.component::<ToolPickerRevisions>();
+    world.component::<FirstTraverseCache>();
     world.component::<ToolBody>();
     world.component::<ToolCutter>();
     world.component::<DocumentComponents>();
@@ -1138,15 +1199,18 @@ pub fn register_schema(world: &World) {
     world.component::<ProgramEntry>();
     world.component::<PatternDef>();
     world.component::<ModelGroupDef>();
+    world.component::<GeometryDef>();
     world.component::<Toolpath>();
+    world.component::<GenFailure>();
     world.component::<Units>();
     world.component::<MachineDef>();
     world.component::<PostRef>();
+    world.component::<crate::post_source::PostSource>();
     world.component::<PostOptions>();
     world.component::<ThemeRef>();
-    world.component::<PostOptions>();
     world.component::<PostScriptOptions>();
     world.component::<ProgramInfo>();
+    world.component::<DocumentWorkOffset>();
     world.component::<ColorVision>();
     world.component::<WorkMaterialDef>();
     world.component::<RibbonPins>();

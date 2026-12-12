@@ -28,7 +28,7 @@ fn square() -> (Vec<Piece>, Vec<Point2>) {
 }
 
 fn stretch<'a>(pieces: &'a [Piece], nominal: &'a [Point2]) -> Stretch<'a> {
-    Stretch { start: p(5.0, -2.0), pieces, ride: (2.0, 42.0), small: false, nominal, closed: true, lap: 40.0 }
+    Stretch { start: p(5.0, -2.0), pieces, ride: (2.0, 42.0), small: false, nominal, closed: true, lap: 40.0, detours: Vec::new() }
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn a_corner_on_the_seam_is_slowed_at_both_ends_of_the_ride() {
         Piece::Line(p(0.0, 0.0)),
     ];
     let nominal = vec![p(0.0, 0.0), p(10.0, 0.0), p(10.0, 10.0), p(0.0, 10.0)];
-    let st = Stretch { start: p(-2.0, 0.0), pieces: &pieces, ride: (2.0, 42.0), small: false, nominal: &nominal, closed: true, lap: 40.0 };
+    let st = Stretch { start: p(-2.0, 0.0), pieces: &pieces, ride: (2.0, 42.0), small: false, nominal: &nominal, closed: true, lap: 40.0, detours: Vec::new() };
     let rules = PathRules {
         corner: Some(CornerRule { angle: 100.0, feed: 0.5, before: 1.0, after: 1.0, thc_lock: false }),
         ..PathRules::default()

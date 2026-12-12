@@ -150,6 +150,19 @@ fn a_file_over_the_browser_read_limit_is_refused_before_it_is_read() {
 }
 
 #[test]
+fn single_machine_and_post_picks_refuse_more_than_32_mib_before_reading() {
+    let limit = f64::from(32_u32 << 20);
+    for (purpose, name) in [(PickFor::Machine, "large.mch"), (PickFor::Post, "large.cps")] {
+        assert_eq!(file_pick::too_big_for_pick(purpose, name, limit), None);
+        let why = file_pick::too_big_for_pick(purpose, name, limit + 1.0).expect("one byte over");
+        assert!(why.starts_with(name) && why.contains("32 MiB read limit"), "{why}");
+    }
+    for (purpose, name) in [(PickFor::Model, "large.stl"), (PickFor::Project, "large.camproj")] {
+        assert_eq!(file_pick::too_big_for_pick(purpose, name, limit + 1.0), None);
+    }
+}
+
+#[test]
 fn a_chooser_asked_for_by_a_click_opens_inside_that_click() {
     // Safari opens a file chooser only while the user's click is handled:
     // the actions that open one run at the end of the clicked frame

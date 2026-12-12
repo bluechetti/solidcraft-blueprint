@@ -42,10 +42,16 @@ fn each_builtin_taper_holder_reads_back_as_its_shape() {
     let (mut n, mut covered) = (0, 0);
     for e in library() {
         let Some(taper) = e.taper else { continue };
+        // The shape editor has no hydraulic kind: a hydraulic chuck's
+        // straight body is its own outline, pinned in
+        // holder_library_hydraulic_tests.rs (#3919 slice 9).
+        if matches!(e.clamp, Clamp::Hydraulic { .. }) {
+            continue;
+        }
         let csw = match e.clamp {
             Clamp::Er(er) => ConnectionCode::parse(er.name),
             Clamp::Weldon { bore, .. } => ConnectionCode::parse(&format!("WELDON {bore}")),
-            Clamp::Shrink { bore, .. } => ConnectionCode::parse(&format!("CYL {bore}")),
+            Clamp::Shrink { bore, .. } | Clamp::Hydraulic { bore, .. } => ConnectionCode::parse(&format!("CYL {bore}")),
         };
         let (Ok(mcs), Ok(csw)) = (ConnectionCode::parse(taper.name), csw) else { continue };
         let kind = ComponentKind::AdaptiveItem { mcs, csw };
@@ -66,7 +72,7 @@ fn each_builtin_taper_holder_reads_back_as_its_shape() {
         let (nose_d, largest_d) = match e.clamp {
             Clamp::Er(er) => (er.nut_d, er.nut_d),
             Clamp::Weldon { body_d, .. } => (body_d, body_d),
-            Clamp::Shrink { nose_d, body_d, .. } => (nose_d, body_d),
+            Clamp::Shrink { nose_d, body_d, .. } | Clamp::Hydraulic { nose_d, body_d, .. } => (nose_d, body_d),
         };
         assert!((s.nose_d - nose_d).abs() < 1e-9 && (s.largest_d - largest_d).abs() < 1e-9, "{}: the library's steel, not {s:?}", e.name());
         // An Apply of the values as read writes the outline the copy has.

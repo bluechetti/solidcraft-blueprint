@@ -31,6 +31,7 @@ pub const INPUTS: &[&str] = &[
     "examples/",
     "crates/ui/src/egui_app/",
     "crates/ui/src/operations.rs",
+    "crates/ui/src/ribbon_tabs.rs",
     "crates/app/src/operation/types/sel.rs",
     "crates/app/src/operation/types/height.rs",
     "crates/app/src/operation/kinds.rs",
@@ -39,10 +40,12 @@ pub const INPUTS: &[&str] = &[
     "crates/app/src/posting_files.rs",
     "crates/app/src/posting_sim.rs",
     "crates/app/src/stock_sim_rotary.rs",
+    "crates/app/tests/first_4axis_part_right_side.rs",
     "crates/geometry/src/geometry/units.rs",
     "crates/sim/src/stock_sim/cut.rs",
     "crates/motion/src/multiaxis/rotary.rs",
     "crates/post/src/post/js_host.rs",
+    "crates/post/src/post/work_offset.rs",
 ];
 
 /// What a missing tool does to the step: a visible `SKIP` row (quick, batch) or a `FAIL` row (release:
@@ -111,7 +114,7 @@ pub fn missing(t: &Tools) -> Vec<String> {
     }
     if t.zola.is_none() {
         out.push(format!(
-            "zola (install zola {ZOLA_VERSION} from https://github.com/getzola/zola/releases/tag/v{ZOLA_VERSION}, sha256 in release.yml \"Install pinned Zola\"; put it on PATH or set ZOLA=<path>)"
+            "zola (install zola {ZOLA_VERSION} from https://github.com/getzola/zola/releases/tag/v{ZOLA_VERSION}, sha256 in build-site.yml \"Install pinned Zola\"; put it on PATH or set ZOLA=<path>)"
         ));
     }
     if t.node.is_none() {
@@ -131,7 +134,7 @@ pub fn verdict(gone: &[String], mode: Missing) -> (bool, String) {
 
 /// A note when the found zola is not the pinned one.
 pub fn zola_note(v: &str) -> Option<String> {
-    (!v.contains(ZOLA_VERSION)).then(|| format!("note: {v}, release.yml pins zola {ZOLA_VERSION}"))
+    (!v.contains(ZOLA_VERSION)).then(|| format!("note: {v}, build-site.yml pins zola {ZOLA_VERSION}"))
 }
 
 /// The lines that the gate prints under the step's number: the command, and the missing-tool rule of

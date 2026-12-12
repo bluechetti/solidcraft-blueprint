@@ -15,6 +15,7 @@ use camcraft_app::machine::library::MachineSource;
 use camcraft_app::operation::{OpStatus, SrcRef};
 use camcraft_app::post::cnc::Record;
 use camcraft_app::posting;
+use camcraft_app::schema::PostRef;
 use camcraft_app::project::save_text;
 use camcraft_app::setup_mount::document_machine;
 
@@ -324,4 +325,63 @@ fn guided_finish_revalidates_and_refusal_preserves_redo() {
     assert_eq!(save_text(&world).expect("refusal"), before);
     assert!(history.redo(&world));
     assert!(setup::wcs_entity(&world, None).is_some());
+}
+
+#[test]
+fn guided_unknown_post_is_refused_by_name_and_changes_nothing() {
+    let (world, mut history) = legacy_world();
+    let before = save_text(&world).expect("before");
+    let draft = SetupGuideDraft {
+        post: Some(PostRef::Named("No Such Post".into())),
+        ..Default::default()
+    };
+    let Err(CommandError::Invalid(why)) = draft.finish(&world, &mut history) else {
+        panic!("an unknown post must be refused");
+    };
+    assert!(why.contains("No Such Post") && why.contains("not in the registry"), "{why}");
+    assert_eq!(save_text(&world).expect("unchanged"), before);
+}
+
+#[test]
+fn guided_post_that_does_not_serve_the_machine_is_refused_by_name() {
+    let (world, mut history) = legacy_world();
+    let before = save_text(&world).expect("before");
+    // The document's machine is a mill; a lathe post does not serve it.
+    let lathe = *posting::LATHE_POSTS.first().expect("a lathe post ships");
+    let own_machine = SetupGuideDraft {
+        machine: Some(MachineSource::Builtin("VMC 3-axis")),
+        post: Some(PostRef::Named(lathe.into())),
+        confirm_unassigned_operations: true,
+        ..Default::default()
+    };
+    let followed = SetupGuideDraft {
+        machine: None,
+        ..own_machine.clone()
+    };
+    for draft in [own_machine, followed] {
+        let Err(CommandError::Invalid(why)) = draft.finish(&world, &mut history) else {
+            panic!("a post that does not serve the machine must be refused");
+        };
+        assert!(why.contains(lathe) && why.contains("does not serve"), "{why}");
+        assert_eq!(save_text(&world).expect("unchanged"), before);
+    }
+}
+
+#[test]
+fn guided_serving_post_is_accepted_and_lands_in_the_setup() {
+    let (world, mut history) = legacy_world();
+    let mill = posting::BUILTINS
+        .iter()
+        .map(|(n, _)| *n)
+        .find(|n| posting::post_serves(n, camcraft_app::machine::Kind::Mill))
+        .expect("a mill post ships");
+    let draft = SetupGuideDraft {
+        machine: Some(MachineSource::Builtin("VMC 3-axis")),
+        post: Some(PostRef::Named(mill.into())),
+        confirm_unassigned_operations: true,
+        ..Default::default()
+    };
+    let name = draft.finish(&world, &mut history).expect("a serving post");
+    let def = setup::def_of(&world, &name).expect("the new setup");
+    assert_eq!(def.post, Some(PostRef::Named(mill.into())));
 }

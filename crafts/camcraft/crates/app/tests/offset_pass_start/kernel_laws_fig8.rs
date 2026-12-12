@@ -230,9 +230,12 @@ fn fig8_pocket_3d_readings_of_the_old_planner_light() {
     pocket_3d(1);
 }
 
+// Since #5439 the fallback ramp keeps the arcs of its path and posts them
+// as arc moves with a Z word; the measure counts each such entry as a
+// helix (#5756).
 const FIG8_CONTOUR: &[Row] = &[
     ("fig8 Outside wall",
-     "lifts 2 named 0 re 2 | cross 0 leave 0 | entry air 0 hole 0 col 0 solid 3 (plunge 0 ramp 3 helix 0 rapid 0) | over 1 worst 45 full 0 | fallback 2",
+     "lifts 2 named 0 re 2 | cross 0 leave 0 | entry air 0 hole 0 col 0 solid 3 (plunge 0 ramp 1 helix 2 rapid 0) | over 1 worst 45 full 0 | fallback 2",
      "link L6"),
 ];
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Test of post-merge-skip.sh's docs-only rule (#4054): builds a throwaway repo,
-# commits one change set per case, and checks skip (exit 0) or run (exit 1).
+# Test of post-merge-skip.sh: builds a throwaway repo, commits one change set
+# per case, and checks skip (exit 0) or run (exit 1). The docs-only rule
+# (#4054) is the only skip: a cut in progress never skips a run (#5684).
 # Usage: bash .github/scripts/test-post-merge-skip.sh   (SCRIPT overrides the script)
 # Provenance: our own AGENTS.md "The post-merge gate".
 set -uo pipefail
@@ -9,8 +10,8 @@ script="${SCRIPT:-$here/post-merge-skip.sh}"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# A fake gh that finds no cut run and no release PR, so only the docs rule decides.
-printf '#!/usr/bin/env bash\nexit 0\n' >"$tmp/gh"
+# A fake gh that reports a cut run and an open release PR to each question.
+printf '#!/usr/bin/env bash\necho release/v9.9.0\n' >"$tmp/gh"
 chmod +x "$tmp/gh"
 
 repo="$tmp/repo"

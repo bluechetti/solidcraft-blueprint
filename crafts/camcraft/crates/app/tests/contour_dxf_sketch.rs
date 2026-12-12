@@ -16,6 +16,10 @@ mod sketch_area;
 mod sketch_area_rules;
 #[path = "contour_dxf_sketch/sketch_area_kept.rs"]
 mod sketch_area_kept;
+#[path = "contour_dxf_sketch/sketch_area_lost_loop.rs"]
+mod sketch_area_lost_loop;
+#[path = "contour_dxf_sketch/sketch_area_lost_loop_cache.rs"]
+mod sketch_area_lost_loop_cache;
 #[path = "contour_dxf_sketch/sketch_area_mcp.rs"]
 mod sketch_area_mcp;
 // #4581: move sketch chains between layers, split a multi-part profile.
@@ -24,6 +28,9 @@ mod sketch_edit;
 
 #[path = "contour_dxf_sketch/closed_chamfer.rs"]
 mod closed_chamfer;
+// #5441: a profile in a 3+2 setup lies on the setup top plane.
+#[path = "contour_dxf_sketch/sketch_3plus2.rs"]
+mod sketch_3plus2;
 
 use flecs_ecs::prelude::World;
 use serde_json::{Value, json};
@@ -400,5 +407,7 @@ fn open_chain_safety_refuses_side_compensation_and_g41_by_name() {
 
 #[path = "contour_dxf_sketch/open_chain_side.rs"]
 mod open_chain_side;
+#[path = "contour_dxf_sketch/open_chain_comp.rs"]
+mod open_chain_comp;
 #[path = "contour_dxf_sketch/open_side_json_contract.rs"]
 mod open_side_json_contract;
