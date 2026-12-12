@@ -202,17 +202,12 @@ pub fn apply(entry: &Entry, on: bool) -> Result<(), String> {
         }
         Entry::Registry { command, .. } => {
             let args = registry_args(on.then_some(command.as_str()));
-            let mut reg = std::process::Command::new("reg");
+            let mut reg = dutchman_core::background_command("reg");
             reg.args(&args)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
-            #[cfg(windows)]
-            {
-                // No console window flashing up behind the app.
-                std::os::windows::process::CommandExt::creation_flags(&mut reg, 0x0800_0000);
-            }
-            match reg.status() {
+            match dutchman_core::activity::status(&mut reg, "turn Start at login on or off") {
                 Ok(status) if status.success() || !on => Ok(()),
                 Ok(status) => Err(format!("reg failed: {status}")),
                 Err(e) => Err(format!("cannot run reg: {e}")),
@@ -240,7 +235,7 @@ pub fn set(on: bool) -> Result<(), String> {
             .filter(|path| path.is_absolute())
             .unwrap_or_else(|| home.join(".config"))
     });
-    let command = command(&exe, appimage.as_deref());
+    let command = command(crate::sync_entry::reexec_program(&exe), appimage.as_deref());
     apply(&entry(Os::current(), &command, &home, &config_home), on)
 }
 

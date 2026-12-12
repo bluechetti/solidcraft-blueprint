@@ -1,5 +1,6 @@
 //! End-to-end checks of the `dutchman` binary.
-
+// Tests run their programs directly.
+#![allow(clippy::disallowed_methods)]
 // Test helpers outside `#[test]` functions are not covered by clippy.toml's test allowances.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
@@ -550,23 +551,19 @@ fn inspect_json_shows_what_would_map_without_writing() {
     let report = json_of(&out);
     assert_eq!(report["schema"], "dutchman.inspect/1");
     assert_eq!(report["geometry"]["bodies"], 1);
-    assert_eq!(report["mode"], "import");
-    assert_eq!(report["verification"]["status"], "flattened");
+    // The synthetic sheet cannot supply an imported body; its sketch is what is written.
+    assert_eq!(report["mode"], "history");
     assert_eq!(report["history"]["mapped"], 1);
     assert_eq!(report["history"]["total"], 1);
     let feature = &report["history"]["features"][0];
     assert_eq!(feature["kind"], "sketch");
     assert_eq!(feature["status"], "mapped");
-    // Its one body is a sketch's, which no conversion can write; inspect says so.
     assert_eq!(
         report["conversion"],
-        serde_json::json!({"possible": false,
-            "reason": "the model has no solids or surfaces SolidCraft can import"})
+        serde_json::json!({"possible": true, "reason": null})
     );
     let text = dutchman(&["inspect", &fixture("design_sketch_constraints.f3d")]);
-    assert!(String::from_utf8_lossy(&text.stdout).contains(
-        "would write: nothing; converting it fails: the model has no solids or surfaces"
-    ));
+    assert!(!String::from_utf8_lossy(&text.stdout).contains("converting it fails"));
     let cube = json_of(&dutchman(&[
         "inspect",
         "--json",
@@ -677,6 +674,14 @@ fn formats_markdown_matches_the_formats_page() {
     let out = dutchman(&["formats", "--markdown"]);
     assert!(out.status.success(), "{out:?}");
     let table = String::from_utf8(out.stdout).unwrap();
+    let readme = include_str!("../../../README.md");
+    let generated = readme
+        .split_once("<!-- formats: generated from dutchman formats --markdown -->")
+        .unwrap()
+        .1
+        .split_once("<!-- /formats -->")
+        .unwrap()
+        .0;
     let page = include_str!("../../../docs/formats.md");
     let block = page
         .split_once("<!-- formats: generated from dutchman formats --markdown -->")
@@ -697,6 +702,11 @@ fn formats_markdown_matches_the_formats_page() {
     };
     assert_eq!(
         rows(&table),
+        rows(generated),
+        "Regenerate README.md with dutchman formats --markdown"
+    );
+    assert_eq!(
+        rows(&table),
         rows(block),
         "Update the table in docs/formats.md: dutchman formats --markdown"
     );
@@ -714,7 +724,7 @@ fn formats_describes_the_included_board_module() {
             ".PcbDoc",
             ".PrjPcb",
             ".kicad_pcb",
-            "included in every Dutchman download",
+            "bundled with the app and command-line packages",
             "KiCad 9 and 10",
             "20241229",
         ] {
@@ -962,6 +972,13 @@ fn convert_all_converts_a_folder_and_reports_each_file() {
     assert!(out_dir.join("parts").join("block.sc").is_file());
     // The whole text report, every loss in full, beside the designs.
     let log = std::fs::read_to_string(out_dir.join("dutchman.log")).unwrap();
+    assert_eq!(
+        log.lines().next(),
+        Some(dutchman::identity::header(&report).as_str())
+    );
+    for key in ["version", "commit", "solidcraft_target", "os", "arch"] {
+        assert!(report.get(key).is_some(), "{key}");
+    }
     assert!(
         log.contains("converted") && log.contains("cube.f3d"),
         "{log}"
@@ -1511,7 +1528,7 @@ fn a_build_without_freecad_says_where_freecad_files_convert() {
     assert_eq!(
         report["error"]["message"],
         "this build leaves FreeCAD files out (built without the `freecad` feature); \
-         Dutchman's release builds convert them: https://github.com/dutchman-cad/dutchman/releases"
+         Dutchman's release builds convert them: https://dutchmancad.xyz/download"
     );
     assert_eq!(report["error"]["upstream"], serde_json::Value::Null);
     assert!(!output.exists());
@@ -4597,4 +4614,90 @@ fn models_supplied_module_conversion() {
     assert_eq!(report["board_model_sources"]["standard"], 0);
     assert_eq!(report["board_model_sources"]["missing"], 0);
     assert!(output.join("user-like.solidcraft").is_file());
+}
+
+#[test]
+fn a_folder_run_keeps_its_activity_log_beside_dutchman_log_only_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let design = project.join("cube.f3d");
+    std::fs::copy(fixture("generated_unit_cube.f3d"), &design).unwrap();
+    let run = |out_dir: &std::path::Path, asked: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dutchman"));
+        command
+            .env("DUTCHMAN_NO_TRASH", "1")
+            .env("DUTCHMAN_SOLIDCRAFT_SEARCH", "none")
+            .env_remove("DUTCHMAN_ACTIVITY_LOG")
+            .env_remove("DUTCHMAN_FEATURE_ACTIVITY_LOG");
+        if asked {
+            command.env("DUTCHMAN_FEATURE_ACTIVITY_LOG", "1");
+        }
+        let out = command
+            .args(["convert-all", "--json", "--no-verify", "--out-dir"])
+            .arg(out_dir)
+            .arg(&project)
+            .test_output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+    };
+
+    let off = dir.path().join("off");
+    run(&off, false);
+    assert!(off.join("dutchman.log").is_file());
+    assert!(!off.join("activity.log").exists());
+
+    let on = dir.path().join("on");
+    run(&on, true);
+    let activity = std::fs::read_to_string(on.join("activity.log")).unwrap();
+    let has = |kind: &str, ending: &str| {
+        activity
+            .lines()
+            .any(|line| line.contains(&format!(" {kind}: ")) && line.ends_with(ending))
+    };
+    assert!(
+        has("process start", ") to convert the design"),
+        "{activity}"
+    );
+    assert!(
+        has("process end", ") to convert the design: exit code 0"),
+        "{activity}"
+    );
+    assert!(
+        has("file read", &design.display().to_string()),
+        "{activity}"
+    );
+    assert!(
+        has("file write", &on.join("cube.sc").display().to_string()),
+        "{activity}"
+    );
+    assert!(
+        has("file write", &on.join("dutchman.log").display().to_string()),
+        "{activity}"
+    );
+}
+
+#[test]
+fn convert_writes_the_synthetic_fusion_sketch_only_fixture() {
+    let output = scratch("sketch-only.solidcraft");
+    let converted = dutchman(&[
+        "convert",
+        "--no-verify",
+        &fixture("design_sketch_constraints.f3d"),
+        output.to_str().unwrap(),
+    ]);
+    assert!(converted.status.success(), "{converted:?}");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(output).unwrap()).unwrap();
+    let document: serde_json::Value =
+        serde_json::from_reader(archive.by_name("document.json").unwrap()).unwrap();
+    assert!(document["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["type"] == "sketch"));
+    assert!(!document["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["type"] == "import"));
 }

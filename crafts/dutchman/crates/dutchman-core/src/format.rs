@@ -394,7 +394,10 @@ impl Format {
 
     /// Whether the geometry lives in separate part files.
     pub fn is_assembly(self) -> bool {
-        matches!(self, Self::InventorAssembly | Self::SolidWorksAssembly)
+        matches!(
+            self,
+            Self::InventorAssembly | Self::SolidWorksAssembly | Self::SolidEdgeAssembly
+        )
     }
 
     /// Format named by a registry codec.
@@ -411,10 +414,7 @@ impl Format {
             .filter(|f| f.can_convert())
             .map(Self::name)
             .collect();
-        let list = match names.split_last() {
-            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-            _ => names.concat(),
-        };
+        let list = crate::join_list(&names, crate::Conjunction::And);
         format!("{list} files")
     }
 
