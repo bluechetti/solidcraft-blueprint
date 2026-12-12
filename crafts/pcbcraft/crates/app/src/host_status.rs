@@ -10,11 +10,23 @@ use egui::{RichText, Ui};
 #[derive(Clone, Debug)]
 enum Note {
     /// The project's (or library's) name: the host's tab names the design, so its bar leaves it out.
-    Name(RichText),
+    /// With its hover text (where the project is) in PCBCraft's own bar.
+    Name(RichText, Option<String>),
     Text(RichText),
     Error(String),
+    /// A status warning (its automation key, its text): upstream's lost-net-names line.
+    Warning(&'static str, String),
     Truncated(RichText),
     CancelPour,
+    /// Upstream's "Add as reference" for a refused driving dimension; in PCBCraft's own bar only.
+    AddReference,
+}
+
+/// What was clicked in PCBCraft's own bar ([`Notes::show`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Clicked {
+    pub(crate) cancel_pour: bool,
+    pub(crate) add_reference: bool,
 }
 
 /// The bar's left end, in order.
@@ -31,7 +43,20 @@ pub(crate) struct Notes {
 
 impl Notes {
     pub(crate) fn name(&mut self, text: impl Into<RichText>) {
-        self.notes.push(Note::Name(text.into()));
+        self.notes.push(Note::Name(text.into(), None));
+    }
+
+    /// [`Self::name`], with `hover` shown over it in PCBCraft's own bar.
+    pub(crate) fn name_with_hover(&mut self, text: impl Into<RichText>, hover: String) {
+        self.notes.push(Note::Name(text.into(), Some(hover)));
+    }
+
+    pub(crate) fn warning(&mut self, key: &'static str, text: &str) {
+        self.notes.push(Note::Warning(key, text.to_owned()));
+    }
+
+    pub(crate) fn add_reference(&mut self) {
+        self.notes.push(Note::AddReference);
     }
 
     pub(crate) fn label(&mut self, text: impl Into<RichText>) {
@@ -60,19 +85,22 @@ impl Notes {
         std::mem::take(&mut self.cancel)
     }
 
-    /// Draw the notes in PCBCraft's own bar; whether Cancel pour was clicked.
-    pub(crate) fn show(&self, ui: &mut Ui, cancelable: bool) -> bool {
-        let mut cancel = false;
+    /// Draw the notes in PCBCraft's own bar; what was clicked there.
+    pub(crate) fn show(&self, ui: &mut Ui, cancelable: bool) -> Clicked {
+        let mut clicked = Clicked::default();
         for note in &self.notes {
             match note {
-                Note::Name(text) | Note::Text(text) => drop(ui.label(text.clone())),
+                Note::Name(text, Some(hover)) => drop(ui.label(text.clone()).on_hover_text(hover.as_str())),
+                Note::Name(text, None) | Note::Text(text) => drop(ui.label(text.clone())),
                 Note::Error(text) => drop(ui.label(pcbcraft_chrome::shell::error(text.as_str()))),
+                Note::Warning(key, text) => drop(pcbcraft_chrome::controls::warning(ui, key, text)),
                 Note::Truncated(text) => drop(ui.add(egui::Label::new(text.clone()).truncate())),
-                Note::CancelPour if cancelable => cancel = pcbcraft_chrome::controls::small_button(ui, "Cancel pour").clicked(),
+                Note::CancelPour if cancelable => clicked.cancel_pour = pcbcraft_chrome::controls::small_button(ui, "Cancel pour").clicked(),
                 Note::CancelPour => {}
+                Note::AddReference => clicked.add_reference = pcbcraft_chrome::controls::small_button(ui, "Add as reference").clicked(),
             }
         }
-        cancel
+        clicked
     }
 
     /// The notes as the host's bar shows them: each text, and whether it is an error. The
@@ -82,8 +110,8 @@ impl Notes {
             .iter()
             .filter_map(|note| match note {
                 Note::Text(text) | Note::Truncated(text) => Some((text.text().to_owned(), false)),
-                Note::Error(text) => Some((text.clone(), true)),
-                Note::Name(_) | Note::CancelPour => None,
+                Note::Error(text) | Note::Warning(_, text) => Some((text.clone(), true)),
+                Note::Name(..) | Note::CancelPour | Note::AddReference => None,
             })
             .collect()
     }

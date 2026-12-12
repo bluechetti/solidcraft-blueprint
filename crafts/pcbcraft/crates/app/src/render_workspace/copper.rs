@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pcbcraft_board_solid::board1_xy;
 use pcbcraft_chrome::render_workspace::Visibility;
-use pcbcraft_engine::board::{
-    arc::{ArcTrack, Direction, geometry::ArcGeometry},
-    definition::CopperBinding,
-    setup::{Layer, Side, Stratum},
-    view::{BoardView, CopperLayers, FootprintView},
+use pcbcraft_engine::{
+    board::{
+        arc::{ArcTrack, Direction, geometry::ArcGeometry},
+        definition::CopperBinding,
+        setup::{Layer, Side, Stratum},
+        view::{BoardView, CopperLayers, FootprintView},
+    },
+    schematic::Point,
 };
 use pcbcraft_geometry::{
     Result,
@@ -73,6 +76,7 @@ pub(super) fn visit(
     board: BoardView<'_>,
     thickness_nm: i64,
     offset_mm: f64,
+    chord_nm: i64,
     visible_layers: u128,
     visibility: Visibility,
     mut emit: impl FnMut(Option<uuid::Uuid>, [Vec3; 3]),
@@ -113,14 +117,14 @@ pub(super) fn visit(
         let Some(face) = faces.get(&track.layer).copied() else { continue };
         let mut copper = Regions::rounded_core(&[board1_xy(track.start), board1_xy(track.end)], track.width_nm as f64 * 0.5)?;
         subtract_face_openings(&mut copper, face)?;
-        visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+        visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
     }
 
     for track in board.arc_tracks().iter().filter(|_| visibility.tracks) {
         let Some(face) = faces.get(&track.layer).copied() else { continue };
         let mut copper = arc_region(track)?;
         subtract_face_openings(&mut copper, face)?;
-        visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+        visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
     }
 
     let shows_pad = |pad: &pcbcraft_engine::board::view::PadView| if pad.through_hole { visibility.through_hole } else { visibility.smd };
@@ -135,7 +139,7 @@ pub(super) fn visit(
                 let Some(face) = faces.get(&graphic.layer).copied() else { continue };
                 let mut copper = Regions::polygon(&graphic.points.iter().copied().map(board1_xy).collect::<Vec<_>>())?;
                 subtract_face_openings(&mut copper, face)?;
-                visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+                visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
             }
         }
         for pad in footprint.pads.into_iter().filter(shows_pad) {
@@ -159,7 +163,7 @@ pub(super) fn visit(
                 subtract_drills(&mut copper, &drills, max_drill)?;
                 subtract_slots(&mut copper, &slots)?;
                 if recesses.is_empty() {
-                    let mesh = copper.display_mesh(CHORD_NM)?;
+                    let mesh = copper.display_mesh(chord_nm)?;
                     for &face in faces {
                         visit_face(&mesh, face, &mut emit);
                     }
@@ -168,7 +172,7 @@ pub(super) fn visit(
                         let mut copper = copper.clone();
                         let (holes, extent) = recess_drills(face);
                         subtract_drills(&mut copper, holes, extent)?;
-                        visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+                        visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
                     }
                 }
                 Ok(())
@@ -196,7 +200,7 @@ pub(super) fn visit(
             for &face in &via_faces {
                 let mut copper = Regions::circle(at, via.diameter_nm)?;
                 subtract_face_openings(&mut copper, face)?;
-                visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+                visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
             }
             continue;
         }
@@ -208,12 +212,12 @@ pub(super) fn visit(
         let mesh = if overlaps || slots.iter().any(|(bounds, _)| overlap_bounds(envelope, *bounds)) {
             let mut copper = Regions::circle(at, via.diameter_nm)?;
             subtract_face_openings(&mut copper, front)?;
-            copper.display_mesh(CHORD_NM)?
+            copper.display_mesh(chord_nm)?
         } else {
             let mesh = match meshes.entry(dims) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                    Regions::circle([0, 0], dims.0)?.boolean(&Regions::circle([0, 0], dims.1)?, Operation::Difference)?.display_mesh(CHORD_NM)?,
+                    Regions::circle([0, 0], dims.0)?.boolean(&Regions::circle([0, 0], dims.1)?, Operation::Difference)?.display_mesh(chord_nm)?,
                 ),
             };
             let mut mesh = mesh.clone();
@@ -230,16 +234,28 @@ pub(super) fn visit(
     Ok(())
 }
 
+/// Build a round-ended circular stroke region in board/1 from validated Y-down arc geometry.
+fn arc_geometry_region(center: Point, arc: ArcGeometry) -> Result<Regions> {
+    let sweep = match arc.direction() {
+        Direction::Clockwise => -arc.sweep(),
+        Direction::Counterclockwise => arc.sweep(),
+    };
+    Regions::circular_stroke(board1_xy(center), arc.radius(), -arc.start_angle(), sweep, arc.half_width())
+}
+
 /// Build a round-ended copper region in board/1, reflecting the editor's Y-down arc without
 /// changing the authored sweep, width or layer. Both exposed copper and mask tint use it.
 pub(super) fn arc_region(track: &ArcTrack) -> Result<Regions> {
     let arc = ArcGeometry::from_track(track)
         .map_err(|message| pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, message))?;
-    let sweep = match arc.direction() {
-        Direction::Clockwise => -arc.sweep(),
-        Direction::Counterclockwise => arc.sweep(),
-    };
-    Regions::circular_stroke(board1_xy(track.center), arc.radius(), -arc.start_angle(), sweep, arc.half_width())
+    arc_geometry_region(track.center, arc)
+}
+
+/// Build a round-ended drawing arc stroke in board/1, reflecting the editor's Y-down sweep.
+pub(super) fn drawing_arc_region(center: Point, start: Point, end: Point, direction: Direction, width_nm: i64) -> Result<Regions> {
+    let arc = ArcGeometry::from_stroke(center, start, end, direction, width_nm)
+        .map_err(|message| pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, message))?;
+    arc_geometry_region(center, arc)
 }
 
 /// Collect the same supported round openings as the board substrate, suppressing duplicates.
@@ -379,7 +395,7 @@ mod tests {
         let project = kicad_import::board::import(kicad_import::import(schematic, "Slot render").unwrap(), source).unwrap().project;
         let board = project.boards().next().unwrap();
         let mut triangles = Vec::new();
-        visit(board, 1_600_000, RASTER_OFFSET_MM, u128::MAX, Visibility::ALL, |layer, triangle| triangles.push((layer, triangle))).unwrap();
+        visit(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, Visibility::ALL, |layer, triangle| triangles.push((layer, triangle))).unwrap();
         let stack = layers(board);
         let front = stack.iter().find(|layer| layer.side == Some(Side::Front)).unwrap().id;
         let back = stack.iter().find(|layer| layer.side == Some(Side::Back)).unwrap().id;
@@ -415,7 +431,7 @@ mod tests {
         let stack = layers(board);
         let back = stack.iter().find(|layer| layer.side == Some(Side::Back)).unwrap().id;
         let mut found = false;
-        visit(board, 1_600_000, RASTER_OFFSET_MM, u128::MAX, Visibility::ALL, |layer, points| {
+        visit(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, Visibility::ALL, |layer, points| {
             if points.iter().any(|p| p.x < 9.3) && points.iter().any(|p| p.x > 10.7) {
                 assert_eq!(layer, Some(back));
                 assert!(points.iter().all(|p| (p.z + 1.6 + RASTER_OFFSET_MM).abs() < 1e-9));

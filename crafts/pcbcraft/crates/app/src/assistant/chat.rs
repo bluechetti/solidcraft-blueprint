@@ -351,7 +351,7 @@ impl Chat {
     /// Clear the conversation; a connected agent starts a fresh session.
     pub(super) fn new_conversation(&mut self) {
         self.items.clear();
-        self.close_turn();
+        self.close_turn("A new chat started.");
         self.deny_all("A new chat started.");
         if let Some(backend) = self.backend.as_mut() {
             backend.new_session();
@@ -376,7 +376,7 @@ impl Chat {
     /// Stop the message being answered. Held tool calls are denied with it, and calls still on
     /// their way are refused when they arrive (see [`Self::turn_open`]).
     pub(super) fn stop(&mut self) {
-        self.close_turn();
+        self.close_turn("Stopped.");
         if let Some(backend) = self.backend.as_mut() {
             backend.cancel();
         }
@@ -413,11 +413,21 @@ impl Chat {
         self.control.as_ref().map(|control| control.automation_owner(true, generation))
     }
 
-    /// End the turn and revoke every request that arrived in it, wherever it is on its way.
-    fn close_turn(&mut self) {
+    /// End the turn and revoke queued or held tool requests. Agent-owned permission questions
+    /// are separate; explicit Stop and New Chat still dismiss those through `deny_all`.
+    fn close_turn(&mut self, reason: &str) {
         self.turn_open = false;
         if let Some(control) = &self.control {
             control.next_generation();
+        }
+        let mut pending = std::mem::take(&mut self.approvals);
+        for approval in pending.drain(..) {
+            match approval.source {
+                Source::Tool { request, .. } => {
+                    request.answer(Err(pcbcraft_mcp::Failure::new(pcbcraft_engine::error_codes::ErrorCode::Cancelled, reason)));
+                }
+                Source::Agent { .. } => self.approvals.push(approval),
+            }
         }
     }
 
@@ -569,7 +579,7 @@ impl Chat {
                 }
             }
             Event::AuthRequired { methods } => {
-                self.close_turn();
+                self.close_turn("The chat needs sign-in.");
                 self.state = State::SignIn(methods);
             }
             Event::AuthStatus(status) => self.push(Item::Notice(status)),
@@ -593,7 +603,7 @@ impl Chat {
                 if !reason.is_empty() && reason != "end_turn" {
                     self.push(Item::Notice(format!("Stopped: {reason}")));
                 }
-                self.close_turn();
+                self.close_turn("The chat turn ended.");
                 if self.state == State::Running {
                     self.state = State::Ready;
                 }
@@ -786,6 +796,21 @@ fn cli_path() -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
 
+    /// A normal turn end clears held tool requests without dismissing the agent's own questions.
+    #[test]
+    fn ended_turn_releases_held_tool_requests() {
+        let mut chat = Chat::default();
+        chat.turn_open = true;
+        let (request, reply) = crate::live_control::Request::local(serde_json::Value::Null, Instant::now() + APPROVAL_WAIT, 0);
+        chat.hold(request, pcbcraft_engine::SET_BOARD_SETUP.into(), String::new());
+        chat.event(Event::TurnEnded { reason: "end_turn".into() }, Mode::Ask, true);
+        assert!(!chat.turn_open());
+        assert!(chat.approvals.is_empty());
+        let answer = reply.try_recv().unwrap();
+        assert_eq!(answer["code"], "cancelled");
+        assert_eq!(answer["error"], "The chat turn ended.");
+    }
+
     /// Windows: open `path` so nobody can delete it, as a process running in the folder holds it.
     #[cfg(windows)]
     fn hold_open(path: &std::path::Path) -> Option<std::fs::File> {
@@ -921,6 +946,19 @@ mod tests {
         listed.sort_unstable();
         served.sort_unstable();
         assert_eq!(listed, served);
+    }
+
+    /// The assistant note points to the workflow guide the MCP server lists as a resource.
+    #[test]
+    fn the_assistant_note_points_to_the_served_workflow_guide() {
+        let mut server = pcbcraft_mcp::Server::new(Box::new(pcbcraft_mcp::Headless::default()));
+        let listed = server.handle(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "resources/list"})).unwrap_or_default();
+        let guide = listed["result"]["resources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|r| r["uri"].as_str().filter(|uri| uri.starts_with("pcbcraft://guides/")));
+        assert!(guide.is_some_and(|uri| acp::SYSTEM_NOTE.contains(uri)), "{listed}");
     }
 
     /// The token file holds the secret, is the user's alone and goes when its folder is dropped.
