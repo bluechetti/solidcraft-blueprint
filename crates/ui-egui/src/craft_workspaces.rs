@@ -362,6 +362,8 @@ fn host_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, craft: C
     let keys: Vec<String> = (0..data.groups.len()).map(|index| format!("{}:{index}", craft.id())).collect();
     let open = app.craft_workspaces.menu.filter(|group| *group < data.groups.len());
     let row = ribbon::Row {
+        // BluePrint port (SolidCraft v0.62): a Craft's groups are whole buttons, no small-icon gallery.
+        small_icons: false,
         groups: data
             .groups
             .iter()

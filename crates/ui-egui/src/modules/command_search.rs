@@ -108,11 +108,8 @@ fn available_in_workspace(app: &SolveApp, id: &str) -> bool {
 ///
 /// The query matches the label, tab and panel in the current language and in English, and the
 /// id, so a name typed in either language, or an id, finds the command in every language.
-fn ranked(app: &SolveApp, q: &str) -> Vec<(CatalogCommand, SearchMatch)> {
-    scored(app, q).into_iter().map(|(_, command, row)| (command, row)).collect()
-}
-
-/// [`ranked`] with each command's score, best first.
+///
+/// BluePrint: each with its score, so a Craft's rows merge in by score (`craft_matches`).
 fn scored(app: &SolveApp, q: &str) -> Vec<(u32, CatalogCommand, SearchMatch)> {
     let q = q.trim().to_lowercase();
     // The window refreshes the left-out commands once per revision (`refresh_hidden`); a caller

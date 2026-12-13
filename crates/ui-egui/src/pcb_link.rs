@@ -18,6 +18,7 @@
 //!
 //! The link is kept in the design's file with Electronics' board (`crate::craft_keep`).
 
+use cad_geom::det::DetMath as _;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -160,12 +161,12 @@ fn frame(o: [f64; 3], px: [f64; 3], py: [f64; 3]) -> Option<([f64; 3], [f64; 3],
 fn simplify(points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
     let mut out: Vec<[f64; 2]> = Vec::new();
     for p in points {
-        if out.last().is_some_and(|q| (q[0] - p[0]).hypot(q[1] - p[1]) < 1e-6) {
+        if out.last().is_some_and(|q| (q[0] - p[0]).det_hypot(q[1] - p[1]) < 1e-6) {
             continue;
         }
         out.push(p);
     }
-    while out.len() > 1 && (out[0][0] - out[out.len() - 1][0]).hypot(out[0][1] - out[out.len() - 1][1]) < 1e-6 {
+    while out.len() > 1 && (out[0][0] - out[out.len() - 1][0]).det_hypot(out[0][1] - out[out.len() - 1][1]) < 1e-6 {
         out.pop();
     }
     let mut changed = true;
@@ -175,7 +176,7 @@ fn simplify(points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
         for i in 0..n {
             let (a, b, c) = (out[(i + n - 1) % n], out[i], out[(i + 1) % n]);
             let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-            let span = (c[0] - a[0]).hypot(c[1] - a[1]);
+            let span = (c[0] - a[0]).det_hypot(c[1] - a[1]);
             if area.abs() <= 1e-7 * span.max(1.0) {
                 out.remove(i);
                 changed = true;
@@ -193,7 +194,7 @@ fn outline(session: &solidcraft_engine::Session, body: &str, feature: Option<u64
     let names = solidcraft_engine::doc::naming::face_names(b);
     let index = names.iter().position(|n| n == face).ok_or_else(|| tr!("ui.pcb_link.face_gone", face = face, body = &b.name))?;
     let plane = b.body.planar_face(index).ok_or_else(|| tr!("ui.pcb_link.face_not_flat", face = face, body = &b.name))?;
-    let v = |p: &solidcore_record::Vec3| [p.x, p.y, p.z];
+    let v = |p: &cad_values::Vec3| [p.x, p.y, p.z];
     let (origin, x, y) = frame(v(&plane.origin), v(&plane.x), v(&plane.y)).ok_or("the face's plane has no direction")?;
     let loops: Vec<Vec<[f64; 2]>> = solidcraft_engine::kernel::face_outline(&b.body, index)
         .iter()
@@ -232,7 +233,7 @@ fn face_at(app: &SolveApp, body: &str, at: [f64; 3]) -> Result<usize, String> {
     let b = world.body(body).ok_or_else(|| tr!("ui.pcb_link.body_gone", body = body))?;
     for index in 0..b.body.face_count() {
         let Some(plane) = b.body.planar_face(index) else { continue };
-        let v = |p: &solidcore_record::Vec3| [p.x, p.y, p.z];
+        let v = |p: &cad_values::Vec3| [p.x, p.y, p.z];
         let Some((o, x, y)) = frame(v(&plane.origin), v(&plane.x), v(&plane.y)) else { continue };
         if dot(sub(at, o), cross(x, y)).abs() > 1e-3 {
             continue;
@@ -432,7 +433,7 @@ fn send_to_design(app: &mut SolveApp, show: bool) -> Result<Value, String> {
     {
         let (p, q) = (edge[0], edge[1]);
         let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
-        let len = dx.hypot(dy).max(1e-9);
+        let len = dx.det_hypot(dy).max(1e-9);
         let inward = if area(edge) > 0.0 { [-dy / len, dx / len] } else { [dy / len, -dx / len] };
         let at = [(p[0] + q[0]) / 2.0 + inward[0] * 0.05, (p[1] + q[1]) / 2.0 + inward[1] * 0.05];
         e["profiles"] = json!([{"point": at}]);
@@ -566,7 +567,7 @@ pub(crate) fn shown_bounds(app: &SolveApp, body: &str) -> Option<solidcraft_engi
 /// Turn the camera, if the board's side of the face `n` points away from it, to look at that
 /// side: from below or above for a face that points down or up, else from the face's side.
 fn face_the_board(app: &mut SolveApp, n: [f64; 3]) {
-    let world = solidcore_record::Vec3::new(n[0], n[1], n[2]);
+    let world = cad_values::Vec3::new(n[0], n[1], n[2]);
     let back = app.cam.back();
     if back.x * world.x + back.y * world.y + back.z * world.z > 0.25 {
         return;
@@ -575,7 +576,7 @@ fn face_the_board(app: &mut SolveApp, n: [f64; 3]) {
     if f.z.abs() >= 0.5 {
         app.cam.pitch = f.z.signum() * app.cam.pitch.abs().max(0.5);
     } else {
-        app.cam.yaw = (-f.x).atan2(-f.y);
+        app.cam.yaw = (-f.x).det_atan2(-f.y);
     }
 }
 
@@ -713,7 +714,7 @@ fn check_mounts(app: &mut SolveApp) {
         (state.board_moved, state.design_moved, state.board_broken, state.design_broken) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         return;
     };
-    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-3;
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).det_hypot(a[1] - b[1]) < 1e-3;
     if let Some(pcb) = app.craft_workspaces.hosts.electronics_app() {
         let revision = pcb.host_revision();
         if app.craft_workspaces.pcb.pcb_checked != Some(revision) {

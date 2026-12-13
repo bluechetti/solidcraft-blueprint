@@ -61,7 +61,8 @@ pub struct EmbeddedShell {
     icons: Option<icons::IconSet>,
     viewport_points: [f32; 2],
     left_press: Option<[f32; 2]>,
-    scene_digest: u64,
+    // BluePrint port (CamCraft main): the scene's change gate, as the window shell keeps it.
+    scene_gate: super::scene_gate::SceneGate,
     /// CamCraft's egui styles (dark, light) as its last frame left them:
     /// the host puts its own back between frames, so each frame starts here.
     styles: Option<[std::sync::Arc<egui::Style>; 2]>,
@@ -98,7 +99,8 @@ impl EmbeddedShell {
         }))
         .map_err(|_| "the 3D view's pipelines could not be built on this device".to_string())?;
         let scene = world::collect(&state);
-        let scene_digest = scene.digest();
+        let mut scene_gate = super::scene_gate::SceneGate::default();
+        let _ = scene_gate.changed(&scene);
         view.set_document(&rs.device, &rs.queue, &scene.parts);
         view.set_shade(&rs.device, &rs.queue, &scene.shade);
         view.set_overlay(&rs.device, &rs.queue, &scene.overlay.flat());
@@ -127,7 +129,7 @@ impl EmbeddedShell {
             icons: None,
             viewport_points,
             left_press: None,
-            scene_digest,
+            scene_gate,
             styles: None,
             host_chrome: false,
             state,
@@ -358,7 +360,7 @@ impl EmbeddedShell {
         let rs = &self.render;
         let (device, queue) = (&rs.device, &rs.queue);
         let scene = world::collect(&self.state);
-        view_pass::sync_scene(&mut self.view, device, queue, &scene, &mut self.scene_digest);
+        view_pass::sync_scene(&mut self.view, device, queue, &scene, &mut self.scene_gate);
 
         let scale = f64::from(ctx.pixels_per_point()).clamp(0.1, 8.0);
         let want = view_pass::target_extent(self.viewport_points, scale);
@@ -406,7 +408,7 @@ impl EmbeddedShell {
             ctx.request_repaint();
         }
         if std::mem::take(&mut self.state.request_quit) {
-            self.state.status = "Quit: CamCraft closes with this window".into();
+            self.state.status = "Quit: CamCraft closes with this window".to_owned().into();
         }
     }
 
@@ -477,7 +479,7 @@ fn listen_mcp(state: &mut State, ctx: &egui::Context) {
         }
         Err(err) => {
             diag_warn!("mcp: cannot listen on 127.0.0.1:{port}: {err}");
-            state.status = format!("MCP server not started: 127.0.0.1:{port}: {err}");
+            state.status = format!("MCP server not started: 127.0.0.1:{port}: {err}").into();
         }
     }
 }

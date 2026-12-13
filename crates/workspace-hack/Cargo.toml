@@ -227,6 +227,7 @@ ahash = { version = "0.8" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bitvec = { version = "1" }
 bumpalo = { version = "3", features = ["allocator-api2"] }
+bytemuck = { version = "1", default-features = false, features = ["wasm_simd"] }
 cipher = { version = "0.4", default-features = false, features = ["alloc", "block-padding"] }
 cranelift-bitset = { version = "0.135", default-features = false, features = ["enable-serde"] }
 crossbeam-utils = { version = "0.8" }
@@ -249,7 +250,7 @@ naga = { version = "30", default-features = false, features = ["spv-out"] }
 nix-5f5a217a62ea0662 = { package = "nix", version = "0.31", features = ["fs", "resource", "signal", "time", "user"] }
 nix-b73a96c0a5f6a7d9 = { package = "nix", version = "0.29", features = ["fs", "ioctl", "socket", "uio", "user"] }
 num-bigint = { version = "0.4", features = ["serde"] }
-num-complex = { version = "0.4" }
+num-complex = { version = "0.4", features = ["bytemuck"] }
 num-iter = { version = "0.1", default-features = false, features = ["i128", "std"] }
 num-rational = { version = "0.4", features = ["num-bigint-std"] }
 object-a569ef59a45ff95e = { package = "object", version = "0.40", features = ["unaligned"] }
@@ -284,6 +285,7 @@ ahash = { version = "0.8" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bitvec = { version = "1" }
 bumpalo = { version = "3", features = ["allocator-api2"] }
+bytemuck = { version = "1", default-features = false, features = ["wasm_simd"] }
 cc = { version = "1", default-features = false, features = ["parallel"] }
 cipher = { version = "0.4", default-features = false, features = ["alloc", "block-padding"] }
 cranelift-bitset = { version = "0.135", default-features = false, features = ["enable-serde"] }
@@ -307,7 +309,7 @@ naga = { version = "30", default-features = false, features = ["spv-out"] }
 nix-5f5a217a62ea0662 = { package = "nix", version = "0.31", features = ["fs", "resource", "signal", "time", "user"] }
 nix-b73a96c0a5f6a7d9 = { package = "nix", version = "0.29", features = ["fs", "ioctl", "socket", "uio", "user"] }
 num-bigint = { version = "0.4", features = ["serde"] }
-num-complex = { version = "0.4" }
+num-complex = { version = "0.4", features = ["bytemuck"] }
 num-iter = { version = "0.1", default-features = false, features = ["i128", "std"] }
 num-rational = { version = "0.4", features = ["num-bigint-std"] }
 object-a569ef59a45ff95e = { package = "object", version = "0.40", features = ["unaligned"] }

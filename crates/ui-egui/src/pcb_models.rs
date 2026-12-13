@@ -12,6 +12,7 @@
 //! The library setting is kept in `crafts/electronics/models.json` in SolidCraft's settings
 //! folder.
 
+use cad_geom::det::DetMath as _;
 use std::path::{Path, PathBuf};
 
 use crate::SolveApp;
@@ -106,7 +107,7 @@ pub(crate) fn turn(axis: usize, deg: f64) -> M4 {
     let (s, c) = if (r % 90.0).abs() < 1e-9 {
         [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)][(r / 90.0).round() as usize % 4]
     } else {
-        r.to_radians().sin_cos()
+        r.to_radians().det_sin_cos()
     };
     let (a, b) = match axis {
         0 => (1, 2),

@@ -51,6 +51,7 @@ patch is split.
 | FLD2 | hook | Embedded host: `ModelApp::embedded`, `HostChrome`, study kept in the host file, host settings, `link_auto_update` | `crafts/fieldcraft/crates/ui-egui/src/lib.rs`, `crafts/fieldcraft/crates/ui-egui/src/toolbar.rs`, `crafts/fieldcraft/crates/ui-egui/src/browser.rs`, `crafts/fieldcraft/crates/ui-egui/src/document.rs`, `crafts/fieldcraft/crates/ui-egui/src/settings.rs`, `crafts/fieldcraft/crates/ui-egui/src/theme.rs`, `crafts/fieldcraft/crates/engine/src/cmd/file.rs` | P2, P3, P4, P5 | F2 | carried |
 | FLD3 | hook | Offscreen viewport, `set_wgpu_offscreen` / `gpu::install_offscreen` | `crafts/fieldcraft/crates/ui-egui/src/gpu.rs` | P2 | F3 | carried |
 | FLD4 | port | fontdb `memmap` and `Source::SharedFile` | `crafts/fieldcraft/Cargo.toml`, `crafts/fieldcraft/Cargo.lock`, `crafts/fieldcraft/crates/ui-egui/src/fonts.rs` | P1, P3 | F4 | carried |
+| FLD5 | port | SolidCraft v0.62 under the v0.57 pin: tessellation errors mapped by hand (`tess_error`), the extrude Extent's `to2_ref` and `to_next` | `crafts/fieldcraft/crates/geometry/src/lib.rs`, `crafts/fieldcraft/crates/geometry/src/sample.rs` | — | — | carried |
 
 ## Dutchman (`crafts/dutchman`, dutchman-cad/dutchman `main`)
 

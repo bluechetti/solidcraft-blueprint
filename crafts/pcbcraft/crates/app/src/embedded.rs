@@ -693,7 +693,7 @@ impl PcbApp {
             "close_project" => self.message = self.request_close_document(ctx).err(),
             "project.rename" => self.ask_name("project.rename"),
             "preferences" => self.open_preferences(),
-            "shortcuts" => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences)),
+            "shortcuts" => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences.clone())),
             "report" => self.help_action(Help::Report),
             "about" => self.help_action(Help::About),
             #[cfg(not(target_arch = "wasm32"))]

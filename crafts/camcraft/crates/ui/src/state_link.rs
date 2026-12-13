@@ -5,7 +5,7 @@ use camcraft_app::commands::ImportModel;
 use camcraft_app::commands::update_model_follow::PickNote;
 use camcraft_app::model;
 
-use super::{CommandKind, ErrorScope, State};
+use super::{CommandKind, State};
 
 /// How a refusal names the picks a design's update broke ([`State::link_refusal`]).
 pub(crate) const LINK_GONE: &str = "the design changed and these picks are gone";

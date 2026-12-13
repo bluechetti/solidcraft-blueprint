@@ -104,6 +104,8 @@ fn icon_of(c: Cmd) -> &'static str {
         Cmd::Quit => "close",
         Cmd::Projection => "perspective",
         Cmd::Settings => "settings",
+        Cmd::ApplyCutRecipe => "library",
+        Cmd::Nav(_) => "fit",
         Cmd::More(s) => section_icon(s),
         Cmd::Create(i) => KindInfo::ALL.get(i).map_or("cam", |k| kind_icon(k.label).unwrap_or_else(|| section_icon(k.section))),
     }
@@ -154,6 +156,7 @@ fn section_icon(s: Section) -> &'static str {
         Section::Mill2D | Section::MultiAxis => "cam",
         Section::Mill3D => "surface",
         Section::Drilling => "hole",
+        Section::Probing => "measure",
         Section::Turning => "revolve",
         Section::Plasma | Section::Waterjet | Section::Laser => "cut",
         Section::WireEdm | Section::Sinker => "trim",
