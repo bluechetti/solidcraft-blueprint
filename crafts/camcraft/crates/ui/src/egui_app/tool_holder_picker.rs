@@ -32,17 +32,22 @@ pub(super) fn holder_fields(ui: &mut Ui, state: &mut State, u: Unit) {
     let picked = state.tool_profile_ui.library.clone();
     let mut choose = None;
     super::layout::prop_row(ui, HOLDER, |ui| {
-        let picker = egui::ComboBox::from_id_salt("tool_library_holder")
-            .selected_text(picked.as_deref().unwrap_or("choose a holder"))
-            .width(170.0)
-            .show_ui(ui, |ui| {
-                for r in holder_library::picker_rows() {
-                    let n = r.name();
-                    if ui.selectable_label(picked.as_deref() == Some(n.as_str()), &n).on_hover_text(describe_row(&r, u)).clicked() {
-                        choose = Some(n);
-                    }
-                }
-            });
+        let rows = holder_library::picker_rows();
+        let items: Vec<super::layout::SearchItem> = rows
+            .iter()
+            .map(|r| {
+                let n = r.name();
+                let mut it = super::layout::SearchItem::new(n.clone(), picked.as_deref() == Some(n.as_str()));
+                it.hover = Some(describe_row(r, u));
+                it
+            })
+            .collect();
+        let shown = picked.as_deref().unwrap_or("choose a holder");
+        let (resp, chosen) = super::layout::searchable_combo(ui, "tool_library_holder", shown, 170.0, &items);
+        if let Some(i) = chosen {
+            choose = rows.get(i).map(|r| r.name());
+        }
+        let picker = egui::InnerResponse::new((), resp);
         super::layout::name_by_row(ui, picker.response);
     });
     if let Some(n) = choose {
@@ -94,10 +99,14 @@ pub(super) fn apply_holder_button(ui: &mut Ui, state: &mut State) {
 fn describe_row(r: &PickerRow, u: Unit) -> String {
     match r {
         PickerRow::Entry(e) => describe(e, u),
-        PickerRow::Weldon { taper: t, bores } | PickerRow::Shrink { taper: t, bores } => {
+        PickerRow::Weldon { taper: t, bores } | PickerRow::Shrink { taper: t, bores } | PickerRow::Hydraulic { taper: t, bores } => {
             let l = |v: f64| units::len(v, u, 2);
             let b: Vec<String> = bores.iter().map(|b| format!("Ø{}", l(*b))).collect();
-            let kind = if matches!(r, PickerRow::Shrink { .. }) { "shrink fit" } else { "Weldon" };
+            let kind = match r {
+                PickerRow::Shrink { .. } => "shrink fit",
+                PickerRow::Hydraulic { .. } => "hydraulic expansion",
+                _ => "Weldon",
+            };
             format!(
                 "{} {} Ø{} × {} {}; {kind}, bore for the tool's shank: {}",
                 t.name,
@@ -126,6 +135,9 @@ fn describe(e: &HolderEntry, u: Unit) -> String {
         Clamp::Weldon { bore, body_d } => format!("Weldon bore Ø{}, body Ø{}", l(bore), l(body_d)),
         Clamp::Shrink { bore, nose_d, body_d } => {
             format!("shrink-fit bore Ø{}, nose Ø{}, body Ø{}", l(bore), l(nose_d), l(body_d))
+        }
+        Clamp::Hydraulic { bore, nose_d, body_d } => {
+            format!("hydraulic expansion bore Ø{}, tool side Ø{}, body Ø{}", l(bore), l(nose_d), l(body_d))
         }
     };
     match e.taper {

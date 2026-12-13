@@ -7,6 +7,7 @@
 //! SheetCam plasma manual, behaviour only). Our own code.
 
 use crate::geo2d::Point2;
+use crate::sheet::corner::Detour;
 use crate::machining2d::GenError;
 use crate::sheet::lead::Piece;
 use crate::sheet::nest::Contour;
@@ -27,6 +28,8 @@ pub(super) struct Planned<'a> {
     pub small: bool,
     pub lap: f64,
     pub contour: &'a Contour,
+    /// The corner loops of the ride, from the start of the ride (#4584).
+    pub detours: &'a [Detour],
 }
 
 fn pieces_len(start: Point2, pieces: &[Piece]) -> Vec<f64> {
@@ -67,6 +70,8 @@ pub(super) fn lay(plans: &[Planned], p: &PlasmaParams, notes: &mut Vec<String>) 
                 nominal: &q.contour.pts,
                 closed: q.contour.role != crate::cl::ContourRole::Open,
                 lap: q.lap,
+                // The ride starts where the lead-in ends.
+                detours: q.detours.iter().map(|d| Detour { from: d.from + r0, to: d.to + r0, extra: d.extra }).collect(),
             }
         })
         .collect();

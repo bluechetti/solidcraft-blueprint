@@ -24,7 +24,7 @@ fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Region {
 }
 
 fn path(moves: Vec<Move>) -> Toolpath {
-    Toolpath { moves, cycles: Vec::new(), notes: Vec::new(), comps: Vec::new(), threads: Vec::new(), probes: Vec::new(), breaks: Vec::new(), plasma: None }
+    Toolpath { moves, cycles: Vec::new(), notes: Vec::new(), comps: Vec::new(), threads: Vec::new(), probes: Vec::new(), breaks: Vec::new(), plasma: None, skipped: 0 }
 }
 
 /// A slim 6 mm cutter with 100 mm of flute and no shank band: the one
@@ -77,4 +77,72 @@ fn a_turn_that_stops_short_of_the_post_stays_clean() {
     // millimetres short. The wider reading convicts no clear swing.
     let w = swing(20.0);
     assert!(w.is_empty(), "{w:?}");
+}
+
+#[test]
+fn a_prior_reread_keeps_the_conviction_of_a_return_home() {
+    // #5381 review: a lean at B80, a descent with that pose, then a cut
+    // back upright. Law (c) convicts the return home (the holder is in
+    // the part's island), so law (c3) never sweeps it. The program
+    // ahead cleared only a 10 mm square over the tip; the swing home
+    // crosses standing stock outside it. The prior reread must keep
+    // that conviction: the end pose alone stands over cleared air.
+    use camcraft_sim::stock_sim::{Columns, Dexel};
+    use camcraft_sim::verify::verify_bodies_with_prior;
+    let outer = Loop::new(vec![
+        Point2::new(-10.0, -10.0),
+        Point2::new(60.0, -10.0),
+        Point2::new(60.0, 10.0),
+        Point2::new(-10.0, 10.0),
+    ])
+    .unwrap();
+    let island = Loop::new(vec![
+        Point2::new(3.3, -0.3),
+        Point2::new(3.8, -0.3),
+        Point2::new(3.8, 0.3),
+        Point2::new(3.3, 0.3),
+    ])
+    .unwrap();
+    let region = Region::new(vec![outer, island]).unwrap();
+    let stock = rect(-10.0, -10.0, 60.0, 10.0);
+    let tool = long_reach();
+    let feed = |from_z, to_z, deg| {
+        let mut m = Move::new(MoveKind::Feed, Point3::new(0.0, 0.0, from_z), Point3::new(0.0, 0.0, to_z), Some(300.0));
+        m.axis = angles_to_axis([0.0, deg, 0.0]);
+        m
+    };
+    let p = path(vec![feed(300.0, 300.0, 80.0), feed(300.0, -110.0, 80.0), feed(-110.0, -111.0, 0.0)]);
+    let cx = VerifyContext {
+        region: &region,
+        stock: Some(&stock),
+        tool: &tool,
+        mode: Mode::Area,
+        stock_top_z: 0.0,
+        clearance_z: 10.0,
+        gouge_tol: 0.01,
+        z_tol: 1e-6,
+        ..Default::default()
+    };
+    let mut prior = Dexel::block(-10.0, -10.0, 60.0, 10.0, 0.0, 0.25).unwrap();
+    for iy in 0..prior.ny {
+        for ix in 0..prior.nx {
+            let c = prior.center(ix, iy);
+            if c.x.abs() < 5.0
+                && c.y.abs() < 5.0
+                && let Some(k) = prior.col(c)
+            {
+                prior.lower(k, -20.0);
+            }
+        }
+    }
+    // Control: with all stock faced to Z-20 the swing home still meets it.
+    let faced = verify(&p, &VerifyContext { stock_top_z: -20.0, ..cx });
+    assert!(faced.iter().any(|w| matches!(w, Warning::SweepHit { at: 2, .. })), "{faced:?}");
+    let raw = verify(&p, &cx);
+    assert!(raw.iter().any(|w| matches!(w, Warning::ShankHit { at: 2, part: true })), "{raw:?}");
+    let with_prior = verify_bodies_with_prior(&p, &cx, &[], || Some(Columns::of_grid(&prior)), 1e-3);
+    assert!(
+        with_prior.iter().any(|w| matches!(w, Warning::ShankHit { at: 2, .. } | Warning::SweepHit { at: 2, .. })),
+        "the prior must not erase the return home's collision: {with_prior:?}"
+    );
 }

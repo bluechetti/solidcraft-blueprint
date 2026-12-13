@@ -35,14 +35,15 @@
 mod emit;
 mod path_rules;
 mod picks;
-mod tabbed;
+mod roles;
 mod seat;
+mod tabbed;
 
-use crate::cl::{PlasmaCut, Toolpath};
+use crate::cl::{ContourRole, PlasmaCut, Toolpath};
 use crate::geo2d::{Loop, Point2, Region};
 use crate::machining2d::GenError;
 use crate::path_picks::PathPicks;
-use crate::sheet::{nest, order, Voice};
+use crate::sheet::{nest, order, ContourFinish, Voice};
 
 pub use crate::sheet::lead::LeadStyle;
 pub use crate::sheet::lead_plan::{ContourLead, LeadPlan};
@@ -109,6 +110,10 @@ pub struct PlasmaParams {
     pub model_excess: f64,
     /// All reduced sources were made coarse only by file tolerance.
     pub file_tolerance: bool,
+    /// Corner loops, and the overcut of each closed contour the
+    /// small-hole rule does not cut (#4584). A small hole keeps its
+    /// own `overburn`; a tabbed contour takes neither.
+    pub finish: ContourFinish,
     /// The path rules and action points (#4583); the default is none.
     pub rules: PathRules,
     /// The holding tabs (#4585); `None` is no tabs.
@@ -174,6 +179,7 @@ impl PlasmaParams {
                 self.clearance_z, self.cut_z
             ));
         }
+        self.finish.door(self.control_comp, Voice::PLASMA)?;
         self.leads.door(Voice::PLASMA, self.control_comp.then_some(self.kerf * 0.5))?;
         self.rules.door(Voice::PLASMA)?;
         if let Some(t) = &self.tabs {
@@ -236,6 +242,15 @@ pub fn plasma_profile_picked(
     plasma_profile_on_plate(loops, chains, part, p, picks, None)
 }
 
+/// Per-contour side and direction override for [`plasma_profile_with_overrides`] (#1870).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContourOverride {
+    /// Override the contour's closed role (`Outer` or `Inner`) when `Some`.
+    pub role: Option<ContourRole>,
+    /// Flip this contour's travel direction relative to the role and operation direction.
+    pub reverse: bool,
+}
+
 /// [`plasma_profile_picked`] on a plate whose outline is known (#4586).
 /// An edge start ([`LeadPlan::edge_start`]) reads `plate`: each outer
 /// contour is led in straight from a point that stands off the plate, so
@@ -250,13 +265,29 @@ pub fn plasma_profile_on_plate(
     picks: &PathPicks,
     plate: Option<&Region>,
 ) -> Result<Toolpath, GenError> {
+    plasma_profile_with_overrides(loops, chains, &[], part, p, picks, plate)
+}
+
+/// [`plasma_profile_on_plate`] with per-loop side and direction overrides (#1870).
+/// `loop_overrides` indexes parallel to `loops`; omitted trailing entries
+/// keep natural role classification and default cut direction.
+pub fn plasma_profile_with_overrides(
+    loops: &[Loop],
+    chains: &[Vec<Point2>],
+    loop_overrides: &[ContourOverride],
+    part: &Region,
+    p: &PlasmaParams,
+    picks: &PathPicks,
+    plate: Option<&Region>,
+) -> Result<Toolpath, GenError> {
     p.door()?;
     if loops.is_empty() && chains.is_empty() {
         return Err(GenError::Empty("plasma profile: no contour to cut".into()));
     }
-    let contours = nest::contours(loops, chains, part, Voice::PLASMA)?;
+    let mut contours = nest::contours(loops, chains, part, Voice::PLASMA)?;
+    let reverses = roles::apply_overrides(&mut contours, loop_overrides)?;
     let order = order::resolve(&contours, &p.leads.order, Voice::PLASMA)?;
-    emit::cut(&contours, &order, part, p, picks, plate)
+    emit::cut(&contours, &order, &reverses, part, p, picks, plate)
 }
 
 /// The record a generated path carries (shared by the emitter and the
@@ -278,6 +309,8 @@ pub fn header(p: &PlasmaParams) -> PlasmaCut {
     }
 }
 
+#[cfg(test)]
+mod finish_tests;
 #[cfg(test)]
 mod lead_plan_tests;
 #[cfg(test)]

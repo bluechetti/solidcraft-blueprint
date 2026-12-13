@@ -63,6 +63,10 @@ pub fn linked_design(name: &str, bodies: Vec<LinkedBody>) -> Result<Design> {
         cuts: Vec::new(),
         history: None,
         defeat: None,
+        // BluePrint: a linked design places no instances.
+        instances: Vec::new(),
+        instance_warnings: Vec::new(),
+        source_instances: Arc::new(Vec::new()),
     })
 }
 

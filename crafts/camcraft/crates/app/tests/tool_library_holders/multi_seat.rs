@@ -83,7 +83,7 @@ fn body(id: &str, n: usize, dc: f64, body_r: f64, center_cutting: bool) -> Docum
         })
         .collect();
     let g = ComponentGeometry::new(frames, Some(cyl(36.0, body_r)), None).expect("geometry");
-    let milling = MillingBody { dc, kapr_deg: 90.0, apmx: 8.0, center_cutting, seat_count: None };
+    let milling = MillingBody::new(dc, 90.0, 8.0, center_cutting, None);
     DocumentComponent { milling: Some(milling), ..DocumentComponent::new(ToolComponent::new(id, id, kind).expect("body"), g) }
 }
 
@@ -95,7 +95,7 @@ fn rows(rpm: f64) -> Vec<CuttingRow> {
 fn insert(text: &str, rpm: f64) -> DocumentComponent {
     let spec = InsertSpec::parse(text).expect("insert code");
     let c = ToolComponent::new(INSERT, text, ComponentKind::CuttingItem(CuttingItem::Insert(spec))).expect("insert");
-    let running = InsertRunning { tool_material: Some(ToolMaterial::Carbide), cutting: rows(rpm) };
+    let running = InsertRunning { tool_material: Some(ToolMaterial::Carbide), insert_grade: None, cutting: rows(rpm) };
     DocumentComponent { running: Some(running), ..DocumentComponent::new(c, ComponentGeometry::default()) }
 }
 
@@ -117,6 +117,7 @@ fn bare() -> Tool {
 
 fn face() -> OpParams {
     OpParams::Face {
+        floor_stock: 0.0,
         holes: Default::default(),
         tilt: None,
         blend_turns: false,
@@ -135,7 +136,7 @@ fn face() -> OpParams {
 
 /// A 120 mm stock block, the four rows, both tools on their stacks, and
 /// a generated Face operation on each.
-fn shop() -> (World, History) {
+pub(super) fn shop() -> (World, History) {
     let w = camcraft_app::world::new_world();
     let mut h = History::default();
     let stock = camcraft_app::stock::StockShape::Box { dx: 120.0, dy: 120.0, dz: 20.0 };
@@ -154,9 +155,9 @@ fn shop() -> (World, History) {
     (w, h)
 }
 
-type Snapshot = (Vec<DocumentComponent>, Vec<(Tool, Option<ToolBody>, Option<ToolAssembly>)>);
+pub(super) type Snapshot = (Vec<DocumentComponent>, Vec<(Tool, Option<ToolBody>, Option<ToolAssembly>)>);
 
-fn snapshot(w: &World) -> Snapshot {
+pub(super) fn snapshot(w: &World) -> Snapshot {
     let tool = |n: &str| {
         let e = model::find_by_name(w, n).expect("tool");
         (model::tool_of(w, &e).expect("a tool"), body_of(w, &e), assembly_of(w, &e))

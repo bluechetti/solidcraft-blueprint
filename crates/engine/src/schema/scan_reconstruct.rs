@@ -140,10 +140,10 @@ pub struct ScanPrism {
     /// Whether one end is no plane (a domed top): it is then as far as all its walls run.
     pub open: bool,
     /// How far its walls lean in from its low end to its high end, in degrees (a moulded part's
-    /// draft): Extrude It sketches it at its low end and extrudes it tapered. 0 for square walls.
+    /// draft): Extrude from Scan sketches it at its low end and extrudes it tapered. 0 for square walls.
     pub draft: f64,
     /// The walls that lean by another draft than `draft` (a drafted shell's cavity, its walls
-    /// leaning the other way or square), and that draft in degrees: Extrude It cuts each loop on
+    /// leaning the other way or square), and that draft in degrees: Extrude from Scan cuts each loop on
     /// them tapered by its own. Left out when every wall leans by `draft`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_walls: Option<Vec<usize>>,
@@ -171,7 +171,7 @@ pub struct ScanRotational {
 }
 
 /// Walls of one thickness, open at an end (a moulded housing, a tray): the prisms are read off
-/// the outside, and Shell It hollows the body they make.
+/// the outside, and Shell from Scan hollows the body they make.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ScanShell {
     /// How thick the walls are, in mm.
@@ -221,7 +221,7 @@ pub struct ScanHole {
     pub repeat: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<String>,
-    /// How Hole It drills it, when it is more than a round hole Cut It cuts: counterbore,
+    /// How Hole from Scan drills it, when it is more than a round hole Cut Hole from Scan cuts: counterbore,
     /// countersink, drilled (blind, with its drill point or a flat bottom) or tapped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form: Option<ScanHoleForm>,
@@ -309,40 +309,40 @@ pub struct ScanReconstructResult {
     pub spokes: Option<ScanSpokes>,
     pub holes: Vec<ScanHole>,
     pub repeats: Vec<ScanRepeat>,
-    /// The body Reconstruct builds, once Extrude It or Revolve It has made it.
+    /// The body Reconstruct builds, once Extrude from Scan or Revolve from Scan has made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub built: Option<String>,
-    /// The next steps, as commands with their parameters, the body first: Revolve It for a turned
-    /// part, else Extrude It for each prism, then Cut It and Pattern It for the holes, and Fillet
-    /// It last for the rounds no profile holds; Wrap Scan when the whole scan gives none of them.
+    /// The next steps, as commands with their parameters, the body first: Revolve from Scan for a turned
+    /// part, else Extrude from Scan for each prism, then Cut Hole from Scan and Pattern from Scan for the holes, and Fillet
+    /// It last for the rounds no profile holds; Auto Surface when the whole scan gives none of them.
     pub proposals: Vec<Value>,
-    /// The rounds along edges no profile holds, which Fillet It fillets.
+    /// The rounds along edges no profile holds, which Fillet All from Scan fillets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fillets: Vec<ScanEdgeRound>,
-    /// The flat chamfers along edges no profile holds, which Chamfer It chamfers.
+    /// The flat chamfers along edges no profile holds, which Chamfer All from Scan chamfers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chamfers: Vec<ScanEdgeChamfer>,
-    /// Walls of one thickness open at an end, which Shell It hollows.
+    /// Walls of one thickness open at an end, which Shell from Scan hollows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<ScanShell>,
     /// Prisms alike laid out evenly (a row of ribs, a ring of bosses): each the prisms' numbers,
-    /// the first extruded and patterned by Pattern It with `prism`.
+    /// the first extruded and patterned by Pattern from Scan with `prism`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prism_repeats: Vec<ScanRepeat>,
-    /// A coil spring, which Coil It winds.
+    /// A coil spring, which Coil from Scan winds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coil: Option<ScanCoil>,
-    /// A screw thread on a shank or in a bore, which Thread It cuts.
+    /// A screw thread on a shank or in a bore, which Thread from Scan cuts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<ScanThread>,
-    /// A bar bent along a flat path, which Pipe It sweeps.
+    /// A bar bent along a flat path, which Pipe from Scan sweeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipe: Option<ScanPipe>,
-    /// Round tubes bent through space (a manifold's runners), longest first, which Tubes It
+    /// Round tubes bent through space (a manifold's runners), longest first, which Tubes from Scan
     /// sweeps.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tubes: Vec<ScanTube>,
-    /// With nothing else read: the part as sections lofted, which Loft It lofts.
+    /// With nothing else read: the part as sections lofted, which Loft from Scan lofts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loft: Option<ScanLoft>,
     /// Said where the scan is mostly no shape, or nothing can be built.
@@ -352,7 +352,7 @@ pub struct ScanReconstructResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Extrude It: a prism Reconstruct reads, built as an ordinary sketch of its profile (read off
+/// Extrude from Scan: a prism Reconstruct reads, built as an ordinary sketch of its profile (read off
 /// its walls exactly as fitted, halfway along it) and an Extrude, symmetric to its depth. The
 /// first body Reconstruct builds is new; each after joins it. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -388,7 +388,7 @@ pub struct ScanExtrudeItParams {
     pub cut: Option<bool>,
 }
 
-/// Revolve It: the turned part Reconstruct reads, built as an ordinary sketch of its profile on a
+/// Revolve from Scan: the turned part Reconstruct reads, built as an ordinary sketch of its profile on a
 /// plane through the axis (each face held to the axis) and a Revolve all the way round. Joins the
 /// body Reconstruct builds, or makes it. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -409,9 +409,17 @@ pub struct ScanRevolveItParams {
     /// by this much away from the scanned side, instead of closed straight across into a solid.
     #[serde(default)]
     pub wall: Option<f64>,
+    /// A wheel's spokes: `turned` (the web turned with the profile, the windows cut from it);
+    /// `patterned` (one spoke lofted along its run through the scan's own sections and patterned
+    /// round the axis: one feature to edit); `each` (every spoke lofted from its own sections: a
+    /// cast wheel's spokes differ by a few tenths of a mm). Lofted spokes are kept only where the
+    /// scan lies closer to them than to the turned web; `wheel.lofted` says. Default: the plan's
+    /// `want` (editable: patterned; else each).
+    #[serde(default)]
+    pub spokes: Option<String>,
 }
 
-/// Cut It: a round hole Reconstruct reads, cut into the body it builds: a circle sketched square
+/// Cut Hole from Scan: a round hole Reconstruct reads, cut into the body it builds: a circle sketched square
 /// to the hole outside its mouth and an Extrude cut as deep as the scan has the hole. One undo
 /// step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -467,7 +475,7 @@ pub struct ScanThread {
     pub length: f64,
     /// In a bore rather than on a shank.
     pub internal: bool,
-    /// The ISO metric size it is (`M10x1.5`), when it is one: what Thread It cuts.
+    /// The ISO metric size it is (`M10x1.5`), when it is one: what Thread from Scan cuts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub designation: Option<String>,
     /// The shapes its flanks are, by Find All's numbers.
@@ -543,7 +551,7 @@ pub struct ScanLoftStation {
     pub naca: Option<String>,
 }
 
-/// Loft It, Pipe It or Coil It: the part as sections lofted, as a bar swept along its path, or as
+/// Loft from Scan, Pipe from Scan or Coil from Scan: the part as sections lofted, as a bar swept along its path, or as
 /// a coil, built as Reconstruct reads it. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -560,7 +568,7 @@ pub struct ScanShapeItParams {
     pub into: Option<String>,
 }
 
-/// Stack It: the part as slabs off the scan's own sections, along its axis or a direction. One
+/// Stacked Extrudes from Scan: the part as slabs off the scan's own sections, along its axis or a direction. One
 /// undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -579,6 +587,10 @@ pub struct ScanStackItParams {
     /// the part's walls stand or its largest planes face reads it in fewest slabs.
     #[serde(default)]
     pub direction: Option<[f64; 3]>,
+    /// Build one feature for each loop of the slices for as long as it lasts, where those loops
+    /// hold the slices. Default: true; false builds slabs always.
+    #[serde(default)]
+    pub features: Option<bool>,
 }
 
 /// Reconstruct the Rest: what the body Reconstruct built leaves of the scan unexplained, read and
@@ -665,12 +677,22 @@ pub struct ScanToCadParams {
     /// Rounds of Reconstruct the Rest after the proposed steps, 0 to 20 (0: none). Default: 6.
     #[serde(default)]
     pub rest: Option<u64>,
-    /// Whether a part the route builds badly (under the plan's target share of the scan within
-    /// the tolerance of the model, or nothing built) is also wrapped (Wrap Scan), and the wrap
-    /// kept in the route's place when it holds clearly more of the scan. Default: true. False
-    /// keeps the route's own model, whatever it holds: features to edit, not a freeform body.
+    /// Whether a part the route builds nothing of is wrapped instead (Auto Surface). A model the
+    /// route built is always the result, shown, whatever it holds; `next` points to the closest
+    /// copy (`want: exact`) where it falls short. Default: true. False never wraps.
     #[serde(default)]
     pub second_try: Option<bool>,
+    /// The kind of model wanted: editable (the route's features, whatever they hold of the scan:
+    /// as `second_try: false`) | exact (the closest copy: the scan is wrapped as well, and the
+    /// wrap kept unless the features hold as much; the other stays hidden beside it) | best (the
+    /// features where the route builds any, else the wrap, as `second_try` says). Default:
+    /// the plan's (`scan.plan {want}`), else best.
+    #[serde(default)]
+    pub want: Option<String>,
+    /// Square the scan to the world first (Align to Own Axes) when nothing has placed it yet (no Move of
+    /// it). Default: true; false builds the part where the scan lies.
+    #[serde(default)]
+    pub square: Option<bool>,
 }
 
 /// One step Scan to CAD ran: the command, whether it is in the design, and for a build step its
@@ -683,7 +705,7 @@ pub struct ScanToCadStep {
     pub verdict: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explained: Option<f64>,
-    /// Why it was not kept: the step's error, or "worse" (taken back).
+    /// Why it was not kept: the step's error, "worse" or "changed nothing" (taken back).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
@@ -717,9 +739,9 @@ pub struct ScanSecondTry {
     /// `wrap` (the wrap is in the design, the route's features taken out) or `route` (the
     /// route's model is, the wrap taken back).
     pub kept: String,
-    /// The share of the scan within the tolerance of the route's model (0 when it built none),
-    /// and the least of the two shares, scan to wrap and wrap to scan, for the wrap (absent when
-    /// the wrap was refused).
+    /// What each holds: the least of the two shares within the tolerance, the scan of the model
+    /// and the model of the scan (the route's 0 when it built none; the wrap's absent when the
+    /// wrap was refused).
     pub route: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wrap: Option<f64>,
@@ -761,7 +783,7 @@ pub struct ScanToCadResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Hole It: a hole Reconstruct reads as a Hole feature makes it (a counterbore, a countersink, a
+/// Hole from Scan: a hole Reconstruct reads as a Hole feature makes it (a counterbore, a countersink, a
 /// blind hole's drill point or flat bottom, a tap drill), drilled into the body it builds with
 /// Hole at its mouth, along its axis, with the sizes read as designed. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -786,7 +808,7 @@ pub struct ScanHoleItParams {
     pub into: Option<String>,
 }
 
-/// Pattern It: the first of a row or ring of holes, once cut, repeated by a pattern of its cut
+/// Pattern from Scan: the first of a row or ring of holes, once cut, repeated by a pattern of its cut
 /// with the repeat's count and spacing. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -805,7 +827,7 @@ pub struct ScanPatternItParams {
     /// alike (its `prism_repeats`), whose extrusion is repeated.
     #[serde(default)]
     pub prism: Option<usize>,
-    /// The cut to repeat. Default: the one Cut It made for that hole.
+    /// The cut to repeat. Default: the one Cut Hole from Scan made for that hole.
     #[serde(default)]
     pub feature: Option<String>,
 }
@@ -817,11 +839,11 @@ pub struct ScanEdgeRound {
     pub face: usize,
     /// Its radius as fitted, in mm.
     pub radius: f64,
-    /// A point on the sharp edge of the model it rounds, where Fillet It measures it.
+    /// A point on the sharp edge of the model it rounds, where Fillet All from Scan measures it.
     pub edge: [f64; 3],
 }
 
-/// Fillet It: the rounds along edges Reconstruct reads that no profile holds, each measured off
+/// Fillet All from Scan: the rounds along edges Reconstruct reads that no profile holds, each measured off
 /// the scan at the edge of the built body it rounds, as Fillet from Scan measures, and the edges
 /// where a round fits filleted at the radius measured: one Fillet for each radius. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -839,7 +861,7 @@ pub struct ScanFilletItParams {
     pub into: Option<String>,
 }
 
-/// One radius Fillet It filleted at (as measured off the scan, to a hundredth of a millimetre), how
+/// One radius Fillet All from Scan filleted at (as measured off the scan, to a hundredth of a millimetre), how
 /// many edges, and the round size it is near (a multiple of 0.5 mm), offered and not used.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ScanFilleted {
@@ -849,7 +871,7 @@ pub struct ScanFilleted {
     pub suggested: Option<f64>,
 }
 
-/// What Fillet It returns.
+/// What Fillet All from Scan returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ScanFilletItResult {
     /// The scan, and the body filleted.
@@ -888,10 +910,20 @@ pub struct ScanFitSample {
     /// the scan does not have (a face the scanner did not see counts too).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub added: Option<f64>,
+    /// The share of the body's surface within the scan's tolerance of the scan: with `within`, the
+    /// agreement of the two at one tolerance, read both ways.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_on: Option<f64>,
     /// Root mean square distance over the scan within reach of the body (mm), by area.
     pub rms: f64,
     /// The places on the scan read.
     pub points: usize,
+    /// The body's volume (mm³, absent for a body that encloses none) and how many faces it has:
+    /// what tells a step that changed the body from one that left it as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub faces: Option<usize>,
 }
 
 /// How a Reconstruct step changed the fit of the body it builds to the scan.
@@ -904,7 +936,11 @@ pub struct ScanStepFit {
     pub after: ScanFitSample,
     /// first (the step made the body), better, same or worse.
     pub verdict: String,
-    /// What to do about a step that made the fit worse.
+    /// Whether the step changed the body at all (its volume or its faces); absent when the step
+    /// made it or that cannot be told. A step that reads `same` and changed nothing built nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    /// What to do about a step that made the fit worse, or changed nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -952,7 +988,7 @@ pub struct ScanNestParams {
     pub turned: Option<bool>,
 }
 
-/// Cut Back It: where the body stands over a flat face of the scan (a slab the scan does not
+/// Cut Back from Scan: where the body stands over a flat face of the scan (a slab the scan does not
 /// have), the body cut back to that face over the piece of the scan selected. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -965,12 +1001,12 @@ pub struct ScanCutBackItParams {
     pub into: Option<String>,
 }
 
-/// What Extrude It, Revolve It, Cut It, Cut Back It and Pattern It return.
+/// What Extrude from Scan, Revolve from Scan, Cut Hole from Scan, Cut Back from Scan and Pattern from Scan return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ScanBuildResult {
     /// The scan.
     pub body: String,
-    /// The sketch made (none for Pattern It), and the feature.
+    /// The sketch made (none for Pattern from Scan), and the feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sketch: Option<u64>,
     pub feature: Value,
@@ -984,15 +1020,15 @@ pub struct ScanBuildResult {
     /// The depth extruded or cut, in mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth: Option<f64>,
-    /// How many places a pattern makes (for Revolve It on a wheel: the openings cut between its
+    /// How many places a pattern makes (for Revolve from Scan on a wheel: the openings cut between its
     /// spokes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
-    /// Revolve It on a wheel: the openings between its spokes, cut and patterned round the axis,
+    /// Revolve from Scan on a wheel: the openings between its spokes, cut and patterned round the axis,
     /// or why they were not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openings: Option<String>,
-    /// Revolve It on a profile open at both ends (one side of a skin): how it was built, the
+    /// Revolve from Scan on a profile open at both ends (one side of a skin): how it was built, the
     /// profile closed straight across into a solid or (`wall`) revolved as a surface and thickened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin: Option<String>,
@@ -1000,7 +1036,7 @@ pub struct ScanBuildResult {
     /// it sits on, in mm, added to the clearance so the gap is the clearance there too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowance: Option<f64>,
-    /// Extrude It joining a prism the body already holds: `false`, nothing built, and `note` says
+    /// Extrude from Scan joining a prism the body already holds: `false`, nothing built, and `note` says
     /// so (absent when the step built its feature).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<bool>,
@@ -1010,26 +1046,28 @@ pub struct ScanBuildResult {
     /// measured).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit: Option<ScanStepFit>,
-    /// Revolve It on a wheel whose spokes were seen as the windows between them: which profile
+    /// Revolve from Scan on a wheel whose spokes were seen as the windows between them: which profile
     /// was built, each spoke's section tried, and what became of the windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wheel: Option<ScanWheelBuilt>,
     /// What the step fell back to, by name, each also said in `note` or `openings`; empty when it
     /// built what it set out to. `barrel_only_profile`: a wheel's profile is Find All's faces
     /// alone, its hub and spokes missing. `openings_taken_back`: a wheel's windows were cut and
-    /// taken out again, the scan fitting worse with them. `slabs_in_steps`: Stack It built a slab
+    /// taken out again, the scan fitting worse with them. `slabs_in_steps`: Stacked Extrudes from Scan built a slab
     /// a step for each slice, one straight slab standing past the scan's own slices.
-    /// `lip_in_steps`: such a slab is at a turned part's end, a lip Revolve It turns better.
+    /// `lip_in_steps`: such a slab is at a turned part's end, a lip Revolve from Scan turns better.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallbacks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
 
-/// What Revolve It built of a wheel ([`ScanBuildResult::wheel`]).
+/// What Revolve from Scan built of a wheel ([`ScanBuildResult::wheel`]).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ScanWheelBuilt {
-    /// `section`: the scan's own section through a spoke, the hub and spokes in it;
+    /// `spliced`: the hub and web from the scan's own section through a spoke, the barrel from
+    /// its sections between the spokes; `section`: the section through a spoke alone, where the
+    /// splice was refused;
     /// `barrel_only`: Find All's faces alone (no spoke's section closed, or `wall` was given).
     pub profile: String,
     /// The spoke whose section is the profile: its angle round the axis, in degrees, as
@@ -1048,6 +1086,34 @@ pub struct ScanWheelBuilt {
     pub within_before: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub within_after: Option<f64>,
+    /// The spokes lofted along their run, tried after the turned web (absent when not tried:
+    /// `spokes: turned`, or the profile was not spliced).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lofted: Option<ScanWheelLofted>,
+}
+
+/// A wheel's spokes lofted along their run ([`ScanWheelBuilt::lofted`]).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScanWheelLofted {
+    /// `patterned` (one spoke, patterned) or `each` (every spoke from its own sections).
+    pub form: String,
+    /// Whether the body is the one with lofted spokes: the scan lies closer to it than to the
+    /// turned web with its windows.
+    pub kept: bool,
+    /// How many spokes were lofted, and the sections of each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<usize>,
+    /// The share of the scan within its tolerance of the body with the turned web, and with the
+    /// lofted spokes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within_turned: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within_lofted: Option<f64>,
+    /// Why the lofted spokes were not built (the first step refused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
 }
 
 /// One spoke's section tried for a wheel's profile.
@@ -1079,11 +1145,11 @@ pub struct ScanEdgeChamfer {
     /// How far it cuts back along the other face, in mm. Given only when the two legs differ; else `distance` is both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distance2: Option<f64>,
-    /// A point on the sharp edge of the model it cuts, where Chamfer It finds that edge.
+    /// A point on the sharp edge of the model it cuts, where Chamfer All from Scan finds that edge.
     pub edge: [f64; 3],
 }
 
-/// Chamfer It: the flat chamfers along edges Reconstruct reads that no profile holds, cut at the
+/// Chamfer All from Scan: the flat chamfers along edges Reconstruct reads that no profile holds, cut at the
 /// edge of the built body they cut, at the distance read off the scan's two faces: one Chamfer for
 /// each distance. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1101,7 +1167,7 @@ pub struct ScanChamferItParams {
     pub into: Option<String>,
 }
 
-/// Shell It: the body Reconstruct builds hollowed to the thickness of the scan's walls, the faces
+/// Shell from Scan: the body Reconstruct builds hollowed to the thickness of the scan's walls, the faces
 /// with no inner face behind them left open. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1118,7 +1184,7 @@ pub struct ScanShellItParams {
     pub into: Option<String>,
 }
 
-/// One distance Chamfer It chamfered at, and how many edges.
+/// One distance Chamfer All from Scan chamfered at, and how many edges.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ScanChamfered {
     /// Along the face that faces up most, in mm.
@@ -1129,7 +1195,7 @@ pub struct ScanChamfered {
     pub edges: usize,
 }
 
-/// What Chamfer It returns.
+/// What Chamfer All from Scan returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ScanChamferItResult {
     /// The scan, and the body chamfered.

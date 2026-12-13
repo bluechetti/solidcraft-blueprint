@@ -74,3 +74,64 @@ fn an_optional_groups_switch_is_named_by_its_group() {
     h.run();
     assert!(*h.state(), "the named switch is the group's switch");
 }
+
+#[derive(Default)]
+struct MachineProbe {
+    text: String,
+    slots: u32,
+    sized_hits: usize,
+    filled_hits: usize,
+    off_hits: usize,
+}
+
+/// The helpers that the machine pages added draw what `ui.add` drew: a
+/// text field and a number field (the seam's numeric field, #5038) take input, a sized button keeps its
+/// size, and a filled button takes a click only while it is enabled.
+#[test]
+fn the_machine_seam_helpers_keep_input_size_and_clicks() {
+    use egui::accesskit::Role;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut h = Harness::builder().with_size(egui::Vec2::new(480.0, 240.0)).build_ui_state(
+        |ui, p: &mut MachineProbe| {
+            let t = super::text_field(ui, egui::TextEdit::singleline(&mut p.text).desired_width(120.0));
+            crate::egui_app::fields::named(t, "Machine model");
+            // #5038: a number field outside a row is the seam's numeric field.
+            let field = crate::egui_app::fields::numeric::Field { suffix: " slots", ..crate::egui_app::fields::numeric::Field::new(1.0) };
+            let d = crate::egui_app::fields::numeric::add(ui, &mut p.slots, 0..=u32::MAX, field);
+            crate::egui_app::fields::named(d, "Tool changer slots");
+            if super::button_sized(ui, egui::Vec2::new(150.0, 24.0), "Load machine (.mch)").clicked() {
+                p.sized_hits += 1;
+            }
+            if super::button_enabled_fill(ui, true, "New blank", Some(egui::Color32::from_rgb(40, 90, 160))).clicked() {
+                p.filled_hits += 1;
+            }
+            if super::button_enabled_fill(ui, false, "Edit machine", None).clicked() {
+                p.off_hits += 1;
+            }
+        },
+        MachineProbe::default(),
+    );
+    h.run();
+
+    let sized = h.get_by_label("Load machine (.mch)").rect();
+    assert!((sized.width() - 150.0).abs() < 1.0, "the sized button keeps its width: {sized:?}");
+    h.get_by_role_and_label(Role::TextInput, "Machine model").click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Machine model").type_text("VMC-1");
+    h.run();
+    assert_eq!(h.state().text, "VMC-1", "the text field takes input");
+    assert!(
+        h.root().children_recursive().any(|n| n.accesskit_node().role() == Role::SpinButton
+            && n.accesskit_node().label().as_deref() == Some("Tool changer slots")),
+        "the number field is drawn and named"
+    );
+    h.get_by_label("Load machine (.mch)").click();
+    h.get_by_label("New blank").click();
+    h.get_by_label("Edit machine").click();
+    h.run();
+    assert_eq!(h.state().sized_hits, 1);
+    assert_eq!(h.state().filled_hits, 1, "an enabled filled button takes a click");
+    assert_eq!(h.state().off_hits, 0, "a greyed-out button takes no click");
+}

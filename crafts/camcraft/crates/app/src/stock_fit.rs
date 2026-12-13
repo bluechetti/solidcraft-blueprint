@@ -83,9 +83,8 @@ pub fn fitted_turned(world: &World, declared: Option<&str>, kind: FitKind, rot: 
     Ok((shape, quat_rotate_point(rot, base)))
 }
 
-/// True when `rot` is no turn at all (q or -q of identity).
-/// [`fitted_turned`] about the part models named in `names` only. Refused by name when none of
-/// them is a part model.
+/// BluePrint: [`fitted_turned`] about the part models named in `names` only. Refused by name when
+/// none of them is a part model.
 fn fitted_among(world: &World, declared: Option<&str>, kind: FitKind, rot: [f64; 4], names: &[String]) -> Result<(StockShape, Point3), String> {
     check_kind(kind)?;
     let back = quat_conjugate(rot);
@@ -104,6 +103,7 @@ fn fitted_among(world: &World, declared: Option<&str>, kind: FitKind, rot: [f64;
     Ok((shape, quat_rotate_point(rot, base)))
 }
 
+/// True when `rot` is no turn at all (q or -q of identity).
 fn is_upright(rot: [f64; 4]) -> bool {
     rot[..3].iter().all(|v| v.abs() < 1e-12)
 }
@@ -154,14 +154,30 @@ pub fn fit_command(world: &World, kind: FitKind) -> Result<(SetStock, StockShape
     fit_command_for(world, kind, None)
 }
 
-/// [`fit_command`] about the part models named in `only` (all of them with `None`): a setup made
-/// for one body fits its stock to that body, not to every part of the job.
+/// BluePrint: [`fit_command`] about the part models named in `only` (all of them with `None`): a
+/// setup made for one body fits its stock to that body, not to every part of the job.
 pub fn fit_command_for(world: &World, kind: FitKind, only: Option<&[String]>) -> Result<(SetStock, StockShape), String> {
     let active = crate::setup::active(world);
     let stock_name = crate::setup::stock_entity_name(world, active.as_deref());
     let rot = model::find_by_name(world, &stock_name)
         .and_then(|e| model::transform_of(world, &e))
         .map_or_else(|| Location::default().rot, |loc| loc.rot);
+    fit_command_turned_for(world, kind, rot, only)
+}
+
+/// [`fit_command`] for a stock turned `rot` whether the world's stock
+/// holds that turn yet (#5271): the Stock page checks its drafted pose
+/// and the fit against the DRAFTED turn before it queues either command,
+/// so a refused pair queues nothing and the fit is never built on a turn
+/// the document does not hold. The GUI and MCP fits keep the world's own
+/// turn through [`fit_command`].
+pub fn fit_command_turned(world: &World, kind: FitKind, rot: [f64; 4]) -> Result<(SetStock, StockShape), String> {
+    fit_command_turned_for(world, kind, rot, None)
+}
+
+/// BluePrint: [`fit_command_turned`] about the part models named in `only` (all with `None`).
+fn fit_command_turned_for(world: &World, kind: FitKind, rot: [f64; 4], only: Option<&[String]>) -> Result<(SetStock, StockShape), String> {
+    let active = crate::setup::active(world);
     let (shape, pos) = match only {
         None => fitted_turned(world, active.as_deref(), kind, rot)?,
         Some(names) => fitted_among(world, active.as_deref(), kind, rot, names)?,

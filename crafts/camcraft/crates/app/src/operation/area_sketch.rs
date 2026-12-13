@@ -8,10 +8,11 @@ use std::collections::BTreeMap;
 use flecs_ecs::prelude::World;
 
 use crate::geo2d::{Loop, Point2, Region};
+use crate::geometry::sketch_chains::ChainError;
 use crate::machining2d::{GenError, Side};
 
 use super::contour_sketch_pick::collect_chains;
-use super::{OpParams, SrcRef};
+use super::{FeatureSel, OpParams, SrcRef};
 
 /// The chord tolerance for sketch arcs. It is the default of a new 2D Contour.
 const SKETCH_AREA_TOL: f64 = 0.01;
@@ -54,6 +55,13 @@ pub(crate) fn is_sketch_area(world: &World, src: &SrcRef, params: &OpParams) -> 
     is_area_kind(params) && !crate::sketch_model::source_profiles(world, src).is_empty()
 }
 
+/// True when an area kind picks a layer on which the chainer rejected geometry (#5609). A path
+/// cached before the refusal may have been made without a loop of the drawing, so its stamp moves.
+#[must_use]
+pub(crate) fn lost_picked_geometry(world: &World, src: &SrcRef, params: &OpParams) -> bool {
+    is_area_kind(params) && refuse_lost_geometry(world, src).is_err()
+}
+
 /// The region that the picked closed chains and layers bound.
 pub(crate) fn resolve_region(world: &World, src: &SrcRef, params: &OpParams) -> Result<Region, GenError> {
     resolve(world, src, params).map(|r| r.region)
@@ -94,6 +102,7 @@ fn resolve(world: &World, src: &SrcRef, params: &OpParams) -> Result<Resolved, G
             "a pocket on DXF sketch chains takes no tilt. Clear the tilt.".into(),
         ));
     }
+    refuse_lost_geometry(world, src)?;
     // A pocket has no side, so the side and the overrides are neutral here.
     let items = match collect_chains(world, src, SKETCH_AREA_TOL, Side::Inside, climb, &[]) {
         Ok(items) => items,
@@ -186,6 +195,37 @@ fn resolve(world: &World, src: &SrcRef, params: &OpParams) -> Result<Resolved, G
         closed: pieces.len(),
         islands,
     })
+}
+
+/// A picked layer never loses a loop without a word (#5609). The chainer lists what it could
+/// not chain and repairs nothing; a pocket on the chains that are left would clear a loop that
+/// the drawing has. A repeat of kept geometry loses nothing, so it is let through.
+fn refuse_lost_geometry(world: &World, src: &SrcRef) -> Result<(), GenError> {
+    let SrcRef::Selection(items) = src else {
+        return Ok(());
+    };
+    for item in items {
+        let FeatureSel::SketchLayer(layer) = &item.feature else {
+            continue;
+        };
+        let Some((_, sketch)) = crate::sketch::find(world, &item.entity) else {
+            continue;
+        };
+        let lost = sketch.data.chains().rejected.iter().find(|rejected| {
+            &rejected.layer == layer
+                && !matches!(
+                    rejected.error,
+                    ChainError::DuplicatePrimitive { .. } | ChainError::DuplicateChain { .. }
+                )
+        });
+        if let Some(rejected) = lost {
+            return Err(GenError::Invalid(format!(
+                "DXF profile '{}' has unusable geometry on layer '{layer}': {}. Fix the drawing, or pick its closed chains.",
+                item.entity, rejected.error
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// True when two XY boxes, each as (min, max), overlap or touch.

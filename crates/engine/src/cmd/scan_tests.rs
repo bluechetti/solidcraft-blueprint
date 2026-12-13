@@ -1,5 +1,6 @@
+use cad_geom::det::DetMath as _;
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::Vec3Geom as _;
 
 use crate::Session;
@@ -11,7 +12,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 /// An ASCII STL of the box `size`, turned by `angle` radians about the unit `axis` through the
 /// origin and then moved by `shift`, as a scan arrives lying any way at all.
 fn box_stl(size: Vec3, axis: Vec3, angle: f64, shift: Vec3) -> String {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     let place = |p: Vec3| p * c + axis.cross(p) * s + axis * (axis.dot(p) * (1.0 - c)) + shift;
     let corner = |i: usize| {
         place(Vec3::new(if i & 1 == 0 { 0.0 } else { size.x }, if i & 2 == 0 { 0.0 } else { size.y }, if i & 4 == 0 { 0.0 } else { size.z }))
@@ -167,7 +168,7 @@ fn align_runs_the_way_named() {
     let reply = run(&mut s, "scan.align_scans", json!({"method": "own_axes", "body": body}));
     assert_eq!(reply["moved"], true, "{reply}");
     let (lo, hi) = bounds(&s, &body);
-    assert!((hi.x - lo.x - 80.0).abs() < 1e-3, "laid along X as Quick Align lays it: {lo:?} {hi:?}");
+    assert!((hi.x - lo.x - 80.0).abs() < 1e-3, "laid along X as Align to Own Axes lays it: {lo:?} {hi:?}");
     let refused = s.execute("scan.align_scans", &json!({"method": "sideways"})).unwrap_err().to_string();
     assert!(refused.contains("own_axes, to_scan, all, by_points, to_model"), "{refused}");
 }
@@ -307,7 +308,7 @@ fn session_with_part_of_the_block(tag: &str, keep: impl Fn(&[Vec3; 3]) -> bool) 
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let axis = Vec3::new(0.3, 0.2, 1.0).normalized().unwrap();
-    let (s, c) = 0.6f64.sin_cos();
+    let (s, c) = 0.6f64.det_sin_cos();
     let place = move |p: Vec3| p * c + axis.cross(p) * s + axis * (axis.dot(p) * (1.0 - c)) + Vec3::new(50.0, 10.0, 5.0);
     let mut stl = String::from("solid l\n");
     for t in fine_box(Vec3::ZERO, Vec3::new(60.0, 20.0, 10.0), 12)
@@ -390,7 +391,7 @@ fn find_symmetry_on_a_region_finds_that_regions_plane() {
     assert_eq!(reply["region"].as_u64(), Some(region.len() as u64), "{reply}");
     let normal = normal_of(&reply);
     // Within 0.05° of the block's own X.
-    assert!(normal.dot(x).abs() > 0.05f64.to_radians().cos(), "side to side: {reply}");
+    assert!(normal.dot(x).abs() > 0.05f64.to_radians().det_cos(), "side to side: {reply}");
     let point: Vec<f64> = reply["mirror"]["point"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
     let off = (Vec3::new(point[0], point[1], point[2]) - (origin + x * 30.0)).dot(normal);
     assert!(off.abs() < 0.05, "through X = 30: {off} {reply}");
@@ -535,7 +536,7 @@ fn session_with_a_plate_and_boss(tag: &str) -> (Session, String) {
     let sides = 96;
     let ring = |k: u32, z: f64| {
         let a = std::f64::consts::TAU * f64::from(k % sides) / f64::from(sides);
-        Vec3::new(30.0 + 10.0 * a.cos(), 20.0 + 10.0 * a.sin(), z)
+        Vec3::new(30.0 + 10.0 * a.det_cos(), 20.0 + 10.0 * a.det_sin(), z)
     };
     for k in 0..sides {
         for j in 0..12 {
@@ -698,6 +699,108 @@ fn scan_deviation_measures_the_scan_against_the_model() {
     assert!(err.contains("more than"), "{err}");
 }
 
+/// Cast lettering the model lacks is said apart from the part's form: a pad 6 × 3 mm, 0.4 mm
+/// proud of a plate's top that is otherwise right, is `detail` (its points' 14.8 of 2,400 mm²), named in the
+/// note `detail_unbuilt` with its height and place, and judged like the rest of the scan.
+#[test]
+fn the_verdict_tells_lettering_from_the_parts_form() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-scan-detail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |i: u32, j: u32| {
+        let (x, y) = (0.5 * f64::from(i), 0.5 * f64::from(j));
+        let proud = x > 20.1 && x < 25.9 && y > 10.1 && y < 12.9;
+        Vec3::new(x, y, if proud { 8.4 } else { 8.0 })
+    };
+    let mut stl = String::from("solid p\n");
+    for i in 0..120 {
+        for j in 0..80 {
+            for t in [[at(i, j), at(i + 1, j), at(i + 1, j + 1)], [at(i, j), at(i + 1, j + 1), at(i, j + 1)]] {
+                stl += "facet normal 0 0 0\nouter loop\n";
+                for p in t {
+                    stl += &format!("vertex {} {} {}\n", p.x, p.y, p.z);
+                }
+                stl += "endloop\nendfacet\n";
+            }
+        }
+    }
+    let path = dir.join("top.stl");
+    std::fs::write(&path, stl + "endsolid p\n").unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    let scan = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    run(&mut s, "solid.box", json!({"body_name": "Plate", "operation": "new", "length": 60, "width": 40, "height": 8}));
+    let verdict = run(&mut s, "scan.verdict", json!({"body": scan, "model": "Plate", "tolerance": "0.1 mm"}));
+    let form = &verdict["form"];
+    let share = |k: &str| form[k].as_f64().unwrap_or(f64::NAN);
+    assert!((share("detail") - 14.8 / 2400.0).abs() < 0.001, "{verdict}");
+    assert!(share("shape_off") + share("shape_far_off") + share("model_off") < 0.001, "{verdict}");
+    assert!((share("within") + share("detail") - 1.0).abs() < 1e-9, "{verdict}");
+    assert!(verdict["issues"].as_array().unwrap().iter().any(|i| i["code"] == "feature_off"), "the pad is judged: {verdict}");
+    assert_eq!(form["detail_patches"], 1, "{verdict}");
+    assert!((form["details"][0]["height"].as_f64().unwrap() - 0.4).abs() < 0.01, "{verdict}");
+    let note = verdict["issues"].as_array().unwrap().iter().find(|i| i["code"] == "detail_unbuilt").unwrap_or_else(|| panic!("{verdict}"));
+    assert!(note["detail"].as_str().unwrap().contains("0.40 mm proud"), "{note}");
+}
+
+/// The verdict says why the scan is off: a boss modelled 0.4 mm too small in radius is the model's
+/// to mend (a cylinder of another size holds the scan there), named with the radius the scan has;
+/// modelled right, nothing is. The reading changes no verdict, and `form: false` leaves it out.
+#[test]
+fn the_verdict_tells_a_face_of_the_wrong_size_from_a_part_off_its_shape() {
+    let (mut s, scan) = session_with_a_plate_and_boss("form");
+    run(&mut s, "solid.box", json!({"body_name": "Plate", "operation": "new", "length": 60, "width": 40, "height": 8}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [30, 20, 8], "diameter": 19.2, "height": 15, "operation": "join", "targets": ["Plate"], "name": "Boss"}),
+    );
+    let ask = json!({"body": scan, "model": "Plate", "tolerance": "0.1 mm"});
+    let verdict = run(&mut s, "scan.verdict", ask.clone());
+    let form = &verdict["form"];
+    let share = |k: &str| form[k].as_f64().unwrap_or(f64::NAN);
+    // The boss's wall is 942 mm² of the scan's 7,342.
+    assert!((share("model_off") - 942.0 / 7342.0).abs() < 0.01, "{verdict}");
+    assert!(share("shape_off") + share("shape_far_off") < 0.005, "{verdict}");
+    let whole: f64 =
+        ["within", "model_off", "extent_off", "shape_off", "shape_far_off", "detail", "weak", "unread", "unmatched"].iter().map(|k| share(k)).sum();
+    assert!((whole - 1.0).abs() < 1e-9, "{verdict}");
+    let face = &form["faces"][0];
+    assert_eq!(face["kind"], "cylinder", "{verdict}");
+    assert!((face["radius"].as_f64().unwrap() - 10.0).abs() < 0.01, "{verdict}");
+    assert!((face["model_radius"].as_f64().unwrap() - 9.6).abs() < 1e-9, "{verdict}");
+    assert!((face["off"].as_f64().unwrap() - 0.4).abs() < 0.01, "{verdict}");
+    let note = verdict["issues"].as_array().unwrap().iter().find(|i| i["code"] == "face_off").unwrap_or_else(|| panic!("{verdict}"));
+    assert!(note["detail"].as_str().unwrap().contains("radius 10.000 mm on the scan, 9.600 in the model"), "{note}");
+    // The other way round: the model's boss wall, 2π · 9.6 · 15 = 904.8 mm² of its 7,304.8 (the
+    // plate's 6,400 less the boss's foot, with its wall and its top), has the scan 0.4 mm off it,
+    // past `far` (0.3) and within reach: far off, and the feature that made it is named. The top
+    // has no scan over it but the boss's open rim: the scan cannot say.
+    let side = &form["model"];
+    let part = |k: &str| side[k].as_f64().unwrap_or(f64::NAN);
+    assert!((part("far_off") - 904.8 / 7304.8).abs() < 0.01, "{verdict}");
+    assert!(part("near_off") < 0.005 && part("no_scan") < 0.005, "{verdict}");
+    assert!((part("unchecked") - 289.5 / 7304.8).abs() < 0.01, "{verdict}");
+    let whole: f64 = ["within", "near_off", "far_off", "no_scan", "unchecked"].iter().map(|k| part(k)).sum();
+    assert!((whole - 1.0).abs() < 1e-9, "{verdict}");
+    assert_eq!(side["features"][0]["feature"], "Boss", "{verdict}");
+    assert!((side["features"][0]["far_off"].as_f64().unwrap() - 904.8 / 7304.8).abs() < 0.01, "{verdict}");
+    let worst = &side["faces"][0];
+    assert!(worst["kind"] == "cylinder" && worst["feature"] == "Boss", "{verdict}");
+    assert!((worst["off"].as_f64().unwrap() - 0.4).abs() < 0.01, "{verdict}");
+    let without = run(&mut s, "scan.verdict", json!({"body": scan, "model": "Plate", "tolerance": "0.1 mm", "form": false}));
+    assert!(without.get("form").is_none(), "{without}");
+    assert_eq!(without["verdict"], verdict["verdict"]);
+    assert_eq!(without["scan_within"], verdict["scan_within"]);
+
+    // Modelled at the scan's own radius: nothing of it is the model's to mend.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, 20, 8], "radius": 10, "height": 15, "operation": "join", "targets": ["Plate"]}));
+    let verdict = run(&mut s, "scan.verdict", ask);
+    assert!(verdict["form"]["model_off"].as_f64().unwrap() < 0.001, "{verdict}");
+    assert!(verdict["issues"].as_array().unwrap().iter().all(|i| i["code"] != "face_off"), "{verdict}");
+}
+
 /// A design rolled back is measured and exported as of the history marker: Scan Deviation's
 /// `rolled_back` and the export's warnings say so (two agents in trials took a rolled-back model
 /// for the built one), and say nothing once the marker is back at the end.
@@ -807,7 +910,7 @@ fn scan_deviation_measures_the_volume_and_the_region_of_a_dent() {
         .into_iter()
         .map(|t| {
             t.map(|p| {
-                let r = (p.x - 20.0).hypot(p.y - 20.0) / radius;
+                let r = (p.x - 20.0).det_hypot(p.y - 20.0) / radius;
                 if (p.z - 10.0).abs() < 1e-9 && r < 1.0 { Vec3::new(p.x, p.y, p.z - depth * (1.0 - r * r)) } else { p }
             })
         })
@@ -1057,7 +1160,7 @@ fn fit_sphere_keeps_the_centre() {
     let at = |i: u32, k: u32| {
         let polar = std::f64::consts::PI * f64::from(i) / f64::from(rings);
         let a = std::f64::consts::TAU * f64::from(k % sides) / f64::from(sides);
-        Vec3::new(5.0 + 12.0 * polar.sin() * a.cos(), -3.0 + 12.0 * polar.sin() * a.sin(), 20.0 + 12.0 * polar.cos())
+        Vec3::new(5.0 + 12.0 * polar.det_sin() * a.det_cos(), -3.0 + 12.0 * polar.det_sin() * a.det_sin(), 20.0 + 12.0 * polar.det_cos())
     };
     let mut stl = String::from("solid b\n");
     for i in 0..rings {
@@ -1173,6 +1276,93 @@ fn fit_surface_chooses_its_detail_and_trims_to_the_area() {
     let face = run(&mut s, "scan.fit_surface", json!({"point": [12, 12, 8], "whole_face": true, "tolerance": "0.1 mm"}));
     assert!(face["points"].as_u64().unwrap() > whole["points"].as_u64().unwrap(), "{face} against {whole}");
     assert!(face["rms"].as_f64().unwrap() < 0.05, "still the flat top, not round the boss: {face}");
+}
+
+/// `trim_in_uv`: a fitted surface trimmed in its own (u, v). The scan is a dome
+/// z = 20 − r²/80 on a 1 mm grid; the area chosen is its triangles whose middles lie within
+/// 20 mm of the axis and more than 5 mm from (6, 0): a round area with a round hole. The trimmed
+/// sheet's area is held to the dome's own over that region, in closed form for the disc,
+/// (2π a²/3)[(1 + R²/a²)^{3/2} − 1] with a = 40, less the hole's ∬ √(1 + r²/a²) dA by
+/// quadrature, within the width of the triangles' steps (one grid step, 1 mm) along both edges
+/// (2π·20 + 2π·5 mm). The outline route (`trim` alone) is held to the same number, the sheet is
+/// one feature and one undo step, and the reply says how it was trimmed.
+#[test]
+fn fit_surface_trims_in_the_surfaces_own_uv() {
+    use std::f64::consts::PI;
+    let height = |x: f64, y: f64| 20.0 - (x * x + y * y) / 80.0;
+    let n = 60;
+    let at = |i: i32, j: i32| {
+        let (x, y) = (f64::from(i) - 30.0, f64::from(j) - 30.0);
+        Vec3::new(x, y, height(x, y))
+    };
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        for j in 0..n {
+            triangles.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+            triangles.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+        }
+    }
+    let (mut s, body) = session_with_triangles("fit-surface-uv", &triangles);
+    let mesh = super::shown_mesh(&s, &body).unwrap();
+    let mut region_area = 0.0;
+    let region: Vec<usize> = mesh
+        .triangles
+        .iter()
+        .enumerate()
+        .filter_map(|(t, c)| {
+            let [a, b, c] = c.map(|v| mesh.positions[v as usize]);
+            let m = (a + b + c) / 3.0;
+            let inside = m.x.det_hypot(m.y) < 20.0 && (m.x - 6.0).det_hypot(m.y) > 5.0;
+            if inside {
+                region_area += 0.5 * (b - a).cross(c - a).len();
+            }
+            inside.then_some(t)
+        })
+        .collect();
+    let a = 40.0f64;
+    let disc = 2.0 * PI * a * a / 3.0 * ((1.0 + 400.0 / (a * a)).det_powf(1.5) - 1.0);
+    let hole: f64 = (0..400)
+        .flat_map(|i| (0..400).map(move |j| (i, j)))
+        .map(|(i, j)| {
+            let (r, th) = (5.0 * (f64::from(i) + 0.5) / 400.0, 2.0 * PI * (f64::from(j) + 0.5) / 400.0);
+            let (x, y) = (6.0 + r * th.det_cos(), r * th.det_sin());
+            (1.0 + (x * x + y * y) / (a * a)).sqrt() * r * (5.0 / 400.0) * (2.0 * PI / 400.0)
+        })
+        .sum();
+    let want = disc - hole;
+    let bound = 1.0 * (2.0 * PI * 20.0 + 2.0 * PI * 5.0);
+    println!(
+        "dome region: {} triangles, their area {region_area:.3} mm²; the dome's own over the round area {want:.3} (disc {disc:.3}, hole {hole:.3}); bound {bound:.1}",
+        region.len()
+    );
+    let features = s.doc.features.len();
+    let uv = run(&mut s, "scan.fit_surface", json!({"body": body, "triangles": region, "tolerance": "0.1 mm", "trim": true, "trim_in_uv": true}));
+    println!("in (u, v): {}", serde_json::to_string(&json!({"trimmed": uv["trimmed"], "trim_outline": uv["trim_outline"], "trim_refusals": uv["trim_refusals"], "warning": uv["warning"], "rms": uv["rms"]})).unwrap());
+    assert_eq!(uv["trimmed"]["route"], "uv", "{uv}");
+    assert_eq!(uv["trimmed"]["holes"], 1, "{uv}");
+    assert!(uv["trimmed"]["gap_mm"].as_f64().unwrap() <= 0.1, "{uv}");
+    assert_eq!(s.doc.features.len(), features + 1, "one feature, no sketch and no Trim");
+    let kept = area_of(&s, uv["surface"].as_str().unwrap());
+    let built = uv["trimmed"]["area_mm2"].as_f64().unwrap();
+    println!("in (u, v): area as built {built:.3}, as the design keeps it {kept:.3}, off the dome's {:.3}", kept - want);
+    assert!((kept - built).abs() < 1e-3 * built, "kept {kept}, built {built}");
+    assert!((kept - want).abs() <= bound, "{kept} against {want}");
+    let v = solidcraft_kernel::validity(&s.world_state().unwrap().body(uv["surface"].as_str().unwrap()).unwrap().body);
+    assert!(v.ok(), "{v:?}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.state().bodies.iter().all(|b| b.body.is_mesh()), "one undo step");
+    // The outline route on the same area, for the same number.
+    let old = run(&mut s, "scan.fit_surface", json!({"body": body, "triangles": region, "tolerance": "0.1 mm", "trim": true}));
+    let old_area = area_of(&s, old["surface"].as_str().unwrap());
+    println!(
+        "outline route: {}; area {old_area:.3}, off the dome's {:.3}",
+        serde_json::to_string(&json!({"trim_outline": old["trim_outline"], "trim_refusals": old["trim_refusals"], "warning": old["warning"]}))
+            .unwrap(),
+        old_area - want
+    );
+    assert!((old_area - want).abs() <= bound, "{old_area} against {want}");
+    // Off by default: `trim` alone is the outline route.
+    assert!(old["trimmed"].get("route").is_none(), "{old}");
 }
 
 /// A surface fitted to an area of the plate's top, 8 mm round a point 12 mm in from two of its
@@ -1840,7 +2030,7 @@ fn section_sketch_fits_the_cut_with_lines_and_circles() {
 #[test]
 fn a_section_holds_tangent_only_the_joins_it_can_solve() {
     use super::section::{Outline, Piece};
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let v = Vec2::new;
     let pieces = vec![
         Piece::Line { from: v(-853.706, 554.078), to: v(-854.3678, 556.2459) },
@@ -2230,7 +2420,7 @@ fn compare_bodies_on_a_scan_points_to_scan_deviation() {
 /// 358 pieces at a fixed 0.1 mm, against 61 at its own size).
 #[test]
 fn a_section_left_to_itself_is_fitted_at_three_times_its_noise() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_scan::section::Run;
     let (mut s, _) = session_with_a_plate_and_boss("section-noise");
     let plate = run(&mut s, "scan.section_sketch", json!({"plane": "XY", "offset": "4 mm"}));
@@ -2244,7 +2434,7 @@ fn a_section_left_to_itself_is_fitted_at_three_times_its_noise() {
     assert!((0.5..1.0).contains(&noisy), "{noisy}");
     // Never more than a hundredth of the cut's size (its box 99.75 × 10 mm).
     let wild = super::section::noise_tolerance(&line(5.0));
-    assert!((wild - 0.01 * 99.75f64.hypot(10.0)).abs() < 1e-9, "{wild}");
+    assert!((wild - 0.01 * 99.75f64.det_hypot(10.0)).abs() < 1e-9, "{wild}");
 }
 
 /// A ring (torus) about Z: its core a circle of radius 30, its tube of radius 5.
@@ -2253,8 +2443,8 @@ fn ring_triangles() -> Vec<[Vec3; 3]> {
     let at = |i: u32, j: u32| {
         let (a, b) =
             (std::f64::consts::TAU * f64::from(i % around) / f64::from(around), std::f64::consts::TAU * f64::from(j % across) / f64::from(across));
-        let r = 30.0 + 5.0 * b.cos();
-        Vec3::new(r * a.cos(), r * a.sin(), 5.0 * b.sin())
+        let r = 30.0 + 5.0 * b.det_cos();
+        Vec3::new(r * a.det_cos(), r * a.det_sin(), 5.0 * b.det_sin())
     };
     let mut out = Vec::new();
     for i in 0..around {
@@ -2275,7 +2465,7 @@ fn sections_along_a_curve_over_a_ring_are_its_tube() {
     let over: Vec<[f64; 3]> = (0..6)
         .map(|k| {
             let a = std::f64::consts::TAU * f64::from(k) / 6.0;
-            [30.0 * a.cos(), 30.0 * a.sin(), 5.0]
+            [30.0 * a.det_cos(), 30.0 * a.det_sin(), 5.0]
         })
         .collect();
     run(&mut s, "scan.curve_on_scan", json!({"points": over, "closed": true}));
@@ -2296,7 +2486,7 @@ fn sections_along_a_curve_over_a_ring_are_its_tube() {
         assert!((r - 5.0).abs() < 0.1, "the tube's radius: {r}");
         let q = ss.sketch.points[*c].pos;
         let centre = plane.origin + plane.x * q.x + plane.y * q.y;
-        assert!(((centre.x.hypot(centre.y)) - 30.0).abs() < 0.2 && centre.z.abs() < 0.2, "round the core: {centre:?}");
+        assert!(((centre.x.det_hypot(centre.y)) - 30.0).abs() < 0.2 && centre.z.abs() < 0.2, "round the core: {centre:?}");
     }
     assert!(s.doc.features.iter().any(|f| f.name == "Curve Section 8"));
     run(&mut s, "edit.undo", json!({}));
@@ -2326,7 +2516,7 @@ fn a_plane_given_is_kept_however_little_matches() {
 fn dome_triangles(n: u32) -> Vec<[Vec3; 3]> {
     let at = |i: u32, j: u32| {
         let (x, y) = (60.0 * f64::from(i) / f64::from(n), 60.0 * f64::from(j) / f64::from(n));
-        Vec3::new(x, y, 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2)))
+        Vec3::new(x, y, 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2)))
     };
     let mut out = Vec::new();
     for i in 0..n {
@@ -2413,7 +2603,7 @@ fn free_form_over_an_edge_too_sharp_for_one_face_says_so() {
 #[test]
 fn free_form_from_four_boundary_curves_follows_them_and_lies_on_the_scan() {
     let (mut s, _) = session_with_triangles("free-form-curves", &dome_triangles(40));
-    let z = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+    let z = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
     let line = |a: [f64; 2], b: [f64; 2]| -> Vec<[f64; 3]> {
         (0..=8)
             .map(|i| {
@@ -2493,6 +2683,13 @@ fn add_face_grows_a_free_form_into_a_network_edited_by_its_points() {
     assert!(added["rms"].as_f64().unwrap() < 0.05 && added["kink"].as_f64().unwrap() < 0.5, "on the dome and tangent: {added}");
     let net = super::surface::editable(&s, Some("FreeForm1"), "test").unwrap();
     assert_eq!(net.faces.len(), 2, "one body of two faces, editable");
+    // Only the first face has a recipe: Refit to Scan refuses the network, with or without the
+    // hand edits (it used to leave the one fitted face and drop the other), and both faces stay.
+    for p in [json!({"surface": "FreeForm1"}), json!({"surface": "FreeForm1", "discard_edits": true})] {
+        let refused = s.execute("scan.refit", &p).unwrap_err().to_string();
+        assert!(refused.contains("2 faces") && refused.contains("by hand"), "{refused}");
+    }
+    assert_eq!(super::surface::editable(&s, Some("FreeForm1"), "test").unwrap().faces.len(), 2);
     assert_eq!(solidcraft_kernel::brep_record(&s.model.state().body("FreeForm1").unwrap().body).unwrap().faces.len(), 2);
     // Its edge is not open any more: a face there is refused.
     let refused =
@@ -2629,7 +2826,7 @@ fn crease_makes_a_shared_edge_follow_a_ridge_and_uncrease_makes_it_smooth_again(
 fn the_smoothing_brush_evens_out_points_and_keeps_them_on_the_scan() {
     let (mut s, _) = session_with_triangles("brush", &dome_triangles(40));
     run(&mut s, "scan.free_form", json!({"corners": [[10, 10, 0], [50, 10, 0], [50, 50, 0], [10, 50, 0]], "count": 5}));
-    let dome = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).powi(2) + (y - 30.0).powi(2));
+    let dome = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
     let height = |s: &Session| -> f64 {
         let faces = super::surface::editable(s, Some("FreeForm1"), "test").unwrap().faces;
         let joins = solidcraft_scan::network::joins(&faces).unwrap();
@@ -2804,7 +3001,7 @@ fn a_crease_set_by_hand_is_kept_by_the_design_and_smooth_evens_the_surface() {
         let joins = solidcraft_scan::network::joins(&faces).unwrap();
         let dots = solidcraft_scan::network::dots(&faces, &joins);
         let d = dots.iter().min_by(|a, b| a.at.dist(Vec3::new(20.0, 30.0, 8.0)).total_cmp(&b.at.dist(Vec3::new(20.0, 30.0, 8.0)))).unwrap();
-        d.at.z - (8.0 - 0.004 * ((d.at.x - 30.0).powi(2) + (d.at.y - 30.0).powi(2)))
+        d.at.z - (8.0 - 0.004 * ((d.at.x - 30.0).det_powi(2) + (d.at.y - 30.0).det_powi(2)))
     };
     assert!(peak(&s) < 2.0, "smoothed down toward the dome: {}", peak(&s));
     run(&mut s, "edit.undo", json!({}));
@@ -2905,7 +3102,7 @@ fn tube_triangles(turn: f64) -> Vec<[Vec3; 3]> {
     let (rings, segments) = (20u32, 48u32);
     let at = |r: u32, k: u32| {
         let a = turn * f64::from(k) / f64::from(segments);
-        Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), 40.0 * f64::from(r) / f64::from(rings))
+        Vec3::new(10.0 * a.det_cos(), 10.0 * a.det_sin(), 40.0 * f64::from(r) / f64::from(rings))
     };
     let mut out = Vec::new();
     for r in 0..rings {
@@ -2922,7 +3119,7 @@ fn tube_triangles(turn: f64) -> Vec<[Vec3; 3]> {
 #[test]
 fn wrap_surface_wraps_a_net_on_a_tube() {
     let (mut s, _) = session_with_triangles("wrap", &tube_triangles(std::f64::consts::FRAC_PI_2));
-    let point = json!([10.0 * 0.7f64.cos(), 10.0 * 0.7f64.sin(), 20.0]);
+    let point = json!([10.0 * 0.7f64.det_cos(), 10.0 * 0.7f64.det_sin(), 20.0]);
     let made = run(&mut s, "scan.wrap_surface", json!({"point": point, "reach": "60 mm"}));
     assert_eq!((made["surface"].as_str(), made["controls"].clone()), (Some("FreeForm1"), json!([8, 20])), "{made}");
     assert!((made["radius"].as_f64().unwrap() - 10.0).abs() < 0.05 && made["rms"].as_f64().unwrap() < 0.05, "{made}");
@@ -2946,7 +3143,7 @@ fn wrap_surface_wraps_a_net_on_a_tube() {
 #[test]
 fn wrap_surface_takes_the_part_chosen_any_way() {
     let (mut s, body) = session_with_triangles("wrap-any", &tube_triangles(std::f64::consts::PI));
-    let point = json!([10.0 * 0.7f64.cos(), 10.0 * 0.7f64.sin(), 20.0]);
+    let point = json!([10.0 * 0.7f64.det_cos(), 10.0 * 0.7f64.det_sin(), 20.0]);
     let radius = |r: &Value| (r["radius"].as_f64().unwrap() - 10.0).abs() < 0.1;
     let grown = run(&mut s, "scan.wrap_surface", json!({"point": point, "grow": true, "details": "low"}));
     assert!(radius(&grown), "{grown}");
@@ -3225,7 +3422,7 @@ fn flat_template_can_make_a_free_form_face_with_the_cutout_as_a_hole() {
 #[test]
 fn flat_template_finds_the_whole_outline_from_the_scan() {
     let z = |x: f64, y: f64| {
-        if ((x - 300.0) / 100.0).powi(2) + (y / 80.0).powi(2) < 1.0 {
+        if ((x - 300.0) / 100.0).det_powi(2) + (y / 80.0).det_powi(2) < 1.0 {
             120.0
         } else if (400.0..=460.0).contains(&x) && (200.0..=280.0).contains(&y) {
             25.0
@@ -3384,8 +3581,8 @@ fn panel_wall_holes() -> Vec<(f64, f64)> {
 /// The panel wall's scan with holes at `centres`, mirrored left to right when asked (the wall
 /// opposite, seen from the room).
 fn panel_wall_triangles(centres: &[(f64, f64)], mirror: bool) -> Vec<[Vec3; 3]> {
-    let hole = |x: f64, y: f64| centres.iter().any(|(cx, cy)| (x - cx).powi(2) + (y - cy).powi(2) < 16.0);
-    let z = |x: f64, y: f64| if ((x - 300.0) / 100.0).powi(2) + (y / 80.0).powi(2) < 1.0 { 120.0 } else { 0.0 };
+    let hole = |x: f64, y: f64| centres.iter().any(|(cx, cy)| (x - cx).det_powi(2) + (y - cy).det_powi(2) < 16.0);
+    let z = |x: f64, y: f64| if ((x - 300.0) / 100.0).det_powi(2) + (y / 80.0).det_powi(2) < 1.0 { 120.0 } else { 0.0 };
     let (w, h) = (600u32, 400u32);
     let at = |i: u32, j: u32| {
         let (x, y) = (f64::from(i), f64::from(j));
@@ -3439,7 +3636,7 @@ fn flat_template_panel_proposes_seams_between_the_rows_of_holes() {
     assert_eq!(holes.len(), centres.len(), "all near a seam: {r}");
     for hl in holes {
         let (x, y) = (hl["center"][0].as_f64().unwrap(), hl["center"][1].as_f64().unwrap());
-        assert!(centres.iter().any(|(cx, cy)| (x - cx).hypot(y - cy) < 0.3), "a hole's centre is where it is: {hl}");
+        assert!(centres.iter().any(|(cx, cy)| (x - cx).det_hypot(y - cy) < 0.3), "a hole's centre is where it is: {hl}");
         assert!((hl["diameter"].as_f64().unwrap() - 8.0).abs() < 1.0, "{hl}");
     }
 
@@ -3504,7 +3701,7 @@ fn flat_template_panel_proposes_seams_between_the_rows_of_holes() {
 /// stays level; asked to square to the outline, it is not turned.
 #[test]
 fn panel_is_squared_to_the_rows_and_columns_of_holes() {
-    let (c, sn) = (1.5f64.to_radians().cos(), 1.5f64.to_radians().sin());
+    let (c, sn) = (1.5f64.to_radians().det_cos(), 1.5f64.to_radians().det_sin());
     let centres: Vec<(f64, f64)> = panel_wall_holes()
         .into_iter()
         // On whole millimetres, so each hole is as round on the 1 mm grid as the plain wall's.
@@ -3537,7 +3734,7 @@ fn panel_openings_behind_the_wall_become_insert_pieces() {
         for i in 0..600u32 {
             let (cx, cy) = (f64::from(i) + 0.5, f64::from(j) + 0.5);
             // The wheel well standing out into the room, as on a van's wall: which way the room is.
-            let well = ((cx - 150.0) / 100.0).powi(2) + (cy / 80.0).powi(2) < 1.0;
+            let well = ((cx - 150.0) / 100.0).det_powi(2) + (cy / 80.0).det_powi(2) < 1.0;
             let z = if bay(cx, cy) {
                 -120.0
             } else if well {
@@ -3674,7 +3871,7 @@ fn panel_holes_are_checked_against_the_mirror_scan() {
     let holes = r["holes"].as_array().unwrap();
     for h in holes {
         let at = (h["center"][0].as_f64().unwrap(), h["center"][1].as_f64().unwrap());
-        let gone = missing.iter().any(|m| (m.0 - at.0).hypot(m.1 - at.1) < 1.0);
+        let gone = missing.iter().any(|m| (m.0 - at.0).det_hypot(m.1 - at.1) < 1.0);
         assert_eq!(h["seen"], if gone { "not_found" } else { "both" }, "{h}");
     }
     assert_eq!(c["not_found"], 2, "{c}");
@@ -3820,7 +4017,7 @@ fn floor_with_balls_stl(balls: &[(Vec3, f64)]) -> String {
         let (rings, segments) = (20, 40);
         let p = |i: usize, j: usize| {
             let (phi, th) = (std::f64::consts::PI * i as f64 / rings as f64, std::f64::consts::TAU * j as f64 / segments as f64);
-            c + Vec3::new(phi.sin() * th.cos(), phi.sin() * th.sin(), phi.cos()) * r
+            c + Vec3::new(phi.det_sin() * th.det_cos(), phi.det_sin() * th.det_sin(), phi.det_cos()) * r
         };
         for i in 0..rings {
             for j in 0..segments {
@@ -4027,7 +4224,7 @@ fn fit_together_holds_two_bores_on_one_axis_with_one_radius() {
         let (around, along) = (48, 10);
         let at = |i: usize, j: usize| {
             let a = std::f64::consts::TAU * i as f64 / around as f64;
-            Vec3::new(cx + r * a.cos(), r * a.sin(), z0 + (z1 - z0) * j as f64 / along as f64)
+            Vec3::new(cx + r * a.det_cos(), r * a.det_sin(), z0 + (z1 - z0) * j as f64 / along as f64)
         };
         for i in 0..around {
             for j in 0..along {
@@ -4172,7 +4369,7 @@ fn deviation_takes_the_shown_model_and_tells_a_scan_from_its_cad_mesh() {
             Some(rest) => {
                 let v: Vec<f64> = rest.split_whitespace().map(|x| x.parse().unwrap()).collect();
                 // The same jitter for the same point, so the sheet stays one piece.
-                let k = ((v[0] * 12.9898 + v[1] * 78.233).sin() * 43758.5453).rem_euclid(1.0);
+                let k = ((v[0] * 12.9898 + v[1] * 78.233).det_sin() * 43758.5453).rem_euclid(1.0);
                 format!("vertex {} {} {}", v[0], v[1], v[2] + 0.1 * (k - 0.5))
             }
             None => l.to_owned(),
@@ -4283,7 +4480,7 @@ fn thicken_makes_a_free_form_network_of_curved_faces_a_solid() {
     run(&mut s, "parameters.add", json!({"name": "wall", "expression": "3 mm"}));
     run(&mut s, "surface.thicken", json!({"bodies": ["FreeForm1"], "thickness": "wall", "body_name": "Cup"}));
     // Five sixths of the shell between the sphere and the sphere grown (or shrunk) by the wall.
-    let shell = |r0: f64, r1: f64| 5.0 / 6.0 * 4.0 / 3.0 * std::f64::consts::PI * (r1.powi(3) - r0.powi(3)).abs();
+    let shell = |r0: f64, r1: f64| 5.0 / 6.0 * 4.0 / 3.0 * std::f64::consts::PI * (r1.det_powi(3) - r0.det_powi(3)).abs();
     let volume = |s: &Session| s.model.state().body("Cup").and_then(|b| b.body.volume_at(0.0)).unwrap_or(0.0);
     // Outward: a Free Form faces out of the scan it is made on, however its sides were given.
     let near = |v: f64, t: f64| (v - shell(radius, radius + t)).abs() < 0.02 * shell(radius, radius + t);
@@ -4299,7 +4496,8 @@ fn thicken_makes_a_free_form_network_of_curved_faces_a_solid() {
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 20}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "Top", "to": [0, 0, radius + 5.0], "operation": "join", "targets": ["Cup"]}));
-    let boss = std::f64::consts::PI * 100.0 * 60.0 - 2.0 * std::f64::consts::PI / 3.0 * (45f64.powi(3) - (45f64.powi(2) - 100.0).powf(1.5));
+    let boss =
+        std::f64::consts::PI * 100.0 * 60.0 - 2.0 * std::f64::consts::PI / 3.0 * (45f64.det_powi(3) - (45f64.det_powi(2) - 100.0).det_powf(1.5));
     let v = volume(&s);
     assert!((v - v5 - boss).abs() < 0.02 * boss, "the boss up to the curved face: {} against {boss}", v - v5);
 }
@@ -4350,7 +4548,7 @@ fn free_form_refuses_corners_that_enclose_no_area() {
     assert_eq!(s.model.state().bodies.len(), 2, "the scan and the one face; the refusals kept nothing");
 }
 
-/// Wrap Scan on a closed scan of a sphere R 20 (a cube's sides pushed out, 24 × 24 each): one closed
+/// Auto Surface on a closed scan of a sphere R 20 (a cube's sides pushed out, 24 × 24 each): one closed
 /// solid of three patches per coarse triangle, every scan point within the tolerance, its volume
 /// that of the sphere, 4/3 π 20³ = 33,510.3 mm³, within 0.5 % (the scan's own facets lie up to the
 /// chord's sag inside the sphere: R(1 − cos(π/48)) ≈ 0.04 mm at this density, about 0.6 % of the
@@ -4370,7 +4568,7 @@ fn wrap_scan_makes_a_closed_scan_one_solid_within_its_tolerance() {
     let surface = r["surface"].as_str().unwrap().to_string();
     let m = run(&mut s, "inspect.measure", json!({"bodies": [surface]}));
     let volume = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
-    let sphere = 4.0 / 3.0 * std::f64::consts::PI * radius.powi(3);
+    let sphere = 4.0 / 3.0 * std::f64::consts::PI * radius.det_powi(3);
     assert!((volume - sphere).abs() <= 0.005 * sphere, "volume {volume} against {sphere}");
     let refused = s.execute("scan.wrap_scan", &json!({"body": scan, "max_patches": 10})).unwrap_err().to_string();
     assert!(refused.contains("max_patches"), "{refused}");
@@ -4385,7 +4583,7 @@ fn wrap_scan_makes_a_closed_scan_one_solid_within_its_tolerance() {
     assert_eq!(r["checks"]["self_intersection"], "unknown", "{r}");
 }
 
-/// Wrap Scan fits to the scan's tolerance when given none (0.3 mm set for this scan), and the
+/// Auto Surface fits to the scan's tolerance when given none (0.3 mm set for this scan), and the
 /// verdict reads it at that. Asked for a looser one (0.5 mm), it builds to that, says so, and the
 /// verdict still reads the scan's 0.3: whether the model is done is the plan's question.
 #[test]
@@ -4404,8 +4602,31 @@ fn wrap_scan_fits_to_the_scans_tolerance_and_is_judged_at_it() {
     assert!(loose["warning"].as_str().unwrap().contains("looser than the scan's 0.3 mm"), "{loose}");
 }
 
+/// A scan has one wrap: wrapped again, the new wrap takes the earlier one's place, in its feature
+/// and under its name (`replaced`), and the design holds the scan and one wrap as before; one
+/// undo puts the earlier wrap back. With `again` the earlier wrap is kept and another added.
+#[test]
+fn wrap_scan_again_replaces_the_scans_wrap_unless_asked_to_keep_both() {
+    let (mut s, scan) = session_with_triangles("wrap-again", &sphere_triangles(20.0, 12));
+    let first = run(&mut s, "scan.wrap_scan", json!({"body": scan, "tolerance": 0.5}));
+    assert!(first.get("replaced").is_none() && first["surface"] == "Wrap1", "{first}");
+    let (features, bodies) = (s.doc.features.len(), s.model.state().bodies.len());
+    let second = run(&mut s, "scan.wrap_scan", json!({"body": scan, "tolerance": 0.1}));
+    assert!(second["replaced"] == true && second["surface"] == "Wrap1", "{second}");
+    assert_eq!((s.doc.features.len(), s.model.state().bodies.len()), (features, bodies), "one wrap still: {second}");
+    assert!(second["patches"].as_u64() > first["patches"].as_u64(), "the finer wrap is the one kept: {first} {second}");
+    assert_eq!(second["verdict"]["model"], "Wrap1", "{second}");
+    run(&mut s, "edit.undo", json!({}));
+    let back = run(&mut s, "inspect.measure", json!({"bodies": ["Wrap1"]}));
+    assert!(back["bodies"][0]["volume_mm3"].as_f64().is_some(), "the earlier wrap is back: {back}");
+    let both = run(&mut s, "scan.wrap_scan", json!({"body": scan, "tolerance": 0.1, "again": true}));
+    assert!(both.get("replaced").is_none() && both["surface"] == "Wrap2", "{both}");
+    assert_eq!((s.doc.features.len(), s.model.state().bodies.len()), (features + 1, bodies + 1), "{both}");
+    assert!(s.execute("scan.wrap_scan", &json!({"body": scan, "again": "yes"})).is_err_and(|e| e.to_string().contains("`again`")));
+}
+
 /// A 20 mm cube's scan (each side cut 8 × 8, two triangles a square). Find All reads its six
-/// sides as planes, and Wrap Scan puts one plane face in place of the patches on each: the body
+/// sides as planes, and Auto Surface puts one plane face in place of the patches on each: the body
 /// is the cube itself, six plane faces and no patch, its volume 20³ = 8000. Without planes it is
 /// patches only.
 #[test]
@@ -4537,7 +4758,7 @@ fn a_wrap_of_more_than_36000_patches_is_kept_saved_and_opened() {
         (body.body.record().faces.len(), body.body.volume_at(1e-3).unwrap())
     };
     let (faces, volume) = faces_and_volume(&s);
-    let ball = 4.0 / 3.0 * std::f64::consts::PI * 20f64.powi(3);
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * 20f64.det_powi(3);
     assert!((volume - ball).abs() < 1e-3 * ball, "{volume} against the ball's {ball}");
     let dir = std::env::temp_dir().join(format!("solidcraft-scan-wrap-36k-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -4560,7 +4781,7 @@ fn a_wrap_of_more_than_36000_patches_is_kept_saved_and_opened() {
 }
 
 /// A plate 20 × 20 × 1 mm with a 1 × 1 mm hole through it (a tunnel through a thin wall), its scan
-/// the surface of 0.25 mm cells. Wrap Scan with tunnels up to 5 mm closed closes the one tunnel
+/// the surface of 0.25 mm cells. Auto Surface with tunnels up to 5 mm closed closes the one tunnel
 /// before wrapping (its lining within 0.5 mm of the caps, so a 0.6 mm tolerance); without, none.
 #[test]
 fn wrap_scan_closes_a_tunnel_through_a_thin_wall_first() {
@@ -4640,12 +4861,12 @@ fn a_wrap_whose_tolerance_asks_for_more_than_the_most_says_what_its_patches_hold
 
 /// A lumpy closed blob (a sphere of R 20 whose radius swings ±20 % with direction) holds no plane,
 /// cylinder, cone, sphere or torus, so Reconstruct has no prism or turned part to propose: it
-/// proposes Wrap Scan on the whole scan, and that wrap is a solid.
+/// proposes Auto Surface on the whole scan, and that wrap is a solid.
 #[test]
 fn reconstruct_proposes_wrap_scan_when_it_has_no_route() {
     let lump = |p: Vec3| {
         let d = p.normalized().unwrap_or(Vec3::Z);
-        d * (20.0 * (1.0 + 0.2 * (3.0 * d.x).sin() * (2.0 * d.y + 1.0).cos() + 0.1 * (4.0 * d.z).sin()))
+        d * (20.0 * (1.0 + 0.2 * (3.0 * d.x).det_sin() * (2.0 * d.y + 1.0).det_cos() + 0.1 * (4.0 * d.z).det_sin()))
     };
     let blob: Vec<[Vec3; 3]> = sphere_triangles(20.0, 24).into_iter().map(|t| t.map(lump)).collect();
     let (mut s, scan) = session_with_triangles("lump", &blob);
@@ -4695,7 +4916,7 @@ fn the_fits_run_on_a_point_cloud_directly() {
     for j in 0..30 {
         for i in 0..90 {
             let (z, a) = (40.0 * f64::from(j) / 29.0, std::f64::consts::TAU * f64::from(i) / 90.0);
-            points.push(Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), z));
+            points.push(Vec3::new(10.0 * a.det_cos(), 10.0 * a.det_sin(), z));
         }
     }
     let part = points.len();
@@ -4819,8 +5040,12 @@ fn edit_surface_command_times() {
 
 /// `scan.edit_surface` on the dense dome stays within its budget: under 100 ms a call (median of
 /// five), about 2.6 times the 38.4 ms it took on the MacBook Air in the dev profile on 2026-12-02
-/// (it was 190 ms before the scan under the surface was found side by side).
+/// (it was 190 ms before the scan under the surface was found side by side). A timing, so run by
+/// hand on a quiet machine: beside the whole suite the clock is not the command's. What the
+/// command's work is bounded by is checked on every run in `solidcraft-scan`
+/// (`the_scan_under_a_surface_is_found_with_work_bounded_by_the_points_asked_for`).
 #[test]
+#[ignore = "a timing, run by hand"]
 fn edit_surface_command_stays_within_its_budget() {
     let each = edit_surface_command_ms();
     assert!(each[2] < 100.0, "scan.edit_surface took {:.1} ms a call (median; range {:.1}–{:.1}), over its 100 ms budget", each[2], each[0], each[4]);
@@ -4889,7 +5114,8 @@ fn the_helmets_fit_surface_trims_click_by_click() {
     for (ring, up) in [(1, 65.0f64), (2, 45.0), (3, 25.0)] {
         for k in 0..7 {
             let turn = (360.0 / 7.0 * f64::from(k) + 17.0 * f64::from(ring)).to_radians();
-            let direction = Vec3::new(up.to_radians().cos() * turn.cos(), up.to_radians().cos() * turn.sin(), up.to_radians().sin());
+            let direction =
+                Vec3::new(up.to_radians().det_cos() * turn.det_cos(), up.to_radians().det_cos() * turn.det_sin(), up.to_radians().det_sin());
             if let Some(at) = on_the_dome(direction) {
                 for radius in [60.0, 80.0] {
                     clicks.push((format!("{up:.0}° up, {:.0}° round", turn.to_degrees()), at, radius));
@@ -4902,62 +5128,80 @@ fn the_helmets_fit_surface_trims_click_by_click() {
             clicks.push(("top".to_owned(), at, radius));
         }
     }
-    let (mut first, mut later, mut untrimmed, mut refused) = (0, 0, 0, 0);
-    let mut whys: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    let mut winners: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
-    for (k, (name, at, radius)) in clicks.iter().enumerate() {
-        let mark = s.checkpoint();
-        let started = std::time::Instant::now();
-        let done = s.execute("scan.fit_surface", &json!({"body": body, "point": [at.x, at.y, at.z], "radius": format!("{radius} mm"), "trim": true}));
-        let seconds = started.elapsed().as_secs_f64();
-        match &done {
-            Ok(r) => {
-                let attempt = r["trim_outline"]["attempt"].as_u64();
-                match attempt {
-                    Some(1) => first += 1,
-                    Some(_) => later += 1,
-                    None => untrimmed += 1,
+    for in_uv in [false, true] {
+        println!("==== route: {}", if in_uv { "in (u, v) (trim_in_uv)" } else { "the outline (trim alone)" });
+        let (mut first, mut later, mut untrimmed, mut refused) = (0, 0, 0, 0);
+        let mut whys: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        let mut winners: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
+        for (k, (name, at, radius)) in clicks.iter().enumerate() {
+            let mark = s.checkpoint();
+            let started = std::time::Instant::now();
+            let done = s.execute(
+                "scan.fit_surface",
+                &json!({"body": body, "point": [at.x, at.y, at.z], "radius": format!("{radius} mm"), "trim": true, "trim_in_uv": in_uv}),
+            );
+            let seconds = started.elapsed().as_secs_f64();
+            match &done {
+                Ok(r) => {
+                    let attempt = r["trim_outline"]["attempt"].as_u64();
+                    match attempt {
+                        Some(1) => first += 1,
+                        Some(_) => later += 1,
+                        None => untrimmed += 1,
+                    }
+                    if let Some(n) = attempt {
+                        *winners.entry(n).or_default() += 1;
+                    }
+                    let area = r["surface"].as_str().map(|n| area_of(&s, n));
+                    if in_uv {
+                        println!("     in (u, v): {}", r["trimmed"]);
+                    }
+                    println!(
+                        "click {} ({name}, [{:.1}, {:.1}, {:.1}], r {radius}): rms {:.3} max {:.3}, {} points; outline {}; sheet {:.0} mm² (a disc of r {radius}: {:.0}); {seconds:.1} s",
+                        k + 1,
+                        at.x,
+                        at.y,
+                        at.z,
+                        r["rms"].as_f64().unwrap_or(f64::NAN),
+                        r["max"].as_f64().unwrap_or(f64::NAN),
+                        r["points"],
+                        r["trim_outline"],
+                        area.unwrap_or(f64::NAN),
+                        std::f64::consts::PI * radius * radius
+                    );
+                    for refusal in r["trim_refusals"].as_array().into_iter().flatten() {
+                        let why = refusal["why"].as_str().unwrap_or("").to_owned();
+                        println!(
+                            "     refused try {} (looser {}, inlets {}): {why}",
+                            refusal["attempt"], refusal["looser"], refusal["inlets_filled"]
+                        );
+                        *whys.entry(why).or_default() += 1;
+                    }
+                    if let Some(w) = r["warning"].as_str() {
+                        println!("     warning: {w}");
+                    }
                 }
-                if let Some(n) = attempt {
-                    *winners.entry(n).or_default() += 1;
-                }
-                let area = r["surface"].as_str().map(|n| area_of(&s, n));
-                println!(
-                    "click {} ({name}, [{:.1}, {:.1}, {:.1}], r {radius}): rms {:.3} max {:.3}, {} points; outline {}; sheet {:.0} mm² (a disc of r {radius}: {:.0}); {seconds:.1} s",
-                    k + 1,
-                    at.x,
-                    at.y,
-                    at.z,
-                    r["rms"].as_f64().unwrap_or(f64::NAN),
-                    r["max"].as_f64().unwrap_or(f64::NAN),
-                    r["points"],
-                    r["trim_outline"],
-                    area.unwrap_or(f64::NAN),
-                    std::f64::consts::PI * radius * radius
-                );
-                for refusal in r["trim_refusals"].as_array().into_iter().flatten() {
-                    let why = refusal["why"].as_str().unwrap_or("").to_owned();
-                    println!("     refused try {} (looser {}, inlets {}): {why}", refusal["attempt"], refusal["looser"], refusal["inlets_filled"]);
-                    *whys.entry(why).or_default() += 1;
-                }
-                if let Some(w) = r["warning"].as_str() {
-                    println!("     warning: {w}");
+                Err(e) => {
+                    refused += 1;
+                    println!(
+                        "click {} ({name}, [{:.1}, {:.1}, {:.1}], r {radius}): the fit was refused: {e}; {seconds:.1} s",
+                        k + 1,
+                        at.x,
+                        at.y,
+                        at.z
+                    );
                 }
             }
-            Err(e) => {
-                refused += 1;
-                println!("click {} ({name}, [{:.1}, {:.1}, {:.1}], r {radius}): the fit was refused: {e}; {seconds:.1} s", k + 1, at.x, at.y, at.z);
-            }
+            s.restore_checkpoint(mark).unwrap();
         }
-        s.restore_checkpoint(mark).unwrap();
-    }
-    println!(
-        "{} clicks: {first} trimmed along the outline as read, {later} along a later try (by try: {winners:?}), {untrimmed} kept untrimmed, {refused} fits refused",
-        clicks.len()
-    );
-    println!("refusals of single tries, by the words given:");
-    for (why, n) in whys {
-        println!("  {n} × {why}");
+        println!(
+            "{} clicks: {first} trimmed along the outline as read, {later} along a later try (by try: {winners:?}), {untrimmed} kept untrimmed, {refused} fits refused",
+            clicks.len()
+        );
+        println!("refusals of single tries, by the words given:");
+        for (why, n) in whys {
+            println!("  {n} × {why}");
+        }
     }
 }
 
@@ -4984,4 +5228,22 @@ fn fit_surface_kept_untrimmed_says_why_each_outline_was_refused() {
     assert!(first != last && warning.contains(last), "and the last, where it differs: {warning}");
     assert!(!s.doc.features.iter().any(|f| f.name.contains("Outline")), "no refused outline's sketch is left");
     assert!(s.model.state().body(kept["surface"].as_str().unwrap()).is_some(), "the sheet is kept");
+}
+
+/// The model's faces meshed farther off than a quarter of the tolerance are named, with the
+/// worst of them and the share of the surface they are; none when every face is closer.
+#[test]
+fn faces_meshed_farther_off_than_a_quarter_of_the_tolerance_are_named() {
+    let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let surface = solidcraft_geom::Mesh {
+        positions: vec![p(0.0, 0.0), p(1.0, 0.0), p(0.0, 1.0), p(1.0, 1.0), p(3.0, 0.0), p(3.0, 2.0)],
+        triangles: vec![[0, 1, 2], [1, 3, 2], [1, 4, 5]],
+        tri_face: vec![0, 1, 2],
+        ..Default::default()
+    };
+    let off = |face: u32, sag: f64| solidcraft_kernel::MeshedOff { face, sag };
+    let named = super::mesh_off(&surface, &[off(0, 0.01), off(1, 0.5), off(2, 0.03)], 0.1).unwrap();
+    assert_eq!((named.faces, named.worst), (2, 0.5));
+    assert!((named.share - 2.5 / 3.0).abs() < 1e-12, "{}", named.share);
+    assert!(super::mesh_off(&surface, &[off(0, 0.01), off(2, 0.025)], 0.1).is_none());
 }

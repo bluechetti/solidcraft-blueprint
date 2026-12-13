@@ -18,8 +18,9 @@ AGENTS.md takes precedence. This procedure grants no repository permissions.
 1. Read the complete issue and PR threads, reviews, labels and commits.
    Search for other PRs with the same head repository and branch.
    Record the issue, PR, head repository, branch, base and full exact SHAs.
-2. Stop during a release cut (an open `release/*` PR). Do not take a `P?`,
-   `blocked` or `needs-research` issue for implementation.
+2. Do not take over a release PR (a head `release/v*`): cuts stay with the
+   maintainer (AGENTS.md **The release PR**). Do not take a `P?`, `blocked`
+   or `needs-research` issue for implementation.
 3. Require one of these, and link the evidence:
    - the author's explicit approval in the thread;
    - evidence that the claim is stale under **A claim must be live**;

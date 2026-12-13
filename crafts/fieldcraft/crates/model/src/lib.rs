@@ -35,20 +35,26 @@
 #![forbid(unsafe_code)]
 
 pub mod amplitudes;
+mod assembly_loads;
 pub mod bcs;
+pub mod bond;
 pub mod check;
+pub mod connector;
 pub mod constraints;
 pub mod contact;
 mod convert;
 pub mod curves;
 pub mod datums;
 pub mod discrete;
+pub mod fluid_regions;
 pub mod fluid_zones;
 pub mod fluids;
 pub mod geometry;
 pub mod geometry_names;
 pub mod initial;
+pub mod instances;
 pub mod library;
+pub mod linalg;
 pub mod line_axis;
 pub mod loads;
 pub mod materials;
@@ -73,14 +79,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 pub use amplitudes::{Amplitude, AmplitudePoint, MAX_AMPLITUDE_POINTS, MAX_PERIODIC_TERMS, PeriodicTerm};
-pub use bcs::{BoundaryCondition, Dofs, MAX_PORTS, Symmetry, TEMPERATURE_DOF, Target};
+pub use bcs::{BoundaryCondition, Dofs, MAGNETIC_POTENTIAL_DOF, MAX_PORTS, Symmetry, TEMPERATURE_DOF, Target};
+pub use bond::{Bond, Grip};
 pub use check::{Diagnostic, Resolved, ResolvedSet, Severity};
+pub use connector::{Connector, ConnectorKind, ResolvedConnector};
 pub use constraints::{Coupling, CouplingKind, ReferencePoint};
 pub use contact::{Contact, ContactSurfaces, Friction, InitialPenetration};
 pub use curves::{TableRange, TemperatureDependent, TemperatureTable};
 pub use datums::{Datum, Partition};
 pub use discrete::{Direction, Mass, PointMass, ResolvedDirection, ResolvedMass, ResolvedSpring, Spring};
-pub use fluid_zones::{Axis, Fan, FanDirection, PorousZone, Resistance};
+pub use fluid_regions::{Depth, FluidRegion, PeriodicPair, RegionBoundary, RegionCondition};
+pub use fluid_zones::{ActuatorDisk, Axis, Fan, FanDirection, PorousZone, Resistance};
 pub use fluids::{
     AbsorbingLayer, BoxFace, BoxFaces, BoxThermalFaces, ConductingSolid, FaceCondition, FluidBoundary, FluidDomain, FluidThermal, FreeSurface,
     GHOST_LAYERS, LiquidRegion, MAX_REFINEMENT_LEVELS, Outflow, Profile, REFINEMENT_MARGIN, Refinement, RefinementBox, SurfaceBoundary,
@@ -89,8 +98,9 @@ pub use fluids::{
 pub use geometry::{BodyMesh, Classification, Entity, GeometryRef};
 pub use geometry_names::NameUse;
 pub use initial::InitialField;
+pub use instances::{PartInstance, check_rigid_transform};
 pub use line_axis::{AxisProblem, ORIENTATION_PARALLEL, check_line_axis};
-pub use loads::{Distribution, Load, STEFAN_BOLTZMANN, SurfaceRadiation, centrifugal_acceleration};
+pub use loads::{Distribution, Load, STEFAN_BOLTZMANN, SurfaceRadiation, TRANSVERSE_ROUNDING, VACUUM_PERMEABILITY, centrifugal_acceleration};
 pub use materials::{
     Damage, Directional, Elastic, Electromagnetic, Erosion, Fluid, Hardening, HardeningPoint, Hyperelastic, MAX_RELATIVE, Material, PhaseChange,
     Plastic, Thermal,
@@ -107,9 +117,10 @@ pub use seeds::{Bias, BiasToward, Divisions, Seed, SeedConstraint};
 pub use sets::Set;
 pub use sizes::{SizeControl, SizeRegion};
 pub use steps::{
-    ArcConstraint, ArcLength, Averaging, BulkViscosity, Collision, DEFAULT_HRR_SIGMA, DisplacementLimit, ExplicitDynamic, FlowMonitor, Hourglass,
-    HourglassKind, HrrSigma, Imperfection, InitialVelocity, MAX_HZ, MAX_LOAD_PATH_POINTS, MAX_LOAD_PATHS, MAX_NONLINEAR_INCREMENTS,
-    MAX_NONLINEAR_ITERATIONS, MassScaling, NonlinearStatic, OutputVariable, Procedure, RigidWall, Steady, Step, StepInputs, StressRate, Tolerances,
+    ArcConstraint, ArcLength, Averaging, BulkViscosity, Collision, DEFAULT_HRR_SIGMA, Damping, DisplacementLimit, ExplicitDynamic, FlowMonitor,
+    FluidFv, ForceReference, Harmonic, Hourglass, HourglassKind, HrrSigma, Imperfection, ImplicitDynamic, InitialVelocity, LoadPhase, MAX_DAMPING,
+    MAX_HARMONIC_POINTS, MAX_HZ, MAX_IMPLICIT_INCREMENTS, MAX_LOAD_PATH_POINTS, MAX_LOAD_PATHS, MAX_NONLINEAR_INCREMENTS, MAX_NONLINEAR_ITERATIONS,
+    MIN_HHT_ALPHA, MassScaling, NonlinearStatic, OutputVariable, Procedure, RigidWall, Spacing, Steady, Step, StepInputs, StressRate, Tolerances,
     Transient, Turbulence, WallModel, WallTreatment,
 };
 pub use tie::Tie;
@@ -133,6 +144,41 @@ pub const MAX_DEFINITIONS: usize = 100_000;
 /// Longest name of a definition. Names are ASCII: a letter, then letters, digits, `_` or `-`, so
 /// every deck format can carry them unquoted.
 pub const MAX_NAME_LEN: usize = 64;
+
+/// Characters of a name a message shows.
+pub const SHOWN_NAME: usize = 100;
+
+/// A name from the model, cut for a message.
+pub fn short(name: &str) -> String {
+    name.chars().take(SHOWN_NAME).collect()
+}
+
+/// Names a message lists, at most; the rest are counted.
+const LISTED: usize = 8;
+
+/// The first few of `items`, for a message, each as it is given, the rest counted:
+/// "a, b, 3 more".
+pub fn first_few(items: impl ExactSizeIterator<Item = String>) -> String {
+    let count = items.len();
+    let mut shown: Vec<String> = items.take(LISTED).collect();
+    if count > LISTED {
+        shown.push(format!("{} more", count - LISTED));
+    }
+    shown.join(", ")
+}
+
+/// The first few of `names`, for a message: each [`short`] and quoted, the rest counted.
+pub fn listed<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let all: Vec<&str> = names.collect();
+    first_few(all.iter().map(|n| format!("`{}`", short(n))))
+}
+
+/// The bodies `names`, for a message: "body `A`" or "bodies `A`, `B`".
+pub fn bodies_named<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let names: Vec<&str> = names.collect();
+    let listed = listed(names.iter().copied());
+    if names.len() == 1 { format!("body {listed}") } else { format!("bodies {listed}") }
+}
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum Error {
@@ -180,9 +226,13 @@ pub struct Model {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     ties: BTreeMap<String, Tie>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    bonds: BTreeMap<String, Bond>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     masses: BTreeMap<String, PointMass>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     springs: BTreeMap<String, Spring>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    connectors: BTreeMap<String, Connector>,
     boundary_conditions: BTreeMap<String, BoundaryCondition>,
     loads: BTreeMap<String, Load>,
     /// Amplitudes (time histories of a factor), by name.
@@ -199,6 +249,9 @@ pub struct Model {
     initial_fields: BTreeMap<String, InitialField>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     fluid_domains: BTreeMap<String, FluidDomain>,
+    /// Finite-volume fluid regions (cells of the model's mesh), by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    fluid_regions: BTreeMap<String, FluidRegion>,
     /// In analysis order.
     steps: Vec<Step>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -236,6 +289,9 @@ pub struct Model {
     /// Features of the design taken out for meshing, in the order they were made.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     defeatures: Vec<Defeature>,
+    /// Placed part instances from the design's occurrences.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    instances: Vec<PartInstance>,
 }
 
 /// A [`Model`] as stored, before it is checked.
@@ -265,9 +321,13 @@ struct ModelData {
     #[serde(default)]
     ties: BTreeMap<String, Tie>,
     #[serde(default)]
+    bonds: BTreeMap<String, Bond>,
+    #[serde(default)]
     masses: BTreeMap<String, PointMass>,
     #[serde(default)]
     springs: BTreeMap<String, Spring>,
+    #[serde(default)]
+    connectors: BTreeMap<String, Connector>,
     #[serde(default)]
     boundary_conditions: BTreeMap<String, BoundaryCondition>,
     #[serde(default)]
@@ -282,6 +342,8 @@ struct ModelData {
     initial_fields: BTreeMap<String, InitialField>,
     #[serde(default)]
     fluid_domains: BTreeMap<String, FluidDomain>,
+    #[serde(default)]
+    fluid_regions: BTreeMap<String, FluidRegion>,
     #[serde(default)]
     steps: Vec<Step>,
     #[serde(default)]
@@ -308,6 +370,8 @@ struct ModelData {
     face_splits: Vec<FaceSplit>,
     #[serde(default)]
     defeatures: Vec<Defeature>,
+    #[serde(default)]
+    instances: Vec<PartInstance>,
 }
 
 impl TryFrom<ModelData> for Model {
@@ -362,11 +426,17 @@ impl TryFrom<ModelData> for Model {
         for (n, v) in d.ties {
             m.add_tie(&n, v)?;
         }
+        for (n, v) in d.bonds {
+            m.add_bond(&n, v)?;
+        }
         for (n, v) in d.masses {
             m.add_mass(&n, v)?;
         }
         for (n, v) in d.springs {
             m.add_spring(&n, v)?;
+        }
+        for (n, v) in d.connectors {
+            m.add_connector(&n, v)?;
         }
         for (n, v) in d.amplitudes {
             m.add_amplitude(&n, v)?;
@@ -388,6 +458,9 @@ impl TryFrom<ModelData> for Model {
         }
         for (n, v) in d.fluid_domains {
             m.add_fluid_domain(&n, v)?;
+        }
+        for (n, v) in d.fluid_regions {
+            m.add_fluid_region(&n, v)?;
         }
         for s in d.steps {
             m.add_step(s, None)?;
@@ -425,6 +498,9 @@ impl TryFrom<ModelData> for Model {
         }
         for v in d.defeatures {
             m.set_defeature(v)?;
+        }
+        if !d.instances.is_empty() {
+            m.set_instances(d.instances)?;
         }
         Ok(m)
     }
@@ -552,8 +628,10 @@ impl Model {
             couplings: self.couplings.clone(),
             contacts: self.contacts.clone(),
             ties: self.ties.clone(),
+            bonds: self.bonds.clone(),
             masses: self.masses.clone(),
             springs: self.springs.clone(),
+            connectors: self.connectors.clone(),
             boundary_conditions: self.boundary_conditions.clone(),
             loads: self.loads.clone(),
             amplitudes: self.amplitudes.clone(),
@@ -561,6 +639,7 @@ impl Model {
             boundary_condition_amplitudes: self.boundary_condition_amplitudes.clone(),
             initial_fields: self.initial_fields.clone(),
             fluid_domains: self.fluid_domains.clone(),
+            fluid_regions: self.fluid_regions.clone(),
             steps: self.steps.clone(),
             datums: self.datums.clone(),
             partitions: self.partitions.clone(),
@@ -574,6 +653,7 @@ impl Model {
             stitches: self.stitches.clone(),
             face_splits: self.face_splits.clone(),
             defeatures: self.defeatures.clone(),
+            instances: self.instances.clone(),
         }
     }
 
@@ -624,7 +704,7 @@ impl Model {
     }
 
     /// Counts of each kind of definition, for summaries.
-    pub fn definition_counts(&self) -> [(&'static str, usize); 22] {
+    pub fn definition_counts(&self) -> [(&'static str, usize); 25] {
         [
             ("sets", self.sets.len()),
             ("materials", self.materials.len()),
@@ -633,12 +713,15 @@ impl Model {
             ("couplings", self.couplings.len()),
             ("contacts", self.contacts.len()),
             ("ties", self.ties.len()),
+            ("bonds", self.bonds.len()),
             ("masses", self.masses.len()),
             ("springs", self.springs.len()),
+            ("connectors", self.connectors.len()),
             ("boundary_conditions", self.boundary_conditions.len()),
             ("loads", self.loads.len()),
             ("initial_fields", self.initial_fields.len()),
             ("fluid_domains", self.fluid_domains.len()),
+            ("fluid_regions", self.fluid_regions.len()),
             ("steps", self.steps.len()),
             ("datums", self.datums.len()),
             ("partitions", self.partitions.len()),

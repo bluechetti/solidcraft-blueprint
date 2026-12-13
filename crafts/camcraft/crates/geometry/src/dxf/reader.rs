@@ -7,16 +7,17 @@ use super::entities::{is_entity_kind, layer_name, simple};
 use super::insert::{self, Definitions};
 use super::pairs::{Pairs, Record, integer};
 use super::polyline::{legacy, lightweight};
-use super::types::{Document, DxfError, Layer, Limits, State, TextAnnotation, error};
+use super::types::{DxfError, State, error};
+use crate::drawing::{Drawing, ImportLimits, Layer, TextAnnotation};
 use crate::geo2d::Point2;
 use std::collections::BTreeSet;
 
-pub fn parse(bytes: &[u8]) -> Result<Document, DxfError> {
-    parse_with_limits(bytes, Limits::default())
+pub fn parse(bytes: &[u8]) -> Result<Drawing, DxfError> {
+    parse_with_limits(bytes, ImportLimits::default())
 }
 
 /// Parse an in-memory ASCII DXF. Callers must also cap file reads before calling this API.
-pub fn parse_with_limits(bytes: &[u8], limits: Limits) -> Result<Document, DxfError> {
+pub fn parse_with_limits(bytes: &[u8], limits: ImportLimits) -> Result<Drawing, DxfError> {
     if bytes.starts_with(b"AutoCAD Binary DXF") {
         return Err(error("Binary DXF", "unsupported; use ASCII DXF"));
     }
@@ -26,7 +27,7 @@ pub fn parse_with_limits(bytes: &[u8], limits: Limits) -> Result<Document, DxfEr
     let text = std::str::from_utf8(bytes).map_err(|_| error("text", "invalid UTF-8 ASCII DXF"))?;
     let mut input = Pairs { rest: text };
     let mut state = State {
-        doc: Document::default(),
+        doc: Drawing::default(),
         limits,
         curve_work: EVALUATION_BUDGET,
         inserts: Vec::new(),
@@ -119,7 +120,7 @@ fn end_section(input: &mut Pairs<'_>, context: &str) -> Result<(), DxfError> {
     record.empty()
 }
 
-fn header(mut fields: Pairs<'_>, doc: &mut Document) -> Result<(), DxfError> {
+fn header(mut fields: Pairs<'_>, doc: &mut Drawing) -> Result<(), DxfError> {
     let mut seen_units = false;
     let mut variable = None;
     let mut units_value = false;

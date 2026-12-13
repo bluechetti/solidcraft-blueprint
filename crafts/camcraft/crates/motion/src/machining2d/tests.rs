@@ -145,6 +145,7 @@ fn contour_side(side: Side) -> ContourParams {
         blend_turns: false, blend_radius: None,
         links: crate::links::Links::PLANAR,
         picks: crate::path_picks::PathPicks::default(),
+        stock_footprint: None,
     }
 }
 

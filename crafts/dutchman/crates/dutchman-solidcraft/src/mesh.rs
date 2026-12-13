@@ -39,12 +39,14 @@ pub(crate) struct MeshBody {
 }
 
 /// The mesh bodies of `model`. A design with solids keeps the meshes the source stores as mesh
-/// bodies; the display meshes of its solids are not bodies. A design with no solids has only
+/// bodies; the display meshes of its solids are not bodies. A single-part design with no solids has only
 /// mesh bodies, whatever role cadmpeg gave them. A mesh of a suppressed mesh-import feature, and
 /// a mesh of a past state, is not a body.
 pub(crate) fn bodies(model: &Model, version: SolidCraftVersion) -> Vec<MeshBody> {
     let ir = &model.ir;
-    let only_meshes = ir.geometry.bodies.is_empty();
+    // An assembly can have no root bodies while placing solid parts. Its display
+    // meshes must not become extra bodies alongside those placed solids.
+    let only_meshes = ir.geometry.bodies.is_empty() && model.assembly.is_none();
     let mut suppressed = BTreeSet::new();
     for feature in &ir.model.features {
         if feature.suppressed != Some(true) {
@@ -249,6 +251,19 @@ pub(crate) fn add_to_design(
     stand_up: bool,
     report: &mut Report,
 ) -> Result<(), Error> {
+    for body in bodies {
+        if body
+            .positions
+            .iter()
+            .any(|n| !n.is_finite() || n.abs() > 1e9)
+            || body
+                .corner_normals
+                .iter()
+                .any(|n| !n.is_finite() || n.abs() > 1.0)
+        {
+            return Err(Error::Encode("cannot save the design: numeric-range guard in mesh coordinates; use finite coordinates within the supported length range".to_owned()));
+        }
+    }
     let bad =
         || Error::Encode("cannot add the mesh bodies: the design document is malformed".to_owned());
     let fields = doc.as_object_mut().ok_or_else(bad)?;
@@ -391,6 +406,7 @@ pub(crate) fn add_to_container(
             .compression_level(Some(1)),
     )
     .map_err(|e| encode(&e))?;
+    crate::container::validate_numbers(&doc, "document", "")?;
     out.write_all(&serde_json::to_vec(&doc).map_err(|e| encode(&e))?)
         .map_err(|e| encode(&e))?;
     Ok(out.finish().map_err(|e| encode(&e))?.into_inner())
@@ -432,6 +448,23 @@ mod tests {
             merge_bodies: false,
             openscad: None,
         }
+    }
+
+    #[test]
+    fn numeric_mesh_guard_refuses_nan_before_serializing() {
+        let body = MeshBody {
+            name: "Synthetic mesh".to_owned(),
+            positions: vec![f64::NAN, 0.0, 0.0],
+            triangles: vec![],
+            corner_normals: vec![],
+            color: None,
+            hidden: false,
+        };
+        let mut doc = serde_json::json!({});
+        let model = crate::testing::cube();
+        let error =
+            add_to_design(&mut doc, &model, &[body], false, &mut Report::default()).unwrap_err();
+        assert!(error.to_string().contains("numeric-range guard"));
     }
 
     #[test]

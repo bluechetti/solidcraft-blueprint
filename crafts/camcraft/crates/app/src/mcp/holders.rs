@@ -109,6 +109,9 @@ pub(super) fn list_holder_library(_env: &mut Env, _a: &Map<String, Value>) -> Re
                 Clamp::Shrink { bore, nose_d, body_d } => {
                     json!({ "kind": "Shrink", "shank": bore, "nose_d": nose_d, "body_d": body_d })
                 }
+                Clamp::Hydraulic { bore, nose_d, body_d } => {
+                    json!({ "kind": "Hydraulic", "shank": bore, "nose_d": nose_d, "body_d": body_d })
+                }
             };
             json!({
                 "name": e.name(),

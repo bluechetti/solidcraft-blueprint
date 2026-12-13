@@ -86,7 +86,7 @@ fn the_link_text_from_a_folder_is_relative_with_slashes() {
     assert_eq!(link_from(&root.at("a/b/c"), &root.at("old/parts/part.stl")), "../../../old/parts/part.stl");
     assert_eq!(link_from(&root.at("new"), &root.at("old/./parts/../parts/part.stl")), "../old/parts/part.stl", "dots are read through the file system");
     let missing = root.at("old/parts/gone.stl");
-    assert_eq!(link_from(&root.at("new"), &missing), missing.to_string_lossy(), "a missing file keeps its absolute path");
+    assert_eq!(Path::new(&link_from(&root.at("new"), &missing)), missing.as_path(), "a missing file keeps its absolute path");
 }
 
 #[test]

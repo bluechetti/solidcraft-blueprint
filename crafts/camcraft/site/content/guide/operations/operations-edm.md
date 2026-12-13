@@ -200,6 +200,13 @@ the deepest reading at any height, so you can see whether the model's
 tolerance explains it. The value must be below the kerf offset and at
 most 0.25 mm.
 
+A cut with a **Taper angle** is judged under the importer's own chord
+promise, 0.005 mm. A model that was imported at reduced fidelity never
+widens that tolerance: a coarse model makes the check stricter, not
+looser. A model whose accuracy CamCraft does not know (a project saved
+before CamCraft recorded mesh fidelity) is refused in words that name the
+model; import it again to give the check a known accuracy.
+
 **Inside corners.** On **Geometry**, **Sharp inside corners at the wire
 radius** is off by default: a corner, slot or neck that the kerf cannot
 reach is refused. Turn it on only when the wire's own corner radius is
@@ -211,6 +218,12 @@ it does not admit arbitrary narrow slots or acute corners. A refusal
 saying "even with sharp inside corners stated" means the leftover
 exceeds that wire radius + gap. Open the corner to at least 60 degrees,
 round it in the model, or choose a thinner-wire condition.
+
+The note also names the narrow notches: a shallow notch or slot narrower
+than twice the wire radius + gap stays uncut, and the note says so with
+that width. With skim passes, the note gives what the last pass leaves,
+because no pass stands nearer the profile than the last one; it ends with
+"(after the last pass, skim N)" and replaces the rough pass's note.
 
 ## Agie Wire EDM (AgieVision)
 
@@ -471,9 +484,12 @@ every EDM code from the machine file's `edm.codes` - the unit word
 (`metric` / `inch`), `pickup` (`{tool}`), `reference` (`{offset}`),
 `condition` (`{id}`), `depth` (`{z}`, optionally `{f}`) and `end`. A
 code the machine does not state stops the post by its name. It writes a
-straight Sinker Burn only: a condition the machine's `edm.conditions`
-does not list, an orbit and a Sinker Side Burn are refused by name. Not
-exercised on a real EDM control.
+straight Sinker Burn and axis-aligned lateral feeds for a Sinker Side
+Burn. A lateral feed must keep a constant Z and a positive feed rate. The
+machine must provide `edm.codes.side` with `{x}`, `{y}`, `{z}` and `{f}`.
+A lateral move below the program resolution is refused. A condition the
+machine's `edm.conditions` does not list and an orbit are refused by name.
+Not exercised on a real EDM control.
 
 **Verification.** The program verdict cuts the stock with the
 electrode's face, grown by the spark gap, at every move. A body electrode
@@ -499,8 +515,12 @@ optionally orbits there to open the cavity sideways, and rapids back up.
 Choose it for a blind cavity, rib or detail a milling cutter cannot
 reach; one operation is one plunge at one point.
 
-**Picks:** none. The burn point is typed as X and Y; it is the centre of
-the electrode's face.
+**Picks:** the burn point is typed as X and Y; it is the centre of the
+electrode's face. An orbit also has optional **Orbit start stated** and
+**Orbit exit stated** rows with typed X and Y coordinates. A Sinker Side
+Burn has **Side move start stated** and **Side move exit stated** rows.
+These are typed points, not viewport picks. A straight plunge without an
+orbit does not take start or exit points.
 
 | Tab | Setting | Default |
 |---|---|---|

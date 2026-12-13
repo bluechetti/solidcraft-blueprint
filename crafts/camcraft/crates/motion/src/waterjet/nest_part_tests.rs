@@ -29,6 +29,8 @@ fn params() -> WaterjetParams {
         cut_z: 0.0,
         model_excess: 0.0,
         voice: Voice::WATERJET,
+        finish: Default::default(),
+        leads: Default::default(),
     }
 }
 

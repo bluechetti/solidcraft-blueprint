@@ -34,6 +34,7 @@ fn params(leave: f64) -> ContourParams {
         blend_radius: None,
         links: camcraft_motion::links::Links::PLANAR,
         picks: Default::default(),
+        stock_footprint: None,
     }
 }
 

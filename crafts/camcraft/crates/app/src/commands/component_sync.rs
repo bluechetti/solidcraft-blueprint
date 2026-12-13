@@ -1,6 +1,7 @@
 //! #3645: pull a user library copy of a tool component into the
-//! document - the explicit, undoable sync. The library copy replaces the
-//! document row (its id stays the document's), the row records the link
+//! document - the explicit, undoable sync. The library copy updates the
+//! document row and keeps the document's id and any omitted cutter facts
+//! or running data. The row records the link
 //! (`LibraryRef`: the library id and the copy's content hash), and every
 //! tool built from the row is derived again, all in one undo step
 //! through the edit law of `EditDocumentComponent`. Operations go Stale
@@ -16,7 +17,7 @@ use crate::component_library::LibraryComponent;
 use crate::schema::{DocumentComponent, LibraryRef};
 use crate::tool_assembly as ta;
 
-/// Replace the document component `id` with its library copy.
+/// Update the document component `id` from its library copy.
 pub struct SyncDocumentComponent(EditDocumentComponent);
 
 impl SyncDocumentComponent {
@@ -43,11 +44,9 @@ impl SyncDocumentComponent {
             component,
             geometry: entry.geometry.clone(),
             library_ref: Some(LibraryRef { id: lib_id.to_owned(), content_hash }),
-            // #3646 / #3643: a library copy holds no cutter facts, no
-            // running data and no lathe body; the row keeps its own, as a
-            // hand edit does.
-            milling: row.milling,
-            running: row.running.clone(),
+            milling: entry.milling.or(row.milling),
+            running: entry.running.as_ref().or(row.running.as_ref()).cloned(),
+            // #3643: the lathe body belongs to the document.
             lathe_body: row.lathe_body.clone(),
             // #3643: the mesh record holds only while the body it names
             // is the row's body.

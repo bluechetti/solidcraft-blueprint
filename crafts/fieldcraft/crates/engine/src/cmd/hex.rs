@@ -5,6 +5,7 @@ use crate::schema::ProblemKind;
 use fieldcraft_geometry::{FaceSurface, Shape, SurfaceMesh};
 use fieldcraft_mesh::hex::{BoundaryFace, Cell, HexMesh, HexMethod, HexOptions, MAX_CELLS, Surface, hex_mesh, hex_mesh_cells};
 use fieldcraft_mesh::surface::{BoundarySurface, SurfaceOptions};
+use fieldcraft_mesh::{DEFAULT_RELATIVE_TOLERANCE, MIN_RELATIVE_TOLERANCE};
 use fieldcraft_model::{GeometryRef, Model};
 use serde_json::{Value, json};
 
@@ -23,13 +24,11 @@ pub const HEX_GENERATE: CommandSpec = CommandSpec {
 };
 
 /// Bodies at most a command meshes.
-const MAX_BODIES: usize = 1000;
-/// Smallest element size and chordal tolerance, relative to the bounding-box diagonal.
+pub(super) const MAX_BODIES: usize = 1000;
+/// Smallest element size, relative to the bounding-box diagonal.
 const MIN_RELATIVE_SIZE: f64 = 1e-4;
-const MIN_RELATIVE_TOLERANCE: f64 = 1e-5;
-/// Default element size and chordal tolerance, relative to the bounding-box diagonal.
+/// Default element size, relative to the bounding-box diagonal.
 const DEFAULT_RELATIVE_SIZE: f64 = 1.0 / 25.0;
-pub(super) const DEFAULT_RELATIVE_TOLERANCE: f64 = 1e-3; // unit-factors: relative to the bounding-box diagonal
 
 /// One body to mesh (also the input of `mesh.hex.octree`).
 pub(super) struct Input {
@@ -44,6 +43,10 @@ pub(super) struct Input {
     /// Per triangle of `mesh`, the B-rep face it lies on: its piece of a merged face (empty for
     /// a surface that is not a body's).
     pub(super) pieces: Vec<u32>,
+    /// For a surface body (B-rep edges that bound one face only, and no volume: a sheet, open by
+    /// design), its edges of one face; 0 for a solid. A closed face's seam also bounds one face,
+    /// so the volume tells a solid with seams from a sheet.
+    pub(super) sheet: usize,
 }
 
 /// The boundary surface a structured hex mesher takes for body `b`: its tessellation welded as
@@ -51,7 +54,7 @@ pub(super) struct Input {
 /// with one face, along which a closed face (a whole cylinder or torus) meets itself, bound it
 /// on both sides as the meshers need.
 pub(super) fn hex_surface(options: &SurfaceOptions, b: &Input) -> fieldcraft_mesh::Result<BoundarySurface> {
-    let surface = BoundarySurface::new(&b.mesh.positions, &b.mesh.triangles, &b.mesh.tri_face, options)?;
+    let surface = BoundarySurface::new(&b.mesh.positions, &b.mesh.triangles, &b.mesh.tri_face, options).map_err(|e| surface_body(b, e, false))?;
     surface.with_seams(&b.mesh.seams(), options.weld_distance.max(options.weld_tolerance * b.diagonal))
 }
 
@@ -93,7 +96,42 @@ pub(super) fn shape_input(shape: &Shape, tolerance: Option<f64>) -> Result<Input
     let surfaces = shape.face_surfaces()?.into_iter().map(|f| f.map(analytic)).collect();
     let face_names = shape.faces().iter().map(|f| f.name.clone()).collect();
     let (mesh, pieces) = shape.tessellate_pieces(tol)?;
-    Ok(Input { name: shape.name.clone(), mesh, surfaces, face_names, diagonal: diag, seeds: Vec::new(), pieces })
+    let one_face = mesh.edge_faces.iter().filter(|f| f.len() == 1).count();
+    let sheet = if one_face == 0 || encloses_volume(shape, tol) { 0 } else { one_face };
+    Ok(Input { name: shape.name.clone(), mesh, surfaces, face_names, diagonal: diag, seeds: Vec::new(), pieces, sheet })
+}
+
+/// Whether `shape` encloses a volume: its mean thickness (twice its volume over its area, a
+/// closed plate's thickness) exceeds `tolerance`, the chordal tolerance, which cannot tell a
+/// thinner body from a sheet. A closed face's seam also bounds one face, so this tells a solid
+/// with seams from a sheet.
+fn encloses_volume(shape: &Shape, tolerance: f64) -> bool {
+    shape.measure().is_ok_and(|m| 2.0 * m.volume.abs() > tolerance * m.area)
+}
+
+/// Whether `shape` is a surface body ([`Input::sheet`]): no volume (asked first, so a solid is
+/// never tessellated here), and B-rep edges that bound one face at the default tolerance.
+pub(super) fn is_surface_body(shape: &Shape) -> bool {
+    let Ok(diag) = shape.size() else { return false };
+    !encloses_volume(shape, DEFAULT_RELATIVE_TOLERANCE * diag)
+        && shape.tessellate(DEFAULT_RELATIVE_TOLERANCE * diag).is_ok_and(|m| m.edge_faces.iter().any(|f| f.len() == 1))
+}
+
+/// `error` from preparing body `b`'s boundary surface, said as what it is when the body is a
+/// surface body ([`Input::sheet`]: open by design, a midsurface model) and the surface is open:
+/// no volume mesher can fill it, and welding cannot close it. `named` puts the body's name in the
+/// message (for a caller that does not add it).
+pub(super) fn surface_body(b: &Input, error: fieldcraft_mesh::Error, named: bool) -> fieldcraft_mesh::Error {
+    use fieldcraft_mesh::surface::Defect;
+    let free = b.sheet;
+    let open = matches!(&error, fieldcraft_mesh::Error::Surface(d) if d.listed.iter().any(|x| matches!(x, Defect::OpenEdge { .. })));
+    if free == 0 || !open {
+        return error;
+    }
+    let who = if named { format!("body `{}`", b.name) } else { "the body".to_string() };
+    fieldcraft_mesh::Error::Unsupported(format!(
+        "{who} is a surface body ({free} of its edges bound one face only: it is open and encloses no volume), and tet and hex meshes fill a closed solid. Mesh its faces with shell elements (mesh.shell), or thicken it in SolidCraft for a solid mesh"
+    ))
 }
 
 /// The refusal of an imported surface: triangles without a B-rep, never volume-meshed (#1049).
@@ -169,7 +207,7 @@ pub const HEX_MAPPED: CommandSpec = CommandSpec {
 pub const HEX_BLOCKS: CommandSpec = CommandSpec {
     id: "mesh.hex.blocks",
     label: "Block Hex Mesh",
-    params: r#"{"bodies": ["Cell1", "Cell2"] (default: every body of the open design), "size": 2.0 (element size, a length; default 1/25 of the bounding-box diagonal of all of them), "order": 1 (hex8) or 2 (hex20, mid-edge nodes on the geometry), "tolerance": 0.05 (chordal tolerance of the tessellation, a length; default 1e-3 of that diagonal)} — replaces the cells' meshes (as mesh.tet.generate; other bodies keep theirs) with one conforming all-hex mesh of a part partitioned into cells (bodies that meet face to face, such as the pieces of solid.split_body in SolidCraft): every cell a mapped block (six four-sided faces; faces that meet smoothly, such as the two halves of a hole, count as one), division counts assigned over all cells together, each shared face meshed once and its nodes merged, radial lines graded off holes and fillets, size controls (mesh.size.set; one on a whole cell refines its surface) setting the counts and spacing through the graded size field. Elements are tagged with their cell's body and boundary faces with its B-rep faces (`weld`, `weld_distance` and `feature_angle` as in mesh.tet.generate). Reports the cells, the shared faces, counts and quality; a cell that is not a block, or cells that touch without sharing whole faces, is an error that says which"#,
+    params: r#"{"bodies": ["Cell1", "Cell2"] (default: every body of the open design), "size": 2.0 (element size, a length; default 1/25 of the bounding-box diagonal of all of them), "order": 1 (hex8) or 2 (hex20, mid-edge nodes on the geometry), "tolerance": 0.05 (chordal tolerance of the tessellation, a length; default 1e-3 of that diagonal)} — replaces the cells' meshes (as mesh.tet.generate; other bodies keep theirs) with one conforming all-hex mesh of a part partitioned into cells (bodies that meet face to face, such as the pieces of solid.split_body in SolidCraft): every cell a mapped block (six four-sided faces; faces that meet smoothly, such as the two halves of a hole, count as one), division counts assigned over all cells together, each shared face meshed once and its nodes merged, radial lines graded off holes and fillets, size controls (mesh.size.set; one on a whole cell refines its surface) setting the counts and spacing through the graded size field, edge seeds (mesh.seed.edge) over it: an exact seed sets the count of the whole line of edges the blocks tie to its edge, a biased one their spacing. Elements are tagged with their cell's body and boundary faces with its B-rep faces (`weld`, `weld_distance` and `feature_angle` as in mesh.tet.generate). Reports the cells, the shared faces, counts and quality; a cell that is not a block, or cells that touch without sharing whole faces, is an error that says which"#,
     form: Some(super::forms::HEX_BLOCKS),
     kind: CommandKind::Model,
     requires: &[Requirement::Design],
@@ -638,6 +676,68 @@ mod tests {
             let error = (exact - body["volume"].as_f64().unwrap()) / exact;
             assert!((0.0..=chords).contains(&error), "{method}: {} against {exact}", body["volume"]);
         }
+    }
+
+    /// A 600 × 400 × 1 plate with a Ø10 hole at the origin (x −200…400), cut into the 23 blocks of an O-grid in a
+    /// square of half-width 15, a wake column to x = 150 and bands to |y| = 50, seeded for `n_c` cells per quarter
+    /// circle and a first cell `wall` off the hole, and meshed. Returns the session, the reply and the element count
+    /// the seeds give.
+    fn wake_blocks(n_c: u32, wall: f64) -> (crate::tests::TempDir, Session, Value, u64) {
+        let bytes = fieldcraft_geometry::script_design(crate::sample::cylinder_wake::DESIGN).unwrap();
+        let (dir, path) = crate::tests::design_file(&bytes);
+        let mut s = Session::default();
+        s.execute("geometry.open", &json!({"path": path})).unwrap();
+        s.run_script(&crate::sample::cylinder_wake::prepare()).unwrap();
+        assert_eq!(s.design.as_deref().unwrap().bodies.len(), 23);
+        let bodies = s.design.as_deref().unwrap().bodies.clone();
+        for p in crate::sample::cylinder_wake::seeds(&bodies, n_c, wall).unwrap() {
+            s.execute("mesh.seed.edge", &p).unwrap();
+        }
+        let reply = s.execute("mesh.hex.blocks", &json!({"size": 8})).unwrap();
+        (dir, s, reply, crate::sample::cylinder_wake::hexahedra(n_c, wall))
+    }
+
+    /// What the mesh of [`wake_blocks`] must be: one cell deep, conforming, the seeds' counts, the first cell off the
+    /// hole `wall` on the x axis, and the hole's arcs divided evenly.
+    fn check_wake_blocks(s: &mut Session, reply: &Value, elements: u64, n_c: u32, wall: f64) {
+        assert_eq!(reply["cells"], 23, "{reply}");
+        assert_eq!(reply["elements"], elements, "{reply}");
+        // The diagonals meet the hole and the square's corners at 45°: sin 45° is the least scaled Jacobian.
+        assert!(reply["quality"]["min_scaled_jacobian"].as_f64().unwrap() > 0.7, "{reply}");
+        let d = s.execute("mesh.check.duplicates", &json!({})).unwrap();
+        assert_eq!(d["counts"], json!({"coincident": 0, "cracks": 0, "duplicate_elements": 0, "free_edges": 0}), "{d}");
+        // Lengths in units of the hole's radius r (5 mm), whatever the model's unit. An edge's exact polyline is
+        // its curve to (8/3)·1e-8 of its length (`onto_exact`): a node of the quarter arc is within 4.2e-8 rad of
+        // its even angle, a step within 8.4e-8 rad.
+        let low = s.model.nodes().values().map(|n| n.xyz[2]).fold(f64::INFINITY, f64::min);
+        let r = s.model.nodes().values().map(|n| n.xyz[0].hypot(n.xyz[1])).fold(f64::INFINITY, f64::min);
+        let nodes: Vec<[f64; 3]> = s.model.nodes().values().map(|n| n.xyz).filter(|p| (p[2] - low).abs() < 1e-9 * r).collect();
+        let mut x: Vec<f64> = nodes.iter().filter(|p| p[1].abs() < 1e-6 * r && p[0] > 0.0 && p[0] < 3.0 * r * (1.0 + 1e-9)).map(|p| p[0]).collect();
+        x.sort_by(f64::total_cmp);
+        assert!((x[0] - r).abs() < 1e-9 * r && ((x[1] - x[0]) / r - wall / 5.0).abs() < 1e-6 * wall / 5.0, "{x:?}");
+        let mut angles: Vec<f64> = nodes.iter().filter(|p| (p[0].hypot(p[1]) - r).abs() < 1e-9 * r).map(|p| p[1].atan2(p[0])).collect();
+        angles.sort_by(f64::total_cmp);
+        assert_eq!(angles.len(), 4 * n_c as usize);
+        let worst = angles.windows(2).map(|w| (w[1] - w[0] - std::f64::consts::FRAC_PI_2 / f64::from(n_c)).abs()).fold(0.0, f64::max);
+        assert!(worst < 1e-7, "{worst}");
+    }
+
+    /// A plate one cell deep, 1/700 of its diagonal thick, meshes in the O-grid blocks round its hole from edge seeds alone.
+    /// 13 s (23 partitions): the mesh crate's hex tests hold each of its causes in the trunk gate.
+    #[test]
+    #[ignore = "heavy: cargo xtask test --heavy (monthly heavy run)"]
+    fn a_thin_plate_meshes_in_seeded_o_grid_blocks() {
+        let (_dir, mut s, reply, elements) = wake_blocks(8, 0.78);
+        check_wake_blocks(&mut s, &reply, elements, 8, 0.78);
+    }
+
+    /// The cylinder-wake mesh: 32 cells per quarter circle, the first 0.195 mm (0.0195 D) off the hole, 25,556 cells.
+    #[test]
+    #[ignore = "heavy: cargo xtask test --heavy (monthly heavy run)"]
+    fn the_cylinder_wake_blocks_are_the_examples_mesh() {
+        let (_dir, mut s, reply, elements) = wake_blocks(32, 0.195);
+        assert_eq!(elements, 25_556);
+        check_wake_blocks(&mut s, &reply, elements, 32, 0.195);
     }
 
     #[test]

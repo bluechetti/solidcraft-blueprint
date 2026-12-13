@@ -42,10 +42,52 @@ fn the_picomax_control_is_the_itnc_49x_profile() {
             drill_c200: C200::Q211,
             cycle247: Cycle247::PresetTable,
             dwell: Dwell::Cycle9,
+            cycle9: Tri::Yes,
+            cycle247_name: Name247::DatumSetting,
+            tap_names: TapNames::New,
             g62_mode: HscMode::Option2,
             g62_t_max_um: 10_000,
         }
     );
+}
+
+/// #4095 step 3b: the TNC 640 facts of the Klartext post. M136/M137 and
+/// cycle 9 in each release; cycle 247 is PRESETTING from 34059x-08; cycles
+/// 206/207 are NEW up to -08, unknown on -09/-10 (the manuals print both
+/// forms) and short from -11. Each boundary is pinned on both sides
+/// (docs/decisions/4095-tnc640.md).
+#[test]
+fn tnc640_names_m137_and_cycle9_boundaries() {
+    use Name247::{DatumSetting, Presetting};
+    use TapNames::{New, Short};
+    for (nc, name247, taps) in [
+        ("340590-01", DatumSetting, New),
+        ("340594-06", DatumSetting, New),
+        ("340595-07", DatumSetting, New),
+        ("340595-08", Presetting, New),
+        ("340595-09", Presetting, TapNames::Unknown),
+        ("340595-10", Presetting, TapNames::Unknown),
+        ("340595-11", Presetting, Short),
+        ("340595-18", Presetting, Short),
+    ] {
+        let f = flags("TNC 640", nc);
+        assert_eq!((f.cycle247_name, f.tap_names), (name247, taps), "TNC 640 {nc}");
+        assert_eq!((f.m136_m137, f.cycle9), (Tri::Yes, Tri::Yes), "TNC 640 {nc}");
+    }
+    for nc in ["340422-01", "340490-03", "340494-08", "606425-03", "606425-04"] {
+        let f = flags("iTNC 530", nc);
+        assert_eq!((f.cycle247_name, f.tap_names, f.cycle9), (DatumSetting, New, Tri::Yes), "iTNC 530 {nc}");
+    }
+    // 340420: cycle 247 sets a datum value there; its names are not checked.
+    let f = flags("iTNC 530", "340420-01");
+    assert_eq!((f.cycle247_name, f.tap_names), (Name247::Unknown, TapNames::Unknown));
+    // Not checked in step 3b: TNC 320/620 and the TNC7 stay unknown.
+    for (model, nc) in [("TNC 620", "817601-18"), ("TNC 320", "771851-18"), ("TNC7", "817625-17")] {
+        let f = flags(model, nc);
+        assert_eq!(f.m136_m137, Tri::Unknown, "{model} {nc}");
+        assert_eq!((f.cycle247_name, f.tap_names), (Name247::Unknown, TapNames::Unknown), "{model} {nc}");
+        assert_eq!(f.cycle9, Tri::Unknown, "{model} {nc}");
+    }
 }
 
 /// #4226: the G62 P01 word and the largest T (docs/decisions/4226-g62-smoothing.md).
@@ -55,8 +97,8 @@ fn g62_mode_and_t_range_boundaries() {
         ("TNC 410", "286060-01", HscMode::No, 0),
         ("TNC 426", "280470-01", HscMode::No, 0),
         ("TNC 426", "280472-01", HscMode::No, 10_000),
-        ("iTNC 530", "340420-05", HscMode::Yes, 10_000),
-        ("iTNC 530", "340422-01", HscMode::Yes, 10_000),
+        ("iTNC 530", "340420-05", HscMode::Option2, 10_000),
+        ("iTNC 530", "340422-01", HscMode::Option2, 10_000),
         ("iTNC 530", "340490-04", HscMode::Option2, 10_000),
         ("iTNC 530", "340490-05", HscMode::Option2, 99_999_999),
         ("iTNC 530", "606425-04", HscMode::Option2, 99_999_999),
@@ -276,6 +318,9 @@ fn the_script_value_names_the_flags_or_the_refusal() {
     assert_eq!(v["drillC200"], "q395");
     assert_eq!(v["cycle247"], "presetTable");
     assert_eq!(v["dwell"], "cycle9");
+    assert_eq!(v["cycle9"], "yes");
+    assert_eq!(v["cycle247Name"], "datumSetting");
+    assert_eq!(v["tapNames"], "new");
     assert_eq!(v["g62Mode"], "option2");
     assert_eq!(v["g62TMaxUm"], 99_999_999);
     assert!(v.get("error").is_none());

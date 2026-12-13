@@ -14,6 +14,7 @@ use std::f64::consts::TAU;
 use crate::cl::{Signal, SignalSpan};
 use crate::geo2d::Point2;
 
+use super::corner::Detour;
 use super::lead::Piece;
 use super::ring::dist;
 use super::rules::PathRules;
@@ -35,6 +36,9 @@ pub struct Stretch<'a> {
     pub closed: bool,
     /// The length of one lap of the ring the ride walks (0 for a run).
     pub lap: f64,
+    /// The corner loops on the ride (#4584), by arc length along the
+    /// stretch, in ride order; empty for a ride with no loop.
+    pub detours: Vec<Detour>,
 }
 
 /// What holds over `[from, to]` mm of the stretch.
@@ -195,6 +199,16 @@ pub fn rule_intervals(r: &PathRules, st: &Stretch) -> (Vec<Interval>, usize) {
             if ang >= c.angle {
                 continue;
             }
+            if st.closed && !st.detours.is_empty() {
+                let Some(hit) = looped_corner(st, v) else { continue };
+                hits += 1;
+                for (from, to) in hit {
+                    if to + c.after > r0 && from - c.before < r1 {
+                        iv(from - c.before, to + c.after, c.feed, c.thc_lock);
+                    }
+                }
+                continue;
+            }
             let Some((s, _)) = st.project(v, (r0, r1)) else { continue };
             hits += 1;
             iv(s - c.before, s + c.after, c.feed, c.thc_lock);
@@ -212,6 +226,30 @@ pub fn rule_intervals(r: &PathRules, st: &Stretch) -> (Vec<Interval>, usize) {
         }
     }
     (out, hits)
+}
+
+/// The passes of a closed ride with corner loops (#4584) over the part
+/// corner `v`, each as the arc-length range `[from, to]` where it meets
+/// the corner. The ride of one lap with its loops is `lap` plus each
+/// loop's extra long, and it repeats after that length; the run-on past
+/// it (the overcut, or the run-on to an exit pick) rides the plain ring,
+/// where the corner stands the extra of each loop before it nearer. A
+/// looped corner is met over its whole loop, from the ring to the ring.
+fn looped_corner(st: &Stretch, v: Point2) -> Option<Vec<(f64, f64)>> {
+    let r0 = st.ride.0;
+    let looped = st.lap + st.detours.iter().map(|d| d.extra).sum::<f64>();
+    let end = (r0 + looped).min(st.ride.1);
+    // The ride of one lap only: the run-on passes the plain ring, nearer
+    // the corner than a loop's straight legs, and is placed from this.
+    let (s, _) = st.project(v, (r0, end))?;
+    let at = st.detours.iter().find(|d| d.from - SPLIT_EPS <= s && s <= d.to + SPLIT_EPS);
+    let (from, to) = at.map_or((s, s), |d| (d.from, d.to));
+    // The run-on rides the plain ring: the join is `extra` shorter, and
+    // each loop before it is laid there no more.
+    let before: f64 = st.detours.iter().filter(|d| d.to <= from + SPLIT_EPS).map(|d| d.extra).sum();
+    let own = at.map_or(0.0, |d| d.extra);
+    let (on_from, on_to) = (from + looped - before, to + looped - before - own);
+    Some(vec![(from, to), (from - looped, to - looped), (on_from, on_to)])
 }
 
 /// Split the stretch at every interval end and mark each piece with

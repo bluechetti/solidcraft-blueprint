@@ -25,6 +25,10 @@
 //! converts native CAD files to STEP: where a program is installed is a
 //! fact of this machine, not of the part (written only when set).
 //!
+//! #6721 adds "Regenerate toolpaths when a linked model changes": the
+//! person's habit at their own desk, not the part's (written only when on;
+//! absent reads as off, and an older build ignores the key).
+//!
 //! #3812 adds the external MCP servers (`prefs_mcp`): the programs that
 //! this person lets CamCraft start (written only when there is one).
 //!
@@ -55,6 +59,9 @@ pub struct ViewPrefs {
     /// #1873: where the `cadmpeg` program is, when it is not on `PATH`.
     /// `None` searches `PATH`.
     pub cadmpeg_path: Option<String>,
+    /// #5396: the folder that holds the tool library's My library file.
+    /// `None` is the default folder of this system.
+    pub component_library_dir: Option<String>,
     /// #2428: check GitHub for a newer release at startup (at most once/day).
     pub check_for_updates: bool,
     /// #3030: show the optional tip on the start page (not in a project).
@@ -68,6 +75,13 @@ pub struct ViewPrefs {
     /// a save writes this value back: a save never removes text of the key
     /// that the app did not change. `None`: the file has no such key.
     pub external_mcp_servers_stated: Option<serde_json::Value>,
+    /// #5892: the buttons of the floating viewport toolbar, in order, by
+    /// command-table id. `None`: the default set (the UI crate owns it), so
+    /// a person who never customised the bar follows later default sets.
+    pub viewport_toolbar: Option<Vec<String>>,
+    /// #6721: after a linked model's file changes and is imported again,
+    /// regenerate the operations that the update left Stale. Off by default.
+    pub regenerate_linked: bool,
 }
 
 impl Default for ViewPrefs {
@@ -78,11 +92,14 @@ impl Default for ViewPrefs {
             skip_tool_holders: false,
             ai_offline_only: false,
             cadmpeg_path: None,
+            component_library_dir: None,
             check_for_updates: true,
             show_start_tip: true,
             last_update_check_utc: None,
             external_mcp_servers: Vec::new(),
             external_mcp_servers_stated: None,
+            viewport_toolbar: None,
+            regenerate_linked: false,
         }
     }
 }
@@ -115,6 +132,9 @@ struct OnDisk {
     /// #1873: written only when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cadmpeg_path: Option<String>,
+    /// #5396: written only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    component_library_dir: Option<String>,
     /// #2428: written only when false (update checks default to on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     check_for_updates: Option<bool>,
@@ -126,6 +146,12 @@ struct OnDisk {
     /// #3812: written only when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     external_mcp_servers: Option<serde_json::Value>,
+    /// #5892: written only when the person changed the toolbar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    viewport_toolbar: Option<Vec<String>>,
+    /// #6721: written only when true (regenerate after a linked change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    regenerate_linked_models: Option<bool>,
 }
 
 fn vision_word(c: ColorVision) -> &'static str {
@@ -161,6 +187,7 @@ impl ViewPrefs {
             import_tool_holders,
             ai_offline_only,
             cadmpeg_path,
+            component_library_dir: self.component_library_dir.clone(),
             check_for_updates,
             show_start_tip: (!self.show_start_tip).then_some(false),
             last_update_check_utc,
@@ -168,6 +195,8 @@ impl ViewPrefs {
                 &self.external_mcp_servers,
                 self.external_mcp_servers_stated.as_ref(),
             ),
+            viewport_toolbar: self.viewport_toolbar.clone(),
+            regenerate_linked_models: self.regenerate_linked.then_some(true),
         };
         serde_json::to_string_pretty(&disk).unwrap_or_else(|e| {
             tracing::warn!("preferences not serialised: {e}");
@@ -188,7 +217,7 @@ impl ViewPrefs {
             None => ThemeRef::Dark,
             Some(ThemeOnDisk::File(p)) => ThemeRef::File(p),
             Some(ThemeOnDisk::Named(n)) if n == "dark" => ThemeRef::Dark,
-            Some(ThemeOnDisk::Named(n)) if crate::commands::theme::BUILTINS.contains(&n.as_str()) => {
+            Some(ThemeOnDisk::Named(n)) if crate::commands::theme::is_builtin(&n) => {
                 ThemeRef::Named(n)
             }
             Some(ThemeOnDisk::Named(n)) => {
@@ -210,6 +239,15 @@ impl ViewPrefs {
         let ai_offline_only = disk.ai_offline_only == Some(true);
         // #1873: a blank path is "not set", never a program named "".
         let cadmpeg_path = disk.cadmpeg_path.filter(|p| !p.trim().is_empty());
+        let component_library_dir = disk.component_library_dir.filter(|p| !p.trim().is_empty());
+        // #5396: a relative folder would resolve against the working directory.
+        let component_library_dir = match component_library_dir {
+            Some(p) if !std::path::Path::new(&p).is_absolute() => {
+                notes.push(format!("componentLibraryDir '{p}' is not an absolute folder - using the default"));
+                None
+            }
+            other => other,
+        };
         let check_for_updates = disk.check_for_updates != Some(false);
         let last_update_check_utc = match disk.last_update_check_utc {
             None | Some(serde_json::Value::Null) => None,
@@ -230,11 +268,14 @@ impl ViewPrefs {
                 skip_tool_holders,
                 ai_offline_only,
                 cadmpeg_path,
+                component_library_dir,
                 check_for_updates,
                 show_start_tip: disk.show_start_tip != Some(false),
                 last_update_check_utc,
                 external_mcp_servers,
                 external_mcp_servers_stated,
+                viewport_toolbar: disk.viewport_toolbar,
+                regenerate_linked: disk.regenerate_linked_models == Some(true),
             },
             notes,
         ))

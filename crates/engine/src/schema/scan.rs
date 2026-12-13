@@ -43,7 +43,7 @@ pub struct ScanQuickAlignParams {
     pub square_to: Option<ScanSquareTo>,
 }
 
-/// What Quick Align lays a scan square to.
+/// What Align to Own Axes lays a scan square to.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum ScanSquareTo {
@@ -51,7 +51,7 @@ pub enum ScanSquareTo {
     Point(Point3),
 }
 
-/// Quick Align's ways to square a scan.
+/// Align to Own Axes's ways to square a scan.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanSquareKind {
@@ -486,7 +486,7 @@ pub struct ScanDeviationParams {
     /// with none, the only other mesh body.
     #[serde(default)]
     pub body: Option<String>,
-    /// How far off still counts as on the model, a length above 0. Default: the scan's tolerance (`scan.tolerance`), else 0.1 mm.
+    /// How far off still counts as on the model, a length above 0. Default: the scan's tolerance (`scan.tolerance`): the one kept, else three times its noise, at least 0.1 mm.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
     /// Where the colours stop deepening, a length above the tolerance. Default: 0.5 mm. Points
@@ -506,6 +506,10 @@ pub struct ScanDeviationParams {
     /// nearest it (`scan.deviation_pin` adds them by clicking). Default: none.
     #[serde(default)]
     pub pins: Option<Vec<Point3>>,
+    /// True: the reply also says why the scan is off the model, face by face of the model
+    /// (`form`). Against a solid or surface body only. Default: false.
+    #[serde(default)]
+    pub form: Option<bool>,
     /// True: the reply also reads the part of the scan selected (`region`): its size, the shapes
     /// it lies on and the deviation on it alone. Default: false.
     #[serde(default)]
@@ -587,6 +591,19 @@ pub struct ScanMarkersResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// The model's faces whose mesh, which the scan is measured against, lies farther from the face
+/// than a quarter of the tolerance: a distance read on one of them can be that far out.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScanDeviationMeshOff {
+    /// How many faces.
+    pub faces: usize,
+    /// The farthest any of their triangles lies from its face, mm.
+    pub worst: f64,
+    /// The share of the model's surface those faces are, 0 to 1 (the part of each that lies off
+    /// is usually far smaller).
+    pub share: f64,
 }
 
 /// Whether the scanned thing clears a solid, measured on the solid's exact faces.
@@ -682,6 +699,184 @@ pub struct ScanRemoveFillResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Why a scan is off its model, as shares of the scan's area that add up to 1. Each scan point is
+/// read against the model face nearest it and against the best plane, cylinder, cone, sphere or
+/// torus of that face's own kind, placed and sized freely on the scan there.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScanForm {
+    /// Within the tolerance of the model.
+    pub within: f64,
+    /// Beyond the tolerance of the model, within it of the best shape of the face's kind: the
+    /// model's face is in the wrong place or of the wrong size (`faces` says which and by how much).
+    pub model_off: f64,
+    /// Beyond the tolerance of the model, yet on the model face's own surface carried past its
+    /// edge: the face ends short there (a hole, a cut or a neighbour the part does not have).
+    pub extent_off: f64,
+    /// Beyond the tolerance of even that best shape, by no more than `far`: the part itself is off
+    /// the shape there (out of round, bowed), or the model's face is of the wrong kind.
+    pub shape_off: f64,
+    /// Farther than `far` from that best shape: a feature the model lacks, or another shape.
+    pub shape_far_off: f64,
+    /// Beyond the tolerance of that best shape in a small patch with a step round it, on a face
+    /// that otherwise fits: lettering, a mark, a seam (`details` says where). A feature the model
+    /// lacks; it is judged like any other.
+    #[serde(default)]
+    pub detail: f64,
+    /// Beyond the tolerance on a model face with too little of the scan on it to settle a shape
+    /// of its kind: nothing is read from it either way.
+    #[serde(default)]
+    pub weak: f64,
+    /// Beyond the tolerance on a model face no shape is read for: a spline, a swept or revolved
+    /// face.
+    pub unread: f64,
+    /// Too far from the model to measure.
+    pub unmatched: f64,
+    /// How many of the model's faces the scan read a shape for, and how many of them weakly.
+    #[serde(default)]
+    pub read_faces: usize,
+    #[serde(default)]
+    pub weak_faces: usize,
+    /// The weak faces by kind, the largest share of the scan first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weak_kinds: Vec<ScanFormWeakKind>,
+    /// How many patches of detail, and the largest by area (five at most).
+    #[serde(default)]
+    pub detail_patches: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<ScanFormDetail>,
+    /// The model's faces in the wrong place or of the wrong size, the largest area first (five
+    /// at most).
+    pub faces: Vec<ScanFormFace>,
+    /// The other way round: the model's surface by how the scan bears it out, and which features
+    /// made what the scan does not bear out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ScanModelSide>,
+}
+
+/// The model's surface by how the scan bears it out, as shares of its area that add up to 1, and
+/// the features and faces that hold what is beyond the tolerance.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScanModelSide {
+    /// The scan within the tolerance of it.
+    pub within: f64,
+    /// The scan near but off: beyond the tolerance, no farther than `far`. A face in the wrong
+    /// place or of the wrong size, a round of another radius, a wall that should lean.
+    pub near_off: f64,
+    /// The scan farther than `far` but within reach: material of another shape than the part's.
+    pub far_off: f64,
+    /// No scan within reach: material the part does not have.
+    pub no_scan: f64,
+    /// Past the scan's open rim: the scan cannot say (left out of the verdict's `model_within`).
+    pub unchecked: f64,
+    /// The features whose faces hold the most of the model beyond the tolerance, the most first
+    /// (eight at most), each with what it holds as shares of the model's whole surface.
+    pub features: Vec<ScanModelSideFeature>,
+    /// The faces that hold the most, the most first (five at most), in mm².
+    pub faces: Vec<ScanModelSideFace>,
+}
+
+/// What one feature's faces hold of the model's surface beyond the tolerance of the scan.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScanModelSideFeature {
+    /// The feature's name; `(unnamed faces)` for faces no feature's name is read from.
+    pub feature: String,
+    /// How many of its faces have any area beyond the tolerance.
+    pub faces: usize,
+    /// Shares of the model's whole surface.
+    pub near_off: f64,
+    pub far_off: f64,
+    pub no_scan: f64,
+}
+
+/// One face of the model with area beyond the tolerance of the scan.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScanModelSideFace {
+    /// The face's index in the model.
+    pub face: u32,
+    /// plane | cylinder | cone | sphere | torus | other.
+    pub kind: String,
+    /// The feature that made it, where its name says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<String>,
+    /// Its area (mm²) near but off, far off and with no scan near.
+    pub near_off: f64,
+    pub far_off: f64,
+    pub no_scan: f64,
+    /// Its place farthest from the scan, and how far (mm).
+    pub at: [f64; 3],
+    pub off: f64,
+}
+
+/// A model face in the wrong place or of the wrong size.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScanFormFace {
+    /// The face's index in the model.
+    pub face: u32,
+    /// plane | cylinder | cone | sphere | torus.
+    pub kind: String,
+    /// The scan's area on it (mm²) beyond the tolerance of the model that the best shape holds.
+    pub area: f64,
+    /// The farthest such scan point from the model, and how far (mm, outside the model positive).
+    pub at: [f64; 3],
+    pub off: f64,
+    /// A cylinder's or sphere's radius (mm): the best shape's, and the model's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_radius: Option<f64>,
+    /// A cone's half angle (degrees): the best shape's, and the model's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half_angle: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_half_angle: Option<f64>,
+    /// The angle (degrees) between the best shape's axis, or a plane's normal, and the model's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt: Option<f64>,
+    /// The scan wholly on the face: its area (mm²), how many independent readings that is, its
+    /// root-mean-square distance from the best shape (mm: the part's form and the scan's noise),
+    /// the noise alone (mm: what neighbouring points differ by), and how far the least settled
+    /// freedom of the best shape may be off (mm of the surface's movement, one standard
+    /// deviation).
+    #[serde(default)]
+    pub scan_area: f64,
+    #[serde(default)]
+    pub readings: f64,
+    #[serde(default)]
+    pub rms: f64,
+    #[serde(default)]
+    pub noise: f64,
+    #[serde(default)]
+    pub unsure: f64,
+}
+
+/// The model's weak faces of one kind.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScanFormWeakKind {
+    /// plane | cylinder | cone | sphere | torus.
+    pub kind: String,
+    /// How many faces, and how many of them for too few readings (the rest: a freedom of the
+    /// shape too unsure).
+    pub faces: usize,
+    pub few: usize,
+    /// The share of the scan beyond the tolerance on them.
+    pub share: f64,
+    /// The median unsureness (mm) of those with readings enough.
+    pub unsure: f64,
+}
+
+/// A patch of the scan raised above or sunk below a model face that otherwise fits.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScanFormDetail {
+    /// The face's index in the model.
+    pub face: u32,
+    /// The scan's area in the patch (mm²).
+    pub area: f64,
+    /// Its top (the bottom of a sunk one), and how far that is from the face's best shape (mm,
+    /// outside positive).
+    pub at: [f64; 3],
+    pub height: f64,
+}
+
 /// What `scan.deviation` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ScanDeviationResult {
@@ -713,11 +908,16 @@ pub struct ScanDeviationResult {
     /// scan within the tolerance of it (`model_within`), the share with any scan within reach
     /// (`model_covered`), the largest distance where there is (`model_max`, mm) and the place on
     /// the model farthest from the scan (`model_farthest_at`). Material the scan does not have (a
-    /// hole filled in, a boss made up) shows only here.
+    /// hole filled in, a boss made up) shows only here. `model_unchecked` is the share of the
+    /// model's surface past the scan's open rim (a hole in the scan, a side the scanner did not
+    /// see): the scan cannot say whether it is right, so `model_within` is a share of the rest;
+    /// absent when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_within: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_covered: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_unchecked: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_max: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -732,12 +932,21 @@ pub struct ScanDeviationResult {
     pub far_off: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_far_off: Option<f64>,
-    /// Whether the fit passes, both ways: at least 95 % of all the scan's points are within the
-    /// tolerance of the model (`within_all`) and at least 95 % of the model's surface has the
-    /// scan within the tolerance of it (`model_within`), and no more than 0.1 % of either is far
-    /// off (`far_off`, `model_far_off`).
+    /// Whether the fit passes, both ways: at least `needs` of all the scan's points are within the
+    /// tolerance of the model (`within_all`) and at least `needs` of the model's surface the scan
+    /// can check has the scan within the tolerance of it (`model_within`), no more than 0.1 % of
+    /// either is far off (`far_off`, `model_far_off`) and no region a feature wide lies beyond the
+    /// tolerance. The fit alone: `scan.verdict` also reads the plan's regions and the timeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passes: Option<bool>,
+    /// The share that must be within the tolerance, each way, to pass: the plan's target for the
+    /// scan (`scan.plan`), 0.90 with no plan. The same share `scan.verdict` asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<f64>,
+    /// Where the tolerance comes from: given (to this call) | kept (set for the scan) |
+    /// from_noise (three times the scan's noise) | default (0.1 mm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance_source: Option<String>,
     /// Why it does not pass, in words; absent when it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why_not: Option<String>,
@@ -784,6 +993,10 @@ pub struct ScanDeviationResult {
     /// off to be measured are still asked whether they are in its material.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clearance: Option<ScanDeviationClearance>,
+    /// Set when some of the model's faces could not be meshed within a quarter of the tolerance
+    /// (a face folded or wavy enough to stop the mesher at its cap of points).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_mesh_off: Option<ScanDeviationMeshOff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regions_found: Option<usize>,
     /// The colour steps on each side of within, 0 for a smooth scale.
@@ -795,6 +1008,9 @@ pub struct ScanDeviationResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
     pub region: Option<serde_json::Value>,
+    /// With `form`: why the scan is off the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<ScanForm>,
     /// The labelled places, each with its distance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pins: Vec<ScanDeviationPin>,
@@ -913,6 +1129,8 @@ pub struct ScanFitSurfaceResult {
     #[schemars(with = "FeatureResult")]
     pub feature: Value,
     /// With `trim`: the Trim that cut it to the area's outline, as `surface.trim` replies.
+    /// With `trim_in_uv`: how it was trimmed in its own (u, v), `{route: "uv", smooth, corners,
+    /// holes, holes_filled, loops_cut, largest_cut_mm, gap_mm, area_mm2}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trimmed: Option<Value>,
     /// With `trim`: the outline it was trimmed along (absent when it is kept untrimmed). Any but
@@ -2363,6 +2581,22 @@ pub struct ScanSectionParams {
     /// level (to cut clear of a handle, a spoke or a keyway). Default: 0.
     #[serde(default)]
     pub angle: Option<f64>,
+    /// With `axis`, a spoked wheel's half profile spliced: angles in degrees, as `angle`, of
+    /// planes through the axis that pass between the spokes. The hub and the web are drawn from
+    /// the cut at `angle` (through a spoke), the barrel from the cuts at these angles (where half
+    /// of them or more have it), joined at the barrel's inner skin: one closed outline. Refused
+    /// when no cut between the spokes shows a barrel apart from the hub.
+    #[serde(default)]
+    pub between: Option<Vec<f64>>,
+    /// With `between`, one part of the spliced half profile: `whole` (default); `hub`, the cut at
+    /// `angle` no farther from the axis than `within`, its outer end square across; `barrel`, the
+    /// barrel alone as the cuts between the spokes have it. A wheel whose spokes are lofted is
+    /// turned as its hub and its barrel apart.
+    #[serde(default)]
+    pub part: Option<String>,
+    /// With `part: hub`: how far from the axis the hub is kept, in mm.
+    #[serde(default)]
+    pub within: Option<f64>,
     /// Which loops of the cut are drawn: `all` (default); `main`, the largest closed loop and
     /// the loops right inside it (its holes), so what is seen through a hole (an impeller in a
     /// pump's opening) and loops apart from it (bosses elsewhere) are left out; or points
@@ -2417,6 +2651,11 @@ pub struct ScanSectionResult {
     /// With `loops`: how many loops of the cut were left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_out: Option<usize>,
+    /// A turned part's half profile: what fitting each outline again to the whole part folded
+    /// about the axis did (how many of the points beside it it holds, and held before), or
+    /// `as cut` with why the outline stands as the cut gave it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refit: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

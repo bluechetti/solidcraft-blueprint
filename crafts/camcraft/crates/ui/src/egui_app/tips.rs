@@ -2,44 +2,12 @@
 //! Provenance: our own UI over the shared MCP tips and per-user prefs.
 
 use camcraft_app::mcp::tips::{self, Tip};
-use egui::{Button, Rect, RichText, Ui};
+use egui::Ui;
 
-use super::{browser_open, layout, theme::Tokens};
+use super::{browser_open, layout};
 use crate::state::State;
 
-/// The top-band Help door. Popup state belongs to egui, not the document.
-pub(super) fn help_button(
-    ui: &mut Ui,
-    state: &mut State,
-    pal: &Tokens,
-    band: Rect,
-    right: f32,
-) -> f32 {
-    let text = RichText::new("Help").size(pal.font_label).color(pal.text);
-    let width = ui
-        .painter()
-        .layout_no_wrap(
-            "Help".into(),
-            egui::FontId::proportional(pal.font_label),
-            pal.text,
-        )
-        .size()
-        .x
-        + 2.0 * pal.button_padding_x
-        + 8.0;
-    let rect = Rect::from_min_max(
-        egui::pos2(right - width, band.top() + 2.0),
-        egui::pos2(right, band.bottom() - 2.0),
-    );
-    let response = ui.put(rect, Button::new(text));
-    egui::Popup::menu(&response).show(|ui| {
-        if layout::button(ui, "Tips").clicked() {
-            state.tips_open = true;
-            ui.close();
-        }
-    });
-    rect.left()
-}
+// #5232: the Help door is the application bar's Help menu (panes/app_bar.rs).
 
 fn entry(ui: &mut Ui, state: &State, tip: &Tip) {
     let os = if ui.ctx().os().is_mac() {
@@ -75,34 +43,61 @@ fn entry(ui: &mut Ui, state: &State, tip: &Tip) {
 
 /// A user-requested, closable window; never a modal or an automatic popup.
 pub(super) fn window(ctx: &egui::Context, state: &mut State) {
+    shortcuts_window(ctx, state);
     if !state.tips_open {
         return;
     }
     let _span = crate::frame_cost::span("ui/tips");
-    let mut open = state.tips_open;
-    super::window_chrome::window(ctx, "Tips")
-        .open(&mut open)
-        .default_width(500.0)
-        .vscroll(true)
-        .show(ctx, |ui| {
-            match tips::all() {
-                Ok(tips) => {
-                    for tip in tips {
-                        ui.push_id(&tip.id, |ui| entry(ui, state, tip));
-                        ui.separator();
-                    }
-                }
-                Err(why) => {
-                    layout::list_row(ui, why);
+    // #5958: the kit's window; its body scrolls, its title row closes it.
+    let closed = super::kit_window::closable(ctx, egui::Id::unique("help-tips"), ("help", "Tips"), 500.0, |ui| {
+        match tips::all() {
+            Ok(tips) => {
+                for tip in tips {
+                    ui.push_id(&tip.id, |ui| entry(ui, state, tip));
+                    ui.separator();
                 }
             }
-            layout::list_row(
-                ui,
-                "This preference hides only the start-screen tip. Help > Tips stays available.",
-            );
-            preference(ui, state);
-        });
-    state.tips_open = open;
+            Err(why) => {
+                layout::list_row(ui, why);
+            }
+        }
+        layout::list_row(
+            ui,
+            "This preference hides only the start-screen tip. Help > Tips stays available.",
+        );
+        preference(ui, state);
+    });
+    if closed {
+        state.tips_open = false;
+    }
+}
+
+fn shortcuts_window(ctx: &egui::Context, state: &mut State) {
+    if !state.shortcuts_open {
+        return;
+    }
+    let closed = super::kit_window::closable(
+        ctx,
+        egui::Id::unique("help-shortcuts"),
+        ("help", "Keyboard shortcuts"),
+        380.0,
+        |ui| {
+            for row in super::panes::TABLE {
+                if let Some(key) = row.key {
+                    let name = row.menu_label.unwrap_or(row.label);
+                    ui.horizontal(|ui| {
+                        ui.label(name);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(key.hint());
+                        });
+                    });
+                }
+            }
+        },
+    );
+    if closed {
+        state.shortcuts_open = false;
+    }
 }
 
 fn preference(ui: &mut Ui, state: &mut State) {
@@ -113,34 +108,48 @@ fn preference(ui: &mut Ui, state: &mut State) {
     }
 }
 
-/// Inline after the start page's normal actions, never over the workspace.
-pub(super) fn start_tip(ui: &mut Ui, state: &mut State) {
+/// The tip of the day for the start page's hint line (#5961): the kit's
+/// page has no slot for a card, so the tip is one line of text. The
+/// opt-out and the guide link stay in Help > Tips. The line is built once
+/// for each day and platform and read from the context's cache on each
+/// other frame (the frame-cost rule); a tips file that is not read gives
+/// the short hint "Tips unavailable" and one log line, never the reason.
+pub(super) fn start_tip_text(state: &State, ctx: &egui::Context) -> Option<std::sync::Arc<str>> {
     if !state.show_start_tip
         || state.gen_jobs.busy()
         || state.import_in_progress()
         || state.ai_chat.is_running()
         || crate::play_precalc::holds_playhead(state)
     {
-        return;
+        return None;
     }
     let _span = crate::frame_cost::span("ui/start-tip");
-    ui.separator();
-    ui.heading("Tip of the day");
-    match tips::all() {
-        Ok(tips) if !tips.is_empty() => {
-            // One stable selection per UTC day, without random state.
-            #[cfg(not(target_arch = "wasm32"))]
-            let day = camcraft_app::update_check::current_unix_secs().unwrap_or(0) / 86_400;
-            // Browser builds have no system clock syscall; keep the first tip.
-            #[cfg(target_arch = "wasm32")]
-            let day = 0;
-            let index = (day % tips.len() as u64) as usize;
-            entry(ui, state, &tips[index]);
-        }
-        Ok(_) => {}
-        Err(why) => {
-            layout::list_row(ui, why);
-        }
+    let mac = ctx.os().is_mac();
+    // One stable selection per UTC day, without random state.
+    #[cfg(not(target_arch = "wasm32"))]
+    let day = camcraft_app::update_check::current_unix_secs().unwrap_or(0) / 86_400;
+    // Browser builds have no system clock syscall; keep the first tip.
+    #[cfg(target_arch = "wasm32")]
+    let day = 0;
+    let id = egui::Id::NULL.with("start-tip-text");
+    type Cached = (u64, bool, Option<std::sync::Arc<str>>);
+    if let Some((d, m, text)) = ctx.data(|data| data.get_temp::<Cached>(id))
+        && d == day
+        && m == mac
+    {
+        return text;
     }
-    preference(ui, state);
+    let text: Option<std::sync::Arc<str>> = match tips::all() {
+        Ok([]) => None,
+        Ok(all) => {
+            let tip = all[(day % all.len() as u64) as usize].for_os(if mac { "macos" } else { "linux" });
+            Some(format!("Tip of the day: {}. {}", tip.title, tip.text).into())
+        }
+        Err(why) => {
+            diag_warn!("{why}");
+            Some("Tips unavailable".into())
+        }
+    };
+    ctx.data_mut(|data| data.insert_temp::<Cached>(id, (day, mac, text.clone())));
+    text
 }

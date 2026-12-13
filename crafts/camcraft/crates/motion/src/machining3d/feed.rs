@@ -161,6 +161,7 @@ pub fn optimize_feed(
         probes: path.probes.clone(),
         breaks: path.breaks.clone(),
         plasma: path.plasma.clone(),
+        skipped: path.skipped,
     };
     if !out.all_finite() {
         return Err(GenError::Invalid("feed modulation broke the finite horizon".into()));
@@ -228,12 +229,14 @@ pub(super) fn refuse_posed(moves: &[Move]) -> Result<(), GenError> {
     }
 }
 
-/// Lower `dex` by every move of `moves` with the upright flat tool of
-/// radius `r`, after [`refuse_posed`] - the only way motion subtracts.
-pub(super) fn subtract_upright(dex: &mut Stock, moves: &[Move], r: f64) -> Result<(), GenError> {
+/// Lower `dex` by every move of `moves` with the upright tool of radius
+/// `r` and corner radius `c` (0 is a flat end), after [`refuse_posed`].
+/// #4967: `c` is the tip that the level fit reads, so a ball never takes
+/// the material that only a flat end reaches.
+pub(super) fn subtract_upright(dex: &mut Stock, moves: &[Move], r: f64, c: f64) -> Result<(), GenError> {
     refuse_posed(moves)?;
     for m in moves {
-        dex.subtract_flat(m, r, CHORD_TOL)?;
+        dex.subtract_tip(m, r, c, CHORD_TOL)?;
     }
     Ok(())
 }

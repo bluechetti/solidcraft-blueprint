@@ -1,171 +1,113 @@
-//! Saved panel setups (#2339): the dock's whole arrangement as one JSON
-//! value - which panels are open, where each is attached (a split side or
-//! a floating window with its rect), and how (its leaf's size, its tab
-//! order, its active tab and its collapsed state). The data is the dock's
-//! own serde form, so nothing the user can arrange by hand is lost; this
-//! module adds the file format's version tag (in `app::prefs`), the
-//! validation on the way in, and the start-of-run load.
+//! Saved panel setups (#2339) on the panel engine (#5229): the whole
+//! arrangement as one JSON value - the engine's own versioned, bounded
+//! `LayoutEnvelope` (which panels are open, in which card, column or
+//! float, at which size, which tab is active and which card is folded)
+//! under our own mark. A folded side card is saved open-but-collapsed at
+//! its open width, so a load unfolds it to the width it had (#4483).
 //!
-//! A corrupt or older saved arrangement never reaches the dock: it is
-//! refused by name on the status line and the default three-pane layout
-//! stands. #4483: a setup also keeps which panes are folded (the leaf's
-//! collapsed flag) and, for a folded side pane, its open share; a setup
-//! that an older build saved loads with every pane unfolded.
-//! #5228: behind the workspace seam; `Workspace::save` and `load` call it.
-//! Provenance: our own code, specced from the egui_dock 0.21 docs and
-//! vendored sources; no HSMWorks material involved.
+//! A setup that an older build saved (egui_dock's form) loads through the
+//! one-way converter (`convert`); the saved file itself is never rewritten
+//! by a load - it stays readable by the older build. A setup that neither
+//! reads nor converts is refused by name on the status line and the
+//! default layout stands; so is one that names a panel this build lacks.
+//! Provenance: our own code, specced from the panel-layout crate's public
+//! persistence API; no HSMWorks material involved.
 
-use egui_dock::{DockState, SurfaceIndex};
+use serde_json::Value;
+use solidcraft_panel_layout::{Layout, LayoutEnvelope, decode, encode};
 
 use crate::state::{PanelSetupAsk, State};
 
-use super::dock::build_dock;
-use super::fold;
-use crate::egui_app::shell::Tab;
+use super::engine::{self, Engine};
+use super::{convert, fold, places, Workspace};
 
-/// The arrangement inside this frame's dock, as the file keeps it, with
-/// the open share of each folded side pane (#4483) and the mark that this
-/// setup carries fold state. A node that has never been laid out carries
-/// an infinite rect (and a fresh split an infinite fraction); JSON spells
-/// either one `null`, which cannot be read back. They are saved as a
-/// placeholder instead - the dock computes the real rect on the next
-/// frame - so a save of a fresh float or a split always reads back.
-pub(super) fn encode_folded(dock: &DockState<Tab>, folds: &[(Tab, f32, f32)]) -> Result<serde_json::Value, String> {
-    let mut copy = dock.clone();
-    fold::write_open_shares(&mut copy, folds);
-    for (_, node) in copy.iter_all_nodes_mut() {
-        match node {
-            egui_dock::Node::Leaf(leaf) => {
-                leaf.rect = known(leaf.rect);
-                leaf.viewport = known(leaf.viewport);
+/// The key that marks a setup in this build's form, with its version.
+pub(super) const LAYOUT_MARK: &str = "camcraft_layout";
+const LAYOUT_VERSION: u64 = 2;
+const ENVELOPE: &str = "envelope";
+
+/// The arrangement as the file keeps it, folded cards included.
+pub(super) fn encode_setup(ws: &Workspace) -> Result<Value, String> {
+    let layout = ws.layout().ok_or("no panel engine")?;
+    let layout = fold::saved_copy(layout, &ws.folds)?;
+    let registry = engine::registry().map_err(|e| engine::err(&e))?;
+    let bytes = encode(&LayoutEnvelope::new(layout), &registry).map_err(|e| format!("the panel arrangement is not writable ({})", engine::err(&e)))?;
+    let envelope: Value = serde_json::from_slice(&bytes).map_err(|e| format!("the panel arrangement is not writable ({e})"))?;
+    let mut map = serde_json::Map::new();
+    map.insert(LAYOUT_MARK.to_owned(), Value::from(LAYOUT_VERSION));
+    map.insert(ENVELOPE.to_owned(), envelope);
+    Ok(Value::Object(map))
+}
+
+/// Read a saved arrangement back: this build's form, or an older build's
+/// through the converter. A shape neither knows is refused by name.
+pub(super) fn decode_setup(value: &Value) -> Result<Layout, String> {
+    match value.get(LAYOUT_MARK) {
+        Some(v) if v.as_u64() == Some(LAYOUT_VERSION) => {
+            let envelope = value.get(ENVELOPE).ok_or("a panel arrangement without its layout")?;
+            let bytes = serde_json::to_vec(envelope).map_err(|e| format!("not a panel arrangement ({e})"))?;
+            let registry = engine::registry().map_err(|e| engine::err(&e))?;
+            let fallback = places::default_layout()?;
+            let outcome = decode(&bytes, &registry, &fallback).map_err(|e| format!("not a panel arrangement ({})", engine::err(&e)))?;
+            if let Some(notice) = outcome.notice {
+                return Err(format!("not a panel arrangement ({})", engine::err(&notice)));
             }
-            egui_dock::Node::Vertical(split) | egui_dock::Node::Horizontal(split) => {
-                split.rect = known(split.rect);
-                if !split.fraction.is_finite() {
-                    split.fraction = 0.5;
-                }
-            }
-            egui_dock::Node::Empty => {}
+            known_panels(&outcome.envelope)?;
+            let layout = outcome.envelope.layout;
+            // The engine validates the whole placement once more.
+            Engine::new(layout.clone())?;
+            Ok(layout)
         }
-    }
-    let mut value = serde_json::to_value(&copy)
-        .map_err(|e| format!("the panel arrangement is not writable ({e})"))?;
-    match value.as_object_mut() {
-        Some(map) => {
-            map.insert(fold::FOLD_MARK.to_owned(), serde_json::Value::from(1));
-        }
-        None => return Err(String::from("the panel arrangement is not a JSON object")),
-    }
-    Ok(value)
-}
-
-/// A rect JSON can read back: an unlaid-out dock's infinite one becomes a
-/// placeholder size.
-fn known(rect: egui::Rect) -> egui::Rect {
-    let finite = rect.min.x.is_finite()
-        && rect.min.y.is_finite()
-        && rect.max.x.is_finite()
-        && rect.max.y.is_finite();
-    if finite {
-        rect
-    } else {
-        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 240.0))
+        Some(v) => Err(format!("a panel arrangement of another build (version {v})")),
+        None if value.get("surfaces").is_some() => convert::convert(value),
+        None => Err(String::from("not a panel arrangement")),
     }
 }
 
-/// Read a saved arrangement back. A shape this build does not know, or a
-/// dock that breaks the permanence law, is refused by name.
-pub(super) fn decode(value: &serde_json::Value) -> Result<DockState<Tab>, String> {
-    let mut value = value.clone();
-    let folds_kept = value
-        .as_object_mut()
-        .is_some_and(|map| map.remove(fold::FOLD_MARK).is_some());
-    let mut dock: DockState<Tab> = serde_json::from_value(value)
-        .map_err(|e| format!("not a panel arrangement ({e})"))?;
-    // #4483: before folds, the dock's arrow set a flag that did nothing to
-    // a side pane. An older setup therefore loads with every pane open.
-    if !folds_kept {
-        fold::unfold_all(&mut dock);
+/// Refuse by name a setup that names a panel this build does not have: a
+/// kind the engine set aside (it would drop the card without a word), or
+/// an instance id that is not the one of its kind (its card would show no
+/// page). Pre-review of #5484, should-fix 1.
+fn known_panels(envelope: &LayoutEnvelope) -> Result<(), String> {
+    if let Some(q) = envelope.quarantine.first() {
+        return Err(format!("unknown panel '{}' (instance '{}')", q.kind.0, q.instance.0));
     }
-    // #3892: the old "Tool library" tab is a window now. A setup saved
-    // with it still loads; the tab goes. `remove_tab` also removes a
-    // float that it leaves empty (`retain_tabs` keeps the empty float).
-    // Bounded: each pass removes one tab or stops.
-    for _ in 0..dock.iter_all_tabs().count() {
-        let Some(path) = dock.find_tab(&Tab::Tools) else { break };
-        if dock.remove_tab(path).is_none() {
-            break;
-        }
+    match envelope.layout.instances.iter().find(|p| !engine::is_known(&p.id.0, &p.kind.0)) {
+        Some(p) => Err(format!("unknown panel instance '{}' of '{}'", p.id.0, p.kind.0)),
+        None => Ok(()),
     }
-    validate(&dock)?;
-    Ok(dock)
 }
 
-/// The permanence law holds after a load too: exactly one viewport, docked
-/// in the main area, and a main area that a reopened panel can split
-/// against (egui_dock's `split` asserts on a rootless surface).
-fn validate(dock: &DockState<Tab>) -> Result<(), String> {
-    let mut viewports = 0_usize;
-    for (path, tab) in dock.iter_all_tabs() {
-        if matches!(tab, Tab::Viewport) {
-            viewports += 1;
-            if path.surface != SurfaceIndex::main() {
-                return Err(String::from("the viewport was saved in a floating window"));
-            }
-        }
-    }
-    if viewports != 1 {
-        return Err(format!(
-            "the arrangement has {viewports} viewports instead of one"
-        ));
-    }
-    let rooted = dock
-        .get_surface(SurfaceIndex::main())
-        .and_then(egui_dock::Surface::node_tree)
-        .and_then(egui_dock::Tree::root_node)
-        .is_some_and(|n| n.is_leaf() || n.is_parent());
-    if !rooted {
-        return Err(String::from("the main area is empty"));
-    }
-    Ok(())
-}
-
-/// The dock the window starts with: the last setup the user saved or
-/// loaded, when auto-load is on and it decodes; otherwise the default
-/// three-pane layout, with the refusal on the status line.
-pub(super) fn start_dock(state: &mut State) -> DockState<Tab> {
-    let default = build_dock();
+/// The layout the window starts with: the last setup the user saved or
+/// loaded, when auto-load is on and it reads back; otherwise the default,
+/// with the refusal on the status line.
+pub(super) fn start_layout(state: &mut State) -> Option<Layout> {
     if !state.panel_setups.auto_load {
-        return default;
+        return None;
     }
-    let Some(name) = state.panel_setups.last.clone() else {
-        return default;
-    };
-    let Some(saved) = state.panel_setups.find(&name).map(|s| s.dock.clone()) else {
-        return default;
-    };
-    match decode(&saved) {
-        Ok(dock) => dock,
+    let name = state.panel_setups.last.clone()?;
+    let saved = state.panel_setups.find(&name).map(|s| s.dock.clone())?;
+    match decode_setup(&saved) {
+        Ok(layout) => Some(layout),
         Err(why) => {
-            let line =
-                format!("panel setup '{name}' not restored: {why} - the default layout is in use");
+            let line = format!("panel setup '{name}' not restored: {why} - the default layout is in use");
             diag_warn!("{line}");
-            state.status = line;
-            default
+            *state.status = line;
+            None
         }
     }
 }
 
-/// Carry out one ask from the Panel setups window (#2339). The dock
+/// Carry out one ask from the Panel setups window (#2339). The layout
 /// belongs to the shell, so the window only files the ask and this reads
 /// it, writes it, or swaps it. A load that fails puts the default layout
 /// back and says why - the saved file stays untouched.
-pub(super) fn apply_ask(state: &mut State, dock: &mut DockState<Tab>, ask: PanelSetupAsk) {
+pub(super) fn apply_ask(state: &mut State, ws: &mut Workspace, ask: PanelSetupAsk) {
     match ask {
         PanelSetupAsk::Save(raw) => {
-            state.status = match camcraft_app::prefs::setup_name(&raw) {
+            *state.status = match camcraft_app::prefs::setup_name(&raw) {
                 Err(why) => format!("panel setup not saved: {why}"),
-                Ok(name) => match encode_folded(dock, &state.pane_folds) {
+                Ok(name) => match encode_setup(ws) {
                     Err(why) => format!("panel setup not saved: {why}"),
                     Ok(json) => match state.save_panel_setup(name, json) {
                         Ok(()) => format!("panel setup '{name}' saved"),
@@ -176,33 +118,25 @@ pub(super) fn apply_ask(state: &mut State, dock: &mut DockState<Tab>, ask: Panel
         }
         PanelSetupAsk::Load(name) => {
             let saved = state.panel_setups.find(&name).map(|s| s.dock.clone());
-            state.status = match saved {
-                Some(json) => match decode(&json) {
-                    Ok(loaded) => {
-                        *dock = loaded;
-                        // The fold law reads each folded pane's open
-                        // share from the loaded dock on the next frame.
-                        state.pane_folds.clear();
+            *state.status = match saved {
+                Some(json) => match decode_setup(&json).and_then(|layout| ws.replace(layout)) {
+                    Ok(()) => {
                         state.remember_setup(&name);
                         format!("panel setup '{name}' loaded")
                     }
                     Err(why) => {
-                        *dock = build_dock();
-                        state.pane_folds.clear();
-                        format!(
-                            "panel setup '{name}' not loaded: {why} - the default layout is in use"
-                        )
+                        ws.reset();
+                        format!("panel setup '{name}' not loaded: {why} - the default layout is in use")
                     }
                 },
                 None => {
-                    *dock = build_dock();
-                    state.pane_folds.clear();
+                    ws.reset();
                     format!("panel setup '{name}' is not saved - the default layout is in use")
                 }
             };
         }
         PanelSetupAsk::Delete(name) => {
-            state.status = if state.delete_panel_setup(&name) {
+            *state.status = if state.delete_panel_setup(&name) {
                 format!("panel setup '{name}' deleted")
             } else {
                 format!("panel setup '{name}' is not saved")
@@ -210,3 +144,7 @@ pub(super) fn apply_ask(state: &mut State, dock: &mut DockState<Tab>, ask: Panel
         }
     }
 }
+
+#[cfg(test)]
+#[path = "setups_tests.rs"]
+mod tests;

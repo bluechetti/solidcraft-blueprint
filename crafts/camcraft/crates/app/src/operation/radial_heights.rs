@@ -133,7 +133,19 @@ pub fn radial_context(
     src: &super::types::SrcRef,
     params: &OpParams,
 ) -> Result<RadialContext, String> {
-    radial_context_about(world, setup, src, crate::rotary_stated::op_stated(params))
+    // The scoped law rides with the kind (#2772): Rotary Flow's axis
+    // reads through the conflict detector, every other rotary kind
+    // through the whole-model revolution gate - the same split the
+    // generator and the verify resolver run. (Rotary Flow states no
+    // radial field today, so this arm is the seam's named half: the
+    // day the kind gains a radial field, it reads through it.)
+    radial_context_about_scoped(
+        world,
+        setup,
+        src,
+        crate::rotary_stated::op_stated(params),
+        matches!(params, OpParams::RotaryFlow { .. } | OpParams::RotaryGuided { .. }),
+    )
 }
 
 /// [`radial_context`] from the op's own statement alone - what the
@@ -146,9 +158,32 @@ pub fn radial_context_about(
     src: &super::types::SrcRef,
     stated: Option<[f64; 3]>,
 ) -> Result<RadialContext, String> {
+    radial_context_about_scoped(world, setup, src, stated, false)
+}
+
+/// [`radial_context_about`] with the scoped stated-axis law of #2772
+/// (`axis_stated::judged_any_scoped`): Rotary Flow's band contact is
+/// the radial ball drop proved against every facet, so a freeform with
+/// a stated axis resolves here and a miter end or a D-flat is set
+/// aside the way the lathe fit learned. Every other rotary kind keeps
+/// the whole-model revolution gate.
+pub fn radial_context_about_scoped(
+    world: &World,
+    setup: Option<&str>,
+    src: &super::types::SrcRef,
+    stated: Option<[f64; 3]>,
+    flow: bool,
+) -> Result<RadialContext, String> {
     let part = super::material::source_facets(world, setup, src)?;
     let ax = match crate::rotary_stated::axis_lines_of(world, setup, stated) {
-        Some(Ok(lines)) => crate::multiaxis::axis_stated::judged_any(&part, &lines).map_err(|e| e.to_string())?,
+        Some(Ok(lines)) => {
+            if flow {
+                crate::multiaxis::axis_stated::judged_any_scoped(&part, &lines)
+            } else {
+                crate::multiaxis::axis_stated::judged_any(&part, &lines)
+            }
+            .map_err(|e| e.to_string())?
+        }
         Some(Err(e)) => return Err(e.to_string()),
         None => axis::fit(&part).map_err(|e| e.to_string())?,
     };

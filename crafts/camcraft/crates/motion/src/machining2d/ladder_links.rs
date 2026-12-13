@@ -28,6 +28,8 @@ pub(super) struct LevelWalk<'a> {
     pub prev_z: f64,
     /// The material's top at this level (M11.3 B's plunge height).
     pub mat_top: f64,
+    /// Material top of the level being left when lifting out of a cut (#4719).
+    pub lift_mat_top: f64,
     /// Previous level's cutter-center region when per-level keep-outs vary
     /// with height (#2055); `None` shares `cert`.
     pub prev_center: Option<&'a Region>,
@@ -68,7 +70,7 @@ pub(super) fn descend(
     let leg = Point2::new(cur.x, cur.y);
     match cert {
         Some(cen) => {
-            let l = Lvl { cen, passes: lv.passes, pass: lv.pass, walk: lv.walk, mat_top: lv.mat_top };
+            let l = Lvl { cen, passes: lv.passes, pass: lv.pass, walk: lv.walk, mat_top: lv.mat_top, lift_mat_top: lv.lift_mat_top };
             let d = plan(arm, zig, &l, leg, lv.z, lv.prev_z, m);
             push(b, &d, &l, lv.z, tz, m)
         }
@@ -76,7 +78,12 @@ pub(super) fn descend(
             let Some(e) = lv.pass.first() else {
                 return Vec::new();
             };
-            if !m.links.approach.center_cutting {
+            if super::predrilled::only(m) {
+                // #1449: nothing certified, so no hole can be proved to
+                // serve this start - "pre-drilled only" refuses it.
+                b.note_once(&super::predrilled::only_restart(*e, lv.z));
+            }
+            if !m.links.approach.center_cutting && m.over_stock(*e) {
                 // Nothing certified, so no helix or ramp can stand in: a
                 // tool that may not plunge into solid refuses the op.
                 b.note_once(&format!(
@@ -84,6 +91,9 @@ pub(super) fn descend(
                     e.x, e.y
                 ));
             }
+            // #5784: a centre-cutting tool's dive here stands in for the
+            // selected helix, ramp or arc: named and warned, not a note only.
+            super::entry_warn::no_room_dive(b, m, arm, *e, lv.z, lv.mat_top);
             b.push(MoveKind::Rapid, Point3::new(e.x, e.y, tz), None);
             feed_down(b, *e, lv.z, lv.mat_top, m, m.links.approach.plunge(m.plunge_feed));
             Vec::new()
@@ -103,7 +113,9 @@ pub(super) fn level_link(
 ) {
     let cur = b.at();
     let at = Point2::new(cur.x, cur.y);
-    let lift = |b: &mut PathBuilder, to: f64| b.push(MoveKind::Rapid, Point3::new(at.x, at.y, to), None);
+    let lift = |b: &mut PathBuilder, to: f64| {
+        crate::fed_retract::lift_approach(b, to, lv.lift_mat_top, m.hop_z, &m.links.approach);
+    };
     let dove = match (m.links.level, cert) {
         (Link::Clearance, _) => {
             lift(b, m.clearance_z);
@@ -118,7 +130,7 @@ pub(super) fn level_link(
             // at that plane by a feed proved like every planar link -
             // inside the certified area (one region at every plane),
             // crossing none of that level's cuts, within the limit.
-            let l = Lvl { cen, passes: lv.passes, pass: lv.pass, walk: lv.walk, mat_top: lv.mat_top };
+            let l = Lvl { cen, passes: lv.passes, pass: lv.pass, walk: lv.walk, mat_top: lv.mat_top, lift_mat_top: lv.lift_mat_top };
             let d = plan(arm, zig, &l, at, lv.z, lv.prev_z, m);
             let s = start(&d, &l, at, m);
             match link_proof(cen, &[lv.passes, &st.level], at, s, &m.links)
@@ -162,6 +174,9 @@ pub(super) fn pass_link(b: &mut PathBuilder, lv: &LevelWalk, m: &Motion, cert: O
     // link: a lift needs a named reason (`ring_links`). #3824: the link
     // tries the edge of the area too, before it lifts.
     let proof = match (&m.ring_links, m.links.pass) {
+        (Some(rl), _) if rl.circular.is_some() => {
+            Some(super::circular::circular_flat::ring_link(b, rl, m, cert, passes, &st.level, e, z))
+        }
         (Some(rl), _) => Some(super::ring_links::link(b, rl, m, cert, &[passes, &st.level], e, z)),
         (None, Link::KeepDown) => Some(
             cert.map_or(Err(NOT_PROVED), |c| link_proof(c, &[passes, &st.level], at, e, &m.links))
@@ -193,7 +208,7 @@ pub(super) fn pass_link(b: &mut PathBuilder, lv: &LevelWalk, m: &Motion, cert: O
     };
     // The climb-and-dive every planar ladder has posted between passes:
     // the floor its neighbours already cleared, crossed in air.
-    b.push(MoveKind::Rapid, Point3::new(at.x, at.y, plane), None);
+    crate::fed_retract::lift_approach(b, plane, lv.lift_mat_top, m.hop_z, &m.links.approach);
     // M11.3 (the centre-cutting law between passes): a tool that may not
     // plunge into solid enters a pass start its neighbours have not
     // cleared like a level - the helix onto it, else the ramp along the
@@ -202,13 +217,23 @@ pub(super) fn pass_link(b: &mut PathBuilder, lv: &LevelWalk, m: &Motion, cert: O
     // arc entry enters a solid pass start (a second piece of the area, a
     // ring its neighbours have not cleared) by that entry too; where it
     // cannot, the stand-in is named with the site, the level and why.
+    // #1449: under "pre-drilled only" no descent into material is a
+    // plunge, helix or ramp of the pass link - the operation is refused by
+    // name (`approach::refusal` reads the note), and nothing is posted here.
+    // The proof is the full cutter disc, not the core law: a column whose
+    // core is cleared can still have its rim over stock (#5477 review).
+    if super::predrilled::only(m) && plunge_law::disc_into_solid(b, e, z, mat_top, m.tool_r()) {
+        b.note_once(&super::predrilled::only_restart(e, z));
+        return;
+    }
     let cc = m.links.approach.center_cutting;
     let asked = !cc || (m.solid_restart && m.entry != Entry3D::Plunge);
+    let in_stock = m.over_stock(e) && plunge_law::into_solid(b, e, z, mat_top, m.tool_r());
     if asked
-        && plunge_law::into_solid(b, e, z, mat_top, m.tool_r())
+        && in_stock
         && let Some(cen) = cert
     {
-        let l = Lvl { cen, passes, pass: lv.pass, walk: lv.walk, mat_top };
+        let l = Lvl { cen, passes, pass: lv.pass, walk: lv.walk, mat_top, lift_mat_top: lv.lift_mat_top };
         let from = (mat_top + m.links.approach.plunge_height).min(plane);
         let d = if cc { entry_restart(b, &l, at, z, from, plane, m) } else { restart(b, &l, at, z, from, plane, m) };
         st.level.extend(push(b, &d, &l, z, plane, m));
@@ -216,7 +241,7 @@ pub(super) fn pass_link(b: &mut PathBuilder, lv: &LevelWalk, m: &Motion, cert: O
     }
     // #3884: a start-side pass start in material that the feed below
     // plunges into is named, never silent.
-    if cc && m.solid_restart && m.cleared_links && plunge_law::into_solid(b, e, z, mat_top, m.tool_r()) {
+    if cc && m.solid_restart && m.cleared_links && in_stock {
         super::entry_warn::plunge_into_stock(b, m, e, z);
     }
     // #1665: a pass that starts where the last one ended (the bore's ring
@@ -232,12 +257,32 @@ pub(super) fn pass_link(b: &mut PathBuilder, lv: &LevelWalk, m: &Motion, cert: O
     }
     // Flat Circular uses both the arc-walk and ring-link laws. Keep its
     // axial fallback explicit: another helix in this band can cross the
-    // level's entry (#3109).
+    // level's entry (#3109). #5581: where that plunge enters a column no
+    // cut has cleared, it is a stand-in entry into uncut stock, and the op
+    // warns (`entry_warn::entry_warnings`), not a note only.
     if m.ring_zig && m.ring_links.is_some() && m.entry != Entry3D::Plunge {
+        let solid = in_stock;
         b.note(format!(
-            "entry: lifted Circular ring link at ({:.3}, {:.3}), Z {z:.3} - used Plunge in place of {:?}",
-            e.x, e.y, m.entry,
+            "entry: lifted Circular ring link at ({:.3}, {:.3}), Z {z:.3} - used Plunge in place of {:?}{}",
+            e.x,
+            e.y,
+            m.entry,
+            if solid { " - plunged into material at the plunge feed" } else { "" },
         ));
+        if solid {
+            b.note_once(super::entry_warn::ENTRY_STAND_IN_NOTE);
+        }
+    } else if cert.is_none() && !m.cleared_links {
+        // #5784: no certified area to plan an entry in. A tool that may not
+        // plunge into solid refuses the op by name; a centre-cutting tool's
+        // dive stands in for the selected entry, named and warned.
+        if !cc && in_stock {
+            b.note_once(&format!(
+                "{CENTER_CUT_REFUSAL} - the dive at the pass start ({:.3}, {:.3}) has no certified room for a helix or ramp",
+                e.x, e.y
+            ));
+        }
+        super::entry_warn::no_room_dive(b, m, m.entry, e, z, mat_top);
     }
     b.push(MoveKind::Rapid, Point3::new(e.x, e.y, plane), None);
     feed_down(b, e, z, mat_top, m, m.plunge_feed);
@@ -278,3 +323,7 @@ fn link_proof(
         Err(NOT_PROVED)
     }
 }
+
+#[cfg(test)]
+#[path = "ladder_links_tests.rs"]
+mod tests;

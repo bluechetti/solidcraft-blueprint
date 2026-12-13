@@ -9,10 +9,10 @@
 //! polygon offset and union from textbook computational geometry, the planar
 //! no-crossing rule of tool path verification; no vendor material consulted.
 
-use crate::cl::PathBuilder;
+use crate::cl::{PathBuilder, Toolpath};
 use crate::geo2d::{Point2, Region};
 
-use super::contour::{PreparedBand, emit_band};
+use super::contour::{PreparedBand, emit_band, finish_contour};
 use super::contour_depth::Ladder;
 use super::contour_params::ContourParams;
 use super::contour_step::Said;
@@ -96,4 +96,38 @@ pub(super) fn flush(
         emit_band(b, &pl.band, p, &pl.lad, pl.pick, pl.exit, sink.said, sink.lead_notes, sink.tally)?;
     }
     Ok(())
+}
+
+/// The planned depth bands of one whole-model contour and its emit state
+/// (#4308): planned once, emitted later, so that the radial finish bands
+/// can fence each other's rings before any of them is emitted.
+pub(super) struct WholePlan {
+    pub b: PathBuilder,
+    pub planned: Vec<Planned>,
+    pub walked: Vec<Region>,
+    pub said: Said,
+    pub tally: FilletTally,
+    pub lead_notes: Vec<String>,
+    /// A start or exit pick that matched no ring, refused after the emit.
+    pub pending: Option<GenError>,
+}
+
+impl WholePlan {
+    /// Emit every band with the rooms fenced among its own bands.
+    pub(super) fn finish(self, p: &ContourParams) -> Result<Toolpath, GenError> {
+        let rooms = (0..self.planned.len()).map(|i| room(&self.planned, i, false)).collect::<Result<Vec<_>, _>>()?;
+        self.emit_with(rooms, p)
+    }
+
+    /// Emit every band in order with the given lead rooms, then finish the path.
+    pub(super) fn emit_with(mut self, rooms: Vec<Option<Region>>, p: &ContourParams) -> Result<Toolpath, GenError> {
+        for (mut pl, room) in self.planned.drain(..).zip(rooms) {
+            pl.band.room = room;
+            emit_band(&mut self.b, &pl.band, p, &pl.lad, pl.pick, pl.exit, &mut self.said, &mut self.lead_notes, &mut self.tally)?;
+        }
+        if let Some(e) = self.pending {
+            return Err(e);
+        }
+        finish_contour(self.b, self.lead_notes, &self.tally, p)
+    }
 }

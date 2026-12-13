@@ -110,7 +110,7 @@ pub(super) fn draw(ui: &mut Ui, state: &mut State) {
 pub(crate) fn clamps(e: &HolderEntry) -> (f64, f64) {
     match e.clamp {
         Clamp::Er(er) => (er.min_bore, er.max_bore),
-        Clamp::Weldon { bore, .. } | Clamp::Shrink { bore, .. } => (bore, bore),
+        Clamp::Weldon { bore, .. } | Clamp::Shrink { bore, .. } | Clamp::Hydraulic { bore, .. } => (bore, bore),
     }
 }
 

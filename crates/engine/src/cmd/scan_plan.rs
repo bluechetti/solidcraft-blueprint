@@ -3,8 +3,9 @@
 //! tolerance against the plan's target, the plan's regions, the timeline), never from what was
 //! clicked, so neither a person nor an agent hands over part of a part as finished.
 
+use cad_geom::det::DetMath as _;
 use serde_json::{Value, json};
-use solidcraft_doc::scan_plan::{MAX_REGIONS, MAX_SCANS, MAX_TEXT, Process, Purpose, Region, RegionState, Role, ScanPlan, valid_target};
+use solidcraft_doc::scan_plan::{MAX_REGIONS, MAX_SCANS, MAX_TEXT, Process, Purpose, Region, RegionState, Role, ScanPlan, Want, valid_target};
 use solidcraft_geom::Vec3Geom as _;
 use solidcraft_scan::verdict::{Place, Reading, judge};
 
@@ -35,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("curvature_map")
         .contract(&PLAN)
         .output(output_schema_for::<ScanPlanResult>)
-        .params("scan? (or body?): mesh body (default: the selected or only one); process?: machined|moulded_or_die_cast|sand_cast_forged_or_printed|sheet|worn|freeform|unknown (sets the target when none is given: 0.90 machined, sheet, unknown; 0.85 castings, prints, worn; 0.75 freeform); target?: 0.5…1, the share of the scan and of the model that must be within the tolerance of the other; tolerance?: length (as scan.tolerance); reset?: true takes the plan away (the tolerance stays): what the scan is being turned into, kept in the design and read by scan.verdict; one undo step when it changes → scan, planned, process, target, tolerance, regions, changed"),
+        .params("scan? (or body?): mesh body (default: the selected or only one); process?: machined|moulded_or_die_cast|sand_cast_forged_or_printed|sheet|worn|freeform|unknown (sets the target when none is given: 0.90 machined, sheet, unknown; 0.85 castings, prints, worn; 0.75 freeform); target?: 0.5…1, the share of the scan and of the model that must be within the tolerance of the other; want?: editable|exact|best, the kind of model scan.to_cad builds when it is not told (editable: features, whatever they hold; exact: the closest copy, a wrap unless the features hold as much; best: features where they hold the scan as the plan asks, else whichever holds more); tolerance?: length (as scan.tolerance); reset?: true takes the plan away (the tolerance stays): what the scan is being turned into, kept in the design and read by scan.verdict; one undo step when it changes → scan, planned, process, target, tolerance, regions, changed"),
     CommandSpec::new("scan.plan_region", "Plan Region", crate::checked!("scan.plan_region", plan_region))
         .icon("curvature_map")
         .contract(&REGION)
@@ -46,11 +47,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&KNOWN_SIZE)
         .output(output_schema_for::<ScanKnownSizeResult>)
         .params("scan? (or body?): mesh body; between?: [[x,y,z], [x,y,z]] two points on the scan, one on each of two parallel faces; diameter?: [x,y,z] a point on a round face; value: mm, the size measured on the part (callipers); apply?: bool (default false): the scan's size there (planes or a cylinder fitted at the points, nothing kept) against the size measured, how far off the scan is, and with `apply` the scan scaled about its middle to agree, refused when it is more than 5 % off (a wrong pick, or the wrong unit: mesh.units); one undo step when applied check?: {between?|diameter?, value}, a second size measured on the part, read the same way: the scan scaled by the first size must measure it (within check_within?, a share, default 0.02, at most 0.1), and with it `apply` scales by any factor from 0.001 to 1000 (a scan with no true scale, a phone's), refused when the two disagree; without it only within 5 % → check?{kind, measured, value, predicted, off, agrees}, scan, kind, measured, value, factor, off, applied, note"),
-    CommandSpec::new("scan.verdict", "Scan Verdict", crate::checked!("scan.verdict", verdict))
+    CommandSpec::new("scan.verdict", "Model vs Scan Check", crate::checked!("scan.verdict", verdict))
         .icon("curvature_map")
         .contract(&VERDICT)
         .output(output_schema_for::<ScanVerdictResult>)
-        .params("scan? (or body?): mesh body; model?: the solid or surface body (default: as scan.deviation picks it): whether the model of the scan is done, met only when the scan and the model are each within the tolerance of the other over the plan's target share (else the default, 0.90), every region of the plan is built, skipped or inferred, no feature failed and the design is not rolled back; changes nothing → verdict: met|not_done, scan, model, planned, target, tolerance, scan_within, model_within, issues [{code, detail}], places [{at, depth, area, kind: extra|missing}] (the worst three), next [{command, why, params}]"),
+        .params("scan? (or body?): mesh body; model?: the solid or surface body (default: as scan.deviation picks it); tolerance?: length (judge this once at another tolerance; the scan's own is not changed, and `scan_tolerance` says what it is); form?: bool (default true: false leaves `form` out): whether the model of the scan is done, met only when the scan and the model are each within the tolerance of the other over the plan's target share (else the default, 0.90), every region of the plan is built, skipped or inferred, no feature failed and the design is not rolled back; changes nothing → verdict: met|not_done, scan, model, planned, target, tolerance, tolerance_source (kept|from_noise|default|given), scan_within, model_within, form? (why the scan is off the model, as scan.deviation's `form`: the model's faces misplaced or missized against what no face of that kind holds; a reading that does not change the verdict, with the note `face_off` when half a hundredth of the scan or more is on such faces, and `detail_unbuilt` when a fifth of a hundredth or more is lettering or marks the model lacks), issues [{code, detail}] (model_mesh_off among them does not fail the verdict: it says how far the measurement itself is out; nor does region_stale: a region whose kept extent no longer fits the scan, so an ignored one is judged with the rest until it is marked again), places [{at, depth, area, kind: extra|missing}] (the worst three), next [{command, why, params}]"),
 ];
 
 fn to_value<T: serde::Serialize>(v: T) -> Result<Value> {
@@ -128,6 +129,25 @@ fn purpose_name(p: Purpose) -> &'static str {
     }
 }
 
+pub(crate) fn want_name(w: Want) -> &'static str {
+    match w {
+        Want::Editable => "editable",
+        Want::Exact => "exact",
+    }
+}
+
+/// The kind of model asked for in `p.want`: `Some(None)` for "best" (none said), `None` when the
+/// key is not given.
+pub(crate) fn want_given(p: &Value, cmd: &str) -> Result<Option<Option<Want>>> {
+    Ok(match str_(p, "want").map(str::trim) {
+        None => None,
+        Some("editable") => Some(Some(Want::Editable)),
+        Some("exact") => Some(Some(Want::Exact)),
+        Some("best" | "none") => Some(None),
+        Some(_) => return Err(bad(cmd, "`want` is editable, exact or best")),
+    })
+}
+
 fn plan_reply(s: &Session, scan: String, changed: bool) -> Result<Value> {
     let kept = s.doc.scan_plans.get(&scan);
     let plan = kept.cloned().unwrap_or_default();
@@ -136,8 +156,10 @@ fn plan_reply(s: &Session, scan: String, changed: bool) -> Result<Value> {
         process: process_name(plan.process).into(),
         target: plan.target(),
         tolerance: tolerance::of(s, &scan),
+        tolerance_source: tolerance::resolved(s, &scan).source.name().into(),
         regions: plan.regions.iter().map(view).collect(),
         purpose: plan.purpose.map(|x| purpose_name(x).to_owned()),
+        want: plan.want.map(|x| want_name(x).to_owned()),
         scan,
         changed,
         param_warnings: Vec::new(),
@@ -175,8 +197,9 @@ fn plan(s: &mut Session, p: &Value) -> Result<Value> {
         Some("none") => Some(None),
         Some(_) => return Err(bad(cmd, "`purpose` is replacement, copy or none")),
     };
+    let want = want_given(p, cmd)?;
     let given_tolerance = crate::params::expr(p, "tolerance");
-    if reset && (process.is_some() || target.is_some() || given_tolerance.is_some() || purpose.is_some()) {
+    if reset && (process.is_some() || target.is_some() || given_tolerance.is_some() || purpose.is_some() || want.is_some()) {
         return Err(bad(cmd, "`reset` is given alone"));
     }
     let mut changed = false;
@@ -200,7 +223,7 @@ fn plan(s: &mut Session, p: &Value) -> Result<Value> {
             s.doc_mut().scan_plans.remove(&scan);
             changed = true;
         }
-    } else if process.is_some() || target.is_some() || purpose.is_some() {
+    } else if process.is_some() || target.is_some() || purpose.is_some() || want.is_some() {
         room(s, &scan, cmd)?;
         let mut next = s.doc.scan_plans.get(&scan).cloned().unwrap_or_default();
         let was = s.doc.scan_plans.get(&scan).cloned();
@@ -212,6 +235,9 @@ fn plan(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(purpose) = purpose {
             next.purpose = purpose;
+        }
+        if let Some(want) = want {
+            next.want = want;
         }
         if was.as_ref() != Some(&next) {
             s.doc_mut().scan_plans.insert(scan.clone(), next);
@@ -366,6 +392,12 @@ fn plan_region(s: &mut Session, p: &Value) -> Result<Value> {
     plan_reply(s, scan, changed)
 }
 
+/// The share of a scan, and of its model, that must be within the tolerance of the other: the
+/// plan's target, else the default plan's. Scan Deviation's `passes` and Model vs Scan Check both ask it.
+pub fn target_of(s: &Session, scan: &str) -> f64 {
+    s.doc.scan_plans.get(scan).map_or_else(|| ScanPlan::default().target(), ScanPlan::target)
+}
+
 /// The verdict `scan.verdict` last gave, with the design it was read on: the agent chat shows it
 /// as a card when a message's work read one (one card, no second reading of the scan).
 #[derive(Debug)]
@@ -382,9 +414,20 @@ impl KeptVerdict {
     }
 }
 
+/// The share of the scan on misplaced or missized faces of the model from which the verdict says
+/// so (`face_off`): half a hundredth, above what noise at a face's edges reads.
+const FACE_OFF_SHARE: f64 = 0.005;
+
+/// The share of the scan in patches of detail from which the verdict says so (`detail_unbuilt`):
+/// a fifth of a hundredth, a word or a mark on a hand-sized part.
+const DETAIL_SHARE: f64 = 0.002;
+
 pub(crate) fn verdict(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = read_verdict(s, p)?;
-    s.scan_verdict = Some(std::sync::Arc::new(KeptVerdict { doc: s.doc.clone(), reply: reply.clone() }));
+    // A verdict read once at another tolerance is not the design's: the card keeps the scan's own.
+    if crate::params::expr(p, "tolerance").is_none() {
+        s.scan_verdict = Some(std::sync::Arc::new(KeptVerdict { doc: s.doc.clone(), reply: reply.clone() }));
+    }
     Ok(reply)
 }
 
@@ -392,9 +435,25 @@ fn read_verdict(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "scan.verdict";
     let scan = scan_of(s, p, cmd)?;
     let model = str_(p, "model").filter(|m| !m.trim().is_empty()).map(str::to_owned);
+    // Judged once at another tolerance when one is given; the scan's own stays as it is.
+    let given = match crate::params::expr(p, "tolerance") {
+        None => None,
+        Some(e) => {
+            let mm = s.doc.eval(&e, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(cmd, format!("tolerance: {e}")))?;
+            if !solidcraft_doc::scan_tolerance::valid(mm) {
+                return Err(bad(cmd, "`tolerance` must be a length above 0"));
+            }
+            Some(mm)
+        }
+    };
     // Scan Deviation's reading, the map shown left as it was.
     let shown = s.scan_deviation.take();
-    let read = super::deviation_for_verdict(s, &json!({"scan": scan, "body": model}));
+    let judged = given.map_or_else(|| tolerance::resolved(s, &scan), tolerance::Resolved::given);
+    let mut ask = json!({"scan": scan, "body": model, "form": bool_(p, "form") != Some(false)});
+    if let Some(mm) = given {
+        ask["tolerance"] = json!(format!("{mm} mm"));
+    }
+    let read = super::deviation_for_verdict(s, &ask);
     let measured = s.scan_deviation.take();
     s.scan_deviation = shown;
     let read = read.map_err(|e| bad(cmd, format!("{e}")))?;
@@ -426,6 +485,7 @@ fn read_verdict(s: &mut Session, p: &Value) -> Result<Value> {
         planned: plan.is_some(),
         scan_within: within_kept(s, &scan, plan.as_ref(), measured.as_deref(), &read).unwrap_or_else(|| num("within_all").unwrap_or(0.0)),
         model_within: num("model_within").unwrap_or(0.0),
+        model_unchecked: num("model_unchecked"),
         unseen: num("unseen"),
         // A region the user keeps as it is (don't touch) is not the model's to build.
         open_regions: plan
@@ -439,7 +499,9 @@ fn read_verdict(s: &mut Session, p: &Value) -> Result<Value> {
         places,
         // A feature's size as Deviation reads it: a square this many of the scan's triangles' edges wide.
         feature_area: super::shown_mesh(s, &scan)
-            .map(|m| (super::FEATURE_EDGES * solidcraft_scan::remesh::typical_edge(&solidcraft_scan::Scan::new(&m.positions, &m.triangles))).powi(2))
+            .map(|m| {
+                (super::FEATURE_EDGES * solidcraft_scan::remesh::typical_edge(&solidcraft_scan::Scan::new(&m.positions, &m.triangles))).det_powi(2)
+            })
             .filter(|a| a.is_finite())
             .unwrap_or(0.0),
         // A region the plan skips or infers holds the places within its reach: a tenth of the scan's size.
@@ -448,10 +510,10 @@ fn read_verdict(s: &mut Session, p: &Value) -> Result<Value> {
             plan.iter()
                 .flat_map(|p| &p.regions)
                 .filter(|r| matches!(r.state, RegionState::Skipped { .. } | RegionState::Inferred { .. }))
-                .map(|r| (solidcore_record::Vec3::new(r.at[0], r.at[1], r.at[2]), reach))
+                .map(|r| (cad_values::Vec3::new(r.at[0], r.at[1], r.at[2]), reach))
                 .collect()
         },
-        tolerance: tolerance::of(s, &scan),
+        tolerance: judged.mm,
         size: super::shown_mesh(s, &scan).map(|m| solidcraft_scan::Scan::new(&m.positions, &m.triangles).extent()).unwrap_or(0.0),
     };
     let mut v = judge(&reading);
@@ -462,10 +524,47 @@ fn read_verdict(s: &mut Session, p: &Value) -> Result<Value> {
             v.issues.push(issue);
         }
     }
+    // Regions whose extent was kept of the scan before its triangles changed: said, and judged
+    // with the rest (an ignored one is not left out).
+    if let Some(plan) = plan.as_ref() {
+        v.issues.extend(stale_regions(s, &scan, plan));
+    }
+    // Faces of the model its mesh lies off: said, the verdict as measured.
+    if let Some(off) = read.get("model_mesh_off") {
+        let n = |k: &str| off.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+        v.issues.push(solidcraft_scan::verdict::Issue {
+            code: "model_mesh_off",
+            detail: format!(
+                "{} of the model's faces could not be meshed closely: some of their triangles lie up to {:.2} mm off them, and distances read there are that far out (those faces are {:.1} % of the model's surface)",
+                n("faces"),
+                n("worst"),
+                100.0 * n("share")
+            ),
+        });
+    }
+    // Why the scan is off: a face of the model misplaced or missized is said, the verdict as judged.
+    let form: Option<crate::schema::scan::ScanForm> = read.get("form").cloned().and_then(|f| serde_json::from_value(f).ok());
+    if let Some(detail) = form.as_ref().filter(|f| f.model_off >= FACE_OFF_SHARE).and_then(super::form::said) {
+        v.issues.push(solidcraft_scan::verdict::Issue { code: "face_off", detail });
+    }
+    // Lettering and marks the model lacks are said apart, and judged with the rest.
+    if let Some(detail) = form.as_ref().filter(|f| f.detail >= DETAIL_SHARE).and_then(super::form::detail_said) {
+        v.issues.push(solidcraft_scan::verdict::Issue { code: "detail_unbuilt", detail });
+    }
     let mut next = Vec::new();
     for issue in &v.issues {
         let step = match issue.code {
             "out_of_tolerance" => Some(("scan.reconstruct_rest", "read and build what the model does not hold yet", json!({"body": scan}))),
+            "face_off" => Some((
+                "parameters.list",
+                "set the size or place of the feature that makes that face to what the scan has (`form.faces`), then read the verdict again",
+                json!({"filter": "feature"}),
+            )),
+            "detail_unbuilt" => Some((
+                "solid.emboss",
+                "build the lettering or mark on that face (`form.details` says where), or mark its region ignored with the reason; it is judged until then",
+                json!({}),
+            )),
             "hold_off" | "hold_unmeasured" => Some((
                 "parameters.list",
                 "set the size the region holds on the feature that makes it (parameters.change, or timeline.edit), then read the verdict again",
@@ -503,9 +602,13 @@ fn read_verdict(s: &mut Session, p: &Value) -> Result<Value> {
         verdict: if v.met { "met" } else { "not_done" }.into(),
         planned: reading.planned,
         target,
-        tolerance: tolerance::of(s, &scan),
+        tolerance: judged.mm,
+        tolerance_source: judged.source.name().into(),
+        scan_tolerance: given.map(|_| tolerance::resolved(s, &scan).mm),
         scan_within: reading.scan_within,
         model_within: reading.model_within,
+        model_unchecked: reading.model_unchecked,
+        form,
         issues: v.issues.into_iter().map(|i| ScanVerdictIssue { code: i.code.into(), detail: i.detail }).collect(),
         places: v
             .places
@@ -544,12 +647,12 @@ fn measure_span(s: &mut Session, scan: &str, p: &Value, cmd: &str, what: &str) -
                 return Err(bad(cmd, format!("{what}no face was fitted at one of the points")));
             };
             let dot = na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2];
-            if dot.abs() < 2.0_f64.to_radians().cos() {
+            if dot.abs() < 2.0_f64.to_radians().det_cos() {
                 return Err(bad(
                     cmd,
                     format!(
                         "{what}the two faces are {:.1}° from parallel: pick two faces that face apart, the size is between them",
-                        dot.abs().clamp(-1.0, 1.0).acos().to_degrees()
+                        dot.abs().clamp(-1.0, 1.0).det_acos().to_degrees()
                     ),
                 ));
             }
@@ -689,6 +792,42 @@ pub(crate) fn known_size(s: &mut Session, p: &Value) -> Result<Value> {
     to_value(ScanKnownSizeResult { scan, kind: kind.into(), measured, value, factor, off, applied: apply, check, note, param_warnings: Vec::new() })
 }
 
+/// Whether `kept` is the extent of a part of `scan` as it is now: kept of that scan when it had
+/// the triangles it has.
+fn fits(s: &Session, kept: &solidcraft_doc::scan_selection::ScanSelection, scan: &str) -> bool {
+    kept.body == scan && s.model.state().body(scan).and_then(|b| b.body.triangle_mesh()).is_some_and(|(_, t)| t.len() == kept.of())
+}
+
+/// An issue for each region of `plan` whose extent (a kept selection) no longer fits `scan`: it
+/// was kept before the scan's triangles changed and could not follow them
+/// (`scan::select::carry_kept`), or the kept selection is gone.
+fn stale_regions(s: &Session, scan: &str, plan: &ScanPlan) -> Vec<solidcraft_scan::verdict::Issue> {
+    plan.regions
+        .iter()
+        .filter_map(|r| {
+            let name = r.selection.as_deref()?;
+            let kept = s.doc.scan_selections.iter().find(|k| k.name == name && k.body == scan);
+            if kept.is_some_and(|k| fits(s, k, scan)) {
+                return None;
+            }
+            let what = match r.role {
+                Some(Role::Ignore) => "it is judged with the rest of the scan, not left out",
+                Some(Role::Keep) => "what may not be touched there is no longer known",
+                _ => "where it is on the scan is no longer known",
+            };
+            Some(solidcraft_scan::verdict::Issue {
+                code: "region_stale",
+                detail: match kept {
+                    Some(_) => {
+                        format!("region `{}` no longer fits the scan (its triangles changed since it was marked), so {what}: mark it again", r.name)
+                    }
+                    None => format!("region `{}` has lost its kept selection `{name}`, so {what}: mark it again", r.name),
+                },
+            })
+        })
+        .collect()
+}
+
 /// The share of the scan within the tolerance of the model, the regions the user marked to ignore
 /// left out (worn, damaged, a fixture: not what the model is to hold); `None` when the plan
 /// ignores no region with an extent, or the reading can't be had.
@@ -799,8 +938,14 @@ pub fn kept_from_agent(s: &Session, command: &str, params: &Value) -> Option<Str
             && let Some(picked) = s.scan_selection.as_ref().filter(|k| k.scan == scan && k.count > 0 && k.current(s))
         {
             let overlaps = regions.iter().any(|r| {
-                let Some(extent) = r.selection.as_deref().and_then(|n| s.doc.scan_selections.iter().find(|k| k.name == n && k.body == scan)) else {
-                    // A kept region with no extent: its place alone is known, so nothing is assumed apart.
+                // A kept region with no extent, or one kept of the scan before its triangles
+                // were numbered anew: its place alone is known, so nothing is assumed apart.
+                let Some(extent) = r
+                    .selection
+                    .as_deref()
+                    .and_then(|n| s.doc.scan_selections.iter().find(|k| k.name == n && k.body == scan))
+                    .filter(|k| k.of() == picked.selected.len())
+                else {
                     return true;
                 };
                 extent.flags().iter().zip(picked.selected.iter()).any(|(a, b)| *a && *b)
@@ -859,22 +1004,22 @@ fn hold_place(s: &mut Session, scan: &str) -> Result<Vec<[f64; 3]>> {
     };
     // The selected triangles by Find All region: (region, their area, their middles weighed by
     // area). By area, not by count: a face meshed coarser than its neighbour is no less of the part.
-    let mut groups: std::collections::BTreeMap<u32, (f64, solidcore_record::Vec3)> = std::collections::BTreeMap::new();
+    let mut groups: std::collections::BTreeMap<u32, (f64, cad_values::Vec3)> = std::collections::BTreeMap::new();
     for (t, _) in picked.selected.iter().enumerate().filter(|(_, on)| **on) {
         let (Some(&r), Some(&[a, b, c])) = (found.regions.get(t), mesh.triangles.get(t)) else { continue };
         let q = |i: u32| mesh.positions.get(i as usize).copied();
         let (Some(a), Some(b), Some(c)) = (q(a), q(b), q(c)) else { continue };
         let area = 0.5 * (b - a).cross(c - a).len();
-        let entry = groups.entry(r).or_insert((0.0, solidcore_record::Vec3::ZERO));
+        let entry = groups.entry(r).or_insert((0.0, cad_values::Vec3::ZERO));
         entry.0 += area;
         entry.1 += (a + b + c) / 3.0 * area;
     }
-    let mut groups: Vec<(u32, f64, solidcore_record::Vec3)> =
+    let mut groups: Vec<(u32, f64, cad_values::Vec3)> =
         groups.into_iter().filter(|(_, (area, _))| *area > 0.0).map(|(r, (area, sum))| (r, area, sum / area)).collect();
     groups.sort_by(|a, b| b.1.total_cmp(&a.1));
     let total: f64 = groups.iter().map(|g| g.1).sum();
     let shape = |r: u32| found.outcome.segments.get(r as usize).and_then(|seg| seg.shape);
-    let at = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+    let at = |v: cad_values::Vec3| [v.x, v.y, v.z];
     if let Some(&(r, area, middle)) = groups.first()
         && matches!(shape(r), Some(solidcraft_scan::fit::Shape::Cylinder { .. }))
         && area * 2.0 >= total
@@ -890,7 +1035,7 @@ fn hold_place(s: &mut Session, scan: &str) -> Result<Vec<[f64; 3]>> {
         return Ok(on.map(|q| vec![at(q)]).unwrap_or_default());
     }
     // Two planes facing apart, each a share of the selection.
-    let planes: Vec<(solidcore_record::Vec3, solidcore_record::Vec3)> = groups
+    let planes: Vec<(cad_values::Vec3, cad_values::Vec3)> = groups
         .iter()
         .filter(|g| g.1 * 5.0 >= total)
         .filter_map(|g| match shape(g.0) {
@@ -900,7 +1045,7 @@ fn hold_place(s: &mut Session, scan: &str) -> Result<Vec<[f64; 3]>> {
         .collect();
     for (i, (na, a)) in planes.iter().enumerate() {
         for (nb, b) in planes.iter().skip(i + 1) {
-            if na.dot(*nb) < -(5.0_f64.to_radians().cos()) {
+            if na.dot(*nb) < -(5.0_f64.to_radians().det_cos()) {
                 return Ok(vec![at(*a), at(*b)]);
             }
         }
@@ -916,7 +1061,7 @@ fn held_sizes(s: &Session, plan: &ScanPlan, model: &str) -> Vec<solidcraft_scan:
     let Some(body) = state.body(model) else { return Vec::new() };
     let reach = 5.0;
     let face = |q: [f64; 3]| {
-        let p = solidcore_record::Vec3::new(q[0], q[1], q[2]);
+        let p = cad_values::Vec3::new(q[0], q[1], q[2]);
         let (_, f) = body.body.nearest_face_within(p, reach)?;
         solidcraft_kernel::face_surface(&body.body, f)
     };
@@ -933,8 +1078,8 @@ fn held_sizes(s: &Session, plan: &ScanPlan, model: &str) -> Vec<solidcraft_scan:
                 (
                     Some(solidcraft_kernel::FaceSurface::Plane { normal: na, point: pa }),
                     Some(solidcraft_kernel::FaceSurface::Plane { normal: nb, point: pb }),
-                ) if solidcore_record::Vec3::from(na).dot(solidcore_record::Vec3::from(nb)) < -(2.0_f64.to_radians().cos()) => {
-                    Some((pb - pa).dot(solidcore_record::Vec3::from(na)).abs())
+                ) if cad_values::Vec3::from(na).dot(cad_values::Vec3::from(nb)) < -(2.0_f64.to_radians().det_cos()) => {
+                    Some((pb - pa).dot(cad_values::Vec3::from(na)).abs())
                 }
                 _ => None,
             },

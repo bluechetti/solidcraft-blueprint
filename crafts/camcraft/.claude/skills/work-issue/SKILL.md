@@ -27,11 +27,11 @@ order of the steps. Load the `gh-issues` skill for the `gh` mechanics.
   - it has no effort label: set one from the AGENTS.md table (respecting
     the safety floor) with a one-line comment why, and stop if it is
     above your effort.
-- A release cut in progress (an open `release/*` PR): stop.
 - **Own blocked PRs first** (AGENTS.md): run
   `gh pr list --state open --author @me --label conflicts` and
   `gh pr list --state open --author @me --label needs-rework`. Skip a PR
-  whose issue has `claimed` (in work) and the PR that your brief names.
+  whose issue has `claimed` (in work), the PR that your brief names, and
+  a PR that **Waits on a different agent** (`docs/process/issues.md`).
   If one is left, do not claim N: report the PR numbers to the caller and
   stop, so that it sends a worker to fix them first.
 
@@ -60,8 +60,10 @@ order of the steps. Load the `gh-issues` skill for the `gh` mechanics.
 - A worktree agent never switches, pulls, merges, resets, checks out or
   stashes in the main checkout. Its only git there is
   `git fetch origin && git worktree add --no-track -b issue/N-<slug> .claude/worktrees/issue-N origin/main`.
-  A sub-PR of a side branch (the brief names it, e.g. a path kernel issue
-  of #4023) uses `origin/side/path-kernel` in place of `origin/main`
+  Path-kernel issues (#4023, #4882) branch from `origin/main` and follow
+  AGENTS.md **Path kernel on main** (not **Side branch**). A sub-PR of an
+  active maintainer-permitted side branch `side/<name>` (when the brief names
+  one) uses `origin/side/<name>` in place of `origin/main`
   (AGENTS.md **Side branch**).
   Reason: the main checkout may be running a gate, which reads HEAD and the
   tree at start and end and voids the run if they moved (#1201); a worker's
@@ -99,6 +101,11 @@ reads. This keeps the worker's context for the change.
   writes the ECS world, project file, a command, MCP or the CLI.
 - A pinning test for the change; a decision taken unattended goes in
   `docs/decisions/N-<slug>.md`.
+- Path-kernel issues follow AGENTS.md **Path kernel on main**: one issue
+  changes one shared stage, a recipe PR changes no shared stage, a stage PR
+  runs the laws and comparisons for every operation at step 3 or later and
+  lists each moved reading with its cause, and posting stays refused until
+  the switch PR.
 
 ## 3. Quick gate
 - One command on every OS: `cargo xtask gate quick` (single tests:
@@ -114,8 +121,10 @@ reads. This keeps the worker's context for the change.
 - Review tests (AGENTS.md "Heavy lanes at review"): the PR needs its
   pinning tests, the quick plan, the example catalog suites by name
   (`example_catalog*` of `camcraft-app`) where a post or a toolpath
-  changed, and `cargo xtask gate light`. Name each one and its result in
-  the PR body. Do not run the full heavy lanes: they run at the cut, in
+  changed. Name each
+  one and its result in the PR body, with the full head sha: the reviewer
+  reads this record and does not run the quick plan again (AGENTS.md **A
+  review runs each test one time**). Do not run the full heavy lanes: they run at the cut, in
   the cut gate on the cut runner. A diff that reaches a heavy lane is not
   "not ready" for that reason.
 - Only a `P1` PR under the safety floor runs one targeted heavy step on the
@@ -147,17 +156,19 @@ something under the safety floor that your label didn't account for):
   not exercised, `Changelog:` line, `Effort: <effort label>`, the `Agent:` line of
   the author agent (`Agent: <agent id> · <account>`, with the id of your
   claim), `Fixes #N`.
-  A sub-PR of a side branch: `--base side/path-kernel`, the body starts
-  with `Side branch: side/path-kernel`, the commit and the body end with
-  `Refs #N`, and the quick gate diffs against `origin/side/path-kernel`.
+  Path-kernel PRs open against `main` with `Fixes #N` (**Path kernel on
+  main**). A sub-PR of a side branch: `--base side/<name>`, the body starts
+  with `Side branch: side/<name>`, the commit and the body end with
+  `Refs #N`, and the quick gate diffs against `origin/side/<name>`.
 - Swap `claimed` for `in-review`; comment
   `fix on issue/N-<slug> · PR #M · pinned by <tests> · merges when reviewed`
-  (a breaking PR: `merges at the next cut`).
+  (a breaking PR too: it does not wait for a cut).
 - Link the writer record from the PR. Record the published exact head and
   release writer ownership before review. This does not withdraw the issue
   claim. A coordinator never pushes in place of a worker that still owns it.
 - Remove the worktree and its target dir.
 - Report to the caller: PR number, tests, anything not exercised, and
   each question that no scout answered (section 1a).
-  Never mark the PR ready, merge it, or review it yourself - the
-  coordinator (or the main session, when there is no coordinator) decides.
+  After the quick gate is green on the final head, run the quick pass on your
+  own PR and flag it ready (`gh pr ready <M>`; AGENTS.md **Every PR opens as
+  a draft**). Never merge it or review it yourself.

@@ -22,6 +22,7 @@
 //! next.
 
 use crate::prelude::*;
+use cad_geom::det::DetMath as _;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -42,7 +43,7 @@ const BOUNDARY_WEIGHT: f64 = 10.0;
 const MIN_TURN_COS: f64 = 0.2;
 
 /// A simplified copy of a mesh: solidcore-tess's, the type the viewport draws levels of detail from.
-pub use solidcore_tess::simplify::Level;
+pub use cad_geom::simplify::Level;
 
 /// The mesh (`positions`, and `triangles` indexing them; corners at the same position are one
 /// vertex) simplified to each of `targets` triangles in turn (largest first), one [`Level`] per
@@ -277,7 +278,7 @@ impl Quadric {
     fn best(&self) -> Option<[f64; 3]> {
         let [aa, ab, ac, ad, bb, bc, bd, cc, cd, _] = self.0;
         let det = aa * (bb * cc - bc * bc) - ab * (ab * cc - bc * ac) + ac * (ab * bc - bb * ac);
-        let scale = (aa.abs() + bb.abs() + cc.abs()).powi(3);
+        let scale = (aa.abs() + bb.abs() + cc.abs()).det_powi(3);
         if !(det.abs() > 1e-12 * scale) {
             return None;
         }

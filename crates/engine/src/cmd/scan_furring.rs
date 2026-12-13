@@ -4,8 +4,9 @@
 //! a 3D printer takes; `scan.furring` makes them mesh bodies (one Insert Mesh) and can write their
 //! STL files and a CSV.
 
+use cad_geom::det::DetMath as _;
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_scan::furring::{self, Options, Plan};
 
@@ -107,7 +108,7 @@ fn work(s: &Session, p: &Value, cmd: &str) -> Result<Worked> {
     let plan = furring::plan(&on.scan(), &o).map_err(|e| bad(cmd, e.to_string()))?;
     let named = names(&plan, &label);
     let f = &plan.wall.frame;
-    let on_wall = |q: solidcore_record::Vec2| f.origin + f.x * q.x + f.y * q.y + plan.wall.normal * plan.front(q.y);
+    let on_wall = |q: cad_values::Vec2| f.origin + f.x * q.x + f.y * q.y + plan.wall.normal * plan.front(q.y);
     let bands: Vec<FurringBand> = plan
         .bands
         .iter()
@@ -118,7 +119,7 @@ fn work(s: &Session, p: &Value, cmd: &str) -> Result<Worked> {
                 to: b.to,
                 face_point: arr(point),
                 face_normal: arr(normal),
-                lean: b.lean.atan().to_degrees(),
+                lean: b.lean.det_atan().to_degrees(),
                 raised: b.raised,
                 holes_found: b.holes_found,
                 proud: b.proud.iter().map(|x| FurringProud { center: arr(x.center), most: x.most, area: x.area, size: x.size }).collect(),
@@ -314,6 +315,7 @@ fn furring_make(s: &mut Session, p: &Value) -> Result<Value> {
                 triangles: g.triangles.iter().flatten().copied().collect::<Vec<u32>>().into(),
                 corner_normals: Default::default(),
                 color: Some([0.95, 0.55, 0.15]),
+                fan_diagonals: Default::default(),
             })
             .collect();
         let mut meshes = meshes;
@@ -323,6 +325,7 @@ fn furring_make(s: &mut Session, p: &Value) -> Result<Value> {
             triangles: b.triangles.iter().flatten().copied().collect::<Vec<u32>>().into(),
             corner_normals: Default::default(),
             color: Some([0.62, 0.42, 0.24]),
+            fan_diagonals: Default::default(),
         }));
         result.made = meshes.iter().map(|m| m.name.clone()).collect();
         let kind = solidcraft_doc::FeatureKind::MeshImport { file: format!("{body} (furring)"), meshes };

@@ -186,12 +186,14 @@ pub(super) fn hole_order_groups(ui: &mut Ui, u: Unit, params: &mut OpParams) {
     let Some(picks) = params.path_picks_mut() else {
         return;
     };
-    hole_group(ui, u, &FIRST_HOLE, first, &mut picks.start);
-    hole_group(ui, u, &LAST_HOLE, last, &mut picks.exit);
+    hole_group(ui, u, &FIRST_HOLE, StartExitRole::Start, first, &mut picks.start);
+    hole_group(ui, u, &LAST_HOLE, StartExitRole::Exit, last, &mut picks.exit);
 }
 
-fn hole_group(ui: &mut Ui, u: Unit, rows: &HoleRows, seed: Option<Point2>, list: &mut Vec<PathPick>) {
+fn hole_group(ui: &mut Ui, u: Unit, rows: &HoleRows, role: StartExitRole, seed: Option<Point2>, list: &mut Vec<PathPick>) {
     group(ui, rows.title, None, |ui| {
+        let help = format!("click a hole of the operation in the viewport to place the {}", role.label());
+        pick_row(ui, role, &help);
         let mut stated = !list.is_empty();
         check_row(ui, rows.stated, &mut stated);
         match (stated, list.first_mut()) {
@@ -202,6 +204,23 @@ fn hole_group(ui: &mut Ui, u: Unit, rows: &HoleRows, seed: Option<Point2>, list:
             }
             (true, None) => list.push(PathPick::xy(seed.unwrap_or(Point2::new(0.0, 0.0)))),
             (false, _) => list.clear(),
+        }
+    });
+}
+
+/// #4674: the Pick button of a group that has no header row of its own.
+/// It arms the viewport pick for `role`, or disarms it; `op_page` reads
+/// the act after the groups are drawn.
+fn pick_row(ui: &mut Ui, role: StartExitRole, help: &str) {
+    let armed: Option<StartExitRole> = ui.ctx().data(|d| d.get_temp(armed_id())).flatten();
+    let is_armed = armed == Some(role);
+    let label = if is_armed { "Stop picking" } else if role == StartExitRole::Start { "Pick start" } else { "Pick exit" };
+    // One row high: `with_layout` alone would take the whole space below.
+    let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+        if pick_button(ui, is_armed, label).on_hover_text(help).clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(act_id(), Some(StartExitAct::Toggle(role))));
+            ui.ctx().request_repaint();
         }
     });
 }
@@ -236,27 +255,33 @@ pub(super) fn wire_exit_group(ui: &mut Ui, u: Unit, picks: &mut PathPicks) {
 pub(super) fn raster_groups(ui: &mut Ui, u: Unit, picks: &mut PathPicks) {
     let start = ["Start point stated", "Start X", "Start Y", "Clear start"];
     let exit = ["Exit point stated", "Exit X", "Exit Y", "Clear exit"];
-    typed_group(ui, u, START_GROUP, start, "the raster starts at the corner of the face nearest this point; the first row and the step direction follow from that corner", &mut picks.start);
-    typed_group(ui, u, EXIT_GROUP, exit, "the last row ends on the side nearest this point; a side that the row count cannot reach from the start corner is refused by name", &mut picks.exit);
+    let help = "click the part or the stock in the viewport; the raster snaps to the corner of the face nearest the click";
+    typed_group(ui, u, START_GROUP, start, "the raster starts at the corner of the face nearest this point; the first row and the step direction follow from that corner", Some((StartExitRole::Start, help)), &mut picks.start);
+    typed_group(ui, u, EXIT_GROUP, exit, "the last row ends on the side nearest this point; a side that the row count cannot reach from the start corner is refused by name", Some((StartExitRole::Exit, help)), &mut picks.exit);
 }
 
-/// #3325: the Trace's Start point and Exit point groups, typed in model
-/// X and Y on the tab where its "Not taken" lines stood. Other kinds draw
-/// nothing here.
-pub(super) fn trace_groups(ui: &mut Ui, u: Unit, params: &mut OpParams) {
-    let OpParams::Trace { picks, .. } = params else {
+/// #3325: the start and exit groups that seat a closed loop in model X/Y.
+pub(super) fn closed_loop_groups(ui: &mut Ui, u: Unit, params: &mut OpParams) {
+    let chamfer = matches!(params, OpParams::Chamfer2D { .. });
+    let (OpParams::Trace { picks, .. } | OpParams::Engrave { picks, .. } | OpParams::Chamfer2D { picks, .. }) = params else {
         return;
     };
     let start = ["Start point stated", "Start X", "Start Y", "Clear start"];
     let exit = ["Exit point stated", "Exit X", "Exit Y", "Clear exit"];
-    typed_group(ui, u, START_GROUP, start, "the traced loop nearest this point is cut first, from where the point meets its line; a point far from every loop is refused by name", &mut picks.start);
-    typed_group(ui, u, EXIT_GROUP, exit, "the traced loop nearest this point is cut last, and its pass starts and stops where the point meets its line; a start and an exit at two places of one loop are refused by name", &mut picks.exit);
+    if chamfer {
+        note(ui, "Chamfer points need closed model boundaries, zero tip offset and no tilt.");
+    }
+    typed_group(ui, u, START_GROUP, start, "the loop nearest this point is cut first, from where the point meets its line; a point far from every loop is refused by name", None, &mut picks.start);
+    typed_group(ui, u, EXIT_GROUP, exit, "the loop nearest this point is cut last, and its pass starts and stops where the point meets its line; a start and an exit at two places of one loop are refused by name", None, &mut picks.exit);
 }
 
 /// One typed pick group: a switch, the X and Y rows, a Clear button and
 /// what the pick does. `labels` is [switch, X, Y, clear].
-fn typed_group(ui: &mut Ui, u: Unit, title: &str, labels: [&str; 4], says: &str, list: &mut Vec<PathPick>) {
+pub(super) fn typed_group(ui: &mut Ui, u: Unit, title: &str, labels: [&str; 4], says: &str, pick: Option<(StartExitRole, &str)>, list: &mut Vec<PathPick>) {
     group(ui, title, None, |ui| {
+        if let Some((role, help)) = pick {
+            pick_row(ui, role, help);
+        }
         let mut stated = !list.is_empty();
         check_row(ui, labels[0], &mut stated);
         if stated {

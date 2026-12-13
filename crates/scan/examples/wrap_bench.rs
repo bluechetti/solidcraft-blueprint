@@ -2,6 +2,7 @@
 //! distances, the patches and their distance from the scan.
 //! `cargo run --example wrap_bench -p solidcraft-scan --profile fast -- scan.stl [tolerance] [max_patches]`
 #![allow(clippy::print_stderr)]
+use cad_geom::det::DetMath as _;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_scan::Scan;
@@ -52,6 +53,38 @@ fn main() {
                 std::fs::write(&path, text).expect("write the dump");
             }
             let c = &w.coarse;
+            // WRAP_FAR=path: every 20th scan point with its distance to the patches (each a 6 × 6
+            // grid of triangles) and to the coarse mesh, `x y z patches coarse` a line.
+            if let Ok(path) = std::env::var("WRAP_FAR") {
+                use solidcraft_geom::compare::TriangleTree;
+                const G: usize = 6;
+                let (mut grid, mut cells) = (Vec::new(), Vec::new());
+                for f in &w.faces {
+                    let base = grid.len() as u32;
+                    for j in 0..=G {
+                        for i in 0..=G {
+                            grid.push(f.eval(i as f64 / G as f64, j as f64 / G as f64).unwrap_or(Vec3::ZERO));
+                        }
+                    }
+                    let at = |i: usize, j: usize| base + (j * (G + 1) + i) as u32;
+                    for j in 0..G {
+                        for i in 0..G {
+                            cells.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+                            cells.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+                        }
+                    }
+                }
+                let (patches, coarse) = (TriangleTree::of(&grid, &cells), TriangleTree::of(&c.positions, &c.triangles));
+                let text: String = positions
+                    .iter()
+                    .step_by(20)
+                    .map(|p| {
+                        let d = |tree: &TriangleTree| tree.nearest(*p).map_or(f64::NAN, |(d, _)| d);
+                        format!("{:.3} {:.3} {:.3} {:.4} {:.4}\n", p.x, p.y, p.z, d(&patches), d(&coarse))
+                    })
+                    .collect();
+                std::fs::write(&path, text).expect("write the far points");
+            }
             // WRAP_COARSE=path: the coarse mesh as OBJ.
             if let Ok(path) = std::env::var("WRAP_COARSE") {
                 let mut text: String = c.positions.iter().map(|p| format!("v {:.17e} {:.17e} {:.17e}\n", p.x, p.y, p.z)).collect();
@@ -103,7 +136,7 @@ fn main() {
                     (0..3)
                         .map(|k| {
                             let (u, v) = (q[(k + 1) % 3] - q[k], q[(k + 2) % 3] - q[k]);
-                            (u.dot(v) / (u.len() * v.len()).max(1e-300)).clamp(-1.0, 1.0).acos().to_degrees()
+                            (u.dot(v) / (u.len() * v.len()).max(1e-300)).clamp(-1.0, 1.0).det_acos().to_degrees()
                         })
                         .fold(180.0, f64::min)
                 })
@@ -115,7 +148,7 @@ fn main() {
                     let q = t.map(|i| c.positions[i as usize]);
                     (0..3).any(|k| {
                         let (u, v) = (q[(k + 1) % 3] - q[k], q[(k + 2) % 3] - q[k]);
-                        (u.dot(v) / (u.len() * v.len()).max(1e-300)).clamp(-1.0, 1.0).acos().to_degrees() < 3.0
+                        (u.dot(v) / (u.len() * v.len()).max(1e-300)).clamp(-1.0, 1.0).det_acos().to_degrees() < 3.0
                     })
                 })
                 .count();
@@ -133,7 +166,7 @@ fn main() {
                 let (mut plo, mut phi) = (180.0f64, 0.0f64);
                 for (o, p, q) in [(0, 1, 4), (3, 2, 7), (15, 14, 11), (12, 13, 8)] {
                     let (u, v) = (net[p] - net[o], net[q] - net[o]);
-                    let a = (u.dot(v) / (u.len() * v.len()).max(1e-300)).clamp(-1.0, 1.0).acos().to_degrees();
+                    let a = (u.dot(v) / (u.len() * v.len()).max(1e-300)).clamp(-1.0, 1.0).det_acos().to_degrees();
                     plo = plo.min(a);
                     phi = phi.max(a);
                 }
@@ -155,7 +188,7 @@ fn main() {
                 let net = solidcraft_scan::surface_edit::points(f);
                 let ang = |o: usize, p: usize, q: usize| {
                     let (u, v) = (net[p] - net[o], net[q] - net[o]);
-                    (u.dot(v) / (u.len() * v.len()).max(1e-300)).clamp(-1.0, 1.0).acos().to_degrees()
+                    (u.dot(v) / (u.len() * v.len()).max(1e-300)).clamp(-1.0, 1.0).det_acos().to_degrees()
                 };
                 let chord = [ang(0, 3, 12), ang(3, 15, 0), ang(15, 12, 3), ang(12, 0, 15)].iter().copied().fold(180.0f64, f64::min);
                 let tangent = [ang(0, 1, 4), ang(3, 2, 7), ang(15, 14, 11), ang(12, 13, 8)].iter().copied().fold(180.0f64, f64::min);

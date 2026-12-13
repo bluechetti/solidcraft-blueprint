@@ -7,7 +7,8 @@
 #
 # A check has a target (`at_least` or `at_most`: the job is done at or past it) and the value
 # recorded (`now`). A run reports each check as met, short (not there yet, no worse than
-# recorded), better, or WORSE, which fails the run. Record new values with a reason:
+# recorded), better, or WORSE, which fails the run. A check with no target is a record: what a
+# route gives, written down and never judged. Record new values with a reason:
 #
 #     cargo xtask scan-jobs --scans DIR --record "why the numbers moved"
 #
@@ -29,6 +30,13 @@ licence = "Artec Group inc., CC BY (see tools/scan-corpus/README.md); used unmod
 name = "industrial-part"
 paths = ["industrial-part.obj", "artec-open/industrial-part.obj"]
 sha256 = "050092850f8e1c181cb482755eb67234af21f02f680d7f1fba5eb243ba7db443"
+from = "tools/scan-corpus/fetch-artec-corpus.sh"
+licence = "Artec Group inc., CC BY (see tools/scan-corpus/README.md); used unmodified"
+
+[[scan]]
+name = "water-pump"
+paths = ["water-pump.ply", "artec-open/water-pump.ply"]
+sha256 = "789be32cff90c1d3c5ad9d15d44c22e0800b341efb2b805946fbc900fc5aa661"
 from = "tools/scan-corpus/fetch-artec-corpus.sh"
 licence = "Artec Group inc., CC BY (see tools/scan-corpus/README.md); used unmodified"
 
@@ -72,15 +80,15 @@ step = 1
 value = "/sheets_share"
 at_most = 0.1
 now = 0.0161
-recorded = "2026-12-01: Fit Patches takes up to 100 control points each way with a tolerance"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
 [[job.check]]
 what = "the lower skin within 0.3 mm of its surface"
 step = 3
 value = "/within"
 at_least = 0.95
-now = 0.9717
-recorded = "2026-12-01: Fit Patches takes up to 100 control points each way with a tolerance"
+now = 0.9716
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
 [[job.check]]
 what = "the lower skin's surface does not fold"
@@ -88,7 +96,7 @@ step = 3
 value = "/folds"
 at_most = 0.0
 now = 0
-recorded = "2026-12-01: Fit Patches takes up to 100 control points each way with a tolerance"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
 [[job.check]]
 what = "the middle skin within 0.3 mm of its surface"
@@ -96,7 +104,7 @@ step = 4
 value = "/within"
 at_least = 0.95
 now = 0.9807
-recorded = "2026-12-01: Fit Patches takes up to 100 control points each way with a tolerance"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
 [[job.check]]
 what = "the middle skin's surface does not fold"
@@ -104,7 +112,7 @@ step = 4
 value = "/folds"
 at_most = 0.0
 now = 0
-recorded = "2026-12-01: Fit Patches takes up to 100 control points each way with a tolerance"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
 # The whole skin, up to its edges and creases (0.67 m²), as one surface.
 [[job.check]]
@@ -113,7 +121,7 @@ step = 6
 value = "/within"
 at_least = 0.95
 now = 0.9726
-recorded = "2026-12-01: Fit Patches takes up to 100 control points each way with a tolerance"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
 [[job.check]]
 what = "the whole skin's surface does not fold"
@@ -121,7 +129,7 @@ step = 6
 value = "/folds"
 at_most = 0.0
 now = 0
-recorded = "2026-12-01: Fit Patches takes up to 100 control points each way with a tolerance"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
 # The same kind of door from a cloud whose passes lie up to 10 mm apart. Nothing in SolidCraft
 # can line them up (the merged cloud keeps no pass for each point), and a surface fitted to it
@@ -144,14 +152,41 @@ step = 1
 value = "/sheets_share"
 at_least = 0.1
 now = 0.4208
-recorded = "2026-12-01: first recording, on scan-gaps at 625fe2a90d"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
-# A cast wheel: a turned barrel, freeform spokes, drilled stud holes. The whole rim as a solid,
-# built by Stack It along its axis.
+# A cast wheel: a turned barrel, freeform spokes, drilled stud holes. The whole rim as a solid.
+# A turned part with spokes is not stacked: it goes the revolved way (Revolve It, windows cut
+# between the spokes), the same steps as rim-revolve, held to what a fitment check needs.
 [[job]]
 name = "rim-whole"
 scan = "car-rim"
 person = "A model of the whole rim, for a fitment check."
+seconds_max = 1800
+steps = """
+[
+ {"command": "file.insert_mesh", "params": {"path": "{scan}"}},
+ {"command": "scan.quick_align", "params": {}},
+ {"command": "scan.tolerance", "params": {"tolerance": 0.2}},
+ {"command": "scan.find_all", "params": {"tolerance": 0.2}},
+ {"command": "scan.reconstruct", "params": {}},
+ {"command": "scan.revolve_it", "params": {}}
+]
+"""
+
+[[job.check]]
+what = "the scan within 0.2 mm of the rim built"
+step = 5
+value = "/fit/after/within"
+at_least = 0.9
+now = 0.8496
+recorded = "2026-12-12: the windows cut from the hub along their own walls before the spokes are lofted onto it"
+
+# The same wheel stacked along its axis by Stack It: the wrong shape of model for a wheel, kept
+# as a record of what slabs give. No target.
+[[job]]
+name = "rim-stacked"
+scan = "car-rim"
+person = "The rim built by Stack It, to see what stacking a wheel gives."
 seconds_max = 1800
 steps = """
 [
@@ -164,16 +199,15 @@ steps = """
 """
 
 [[job.check]]
-what = "the scan within 0.2 mm of the rim built"
+what = "the scan within 0.2 mm of the rim stacked"
 step = 4
 value = "/fit/after/within"
-at_least = 0.9
-now = 0.5295
-recorded = "2026-12-01: first recording, on scan-gaps at 625fe2a90d"
+now = 0.5828
+recorded = "2026-12-11: stacked along the axis held to the skin and the flat rings (0.053° from the skin's alone): the slabs fall at other heights (32, were 33), rms 0.490 mm (0.507), 58.3 % within (60.0)"
 
 # The same wheel by Revolve It: its turned body from the scan's own section through a spoke, the
-# windows between the spokes cut and patterned. The spokes are crowned, not turned, so a revolve
-# tops out near 75 % of this scan (SCAN-RESEARCH.md, rank 5).
+# windows between the spokes cut and patterned. The spokes are sculpted, not turned: about 15
+# points of this scan are out of a revolve's reach.
 [[job]]
 name = "rim-revolve"
 scan = "car-rim"
@@ -195,8 +229,8 @@ what = "the scan within 0.2 mm of the rim revolved"
 step = 5
 value = "/fit/after/within"
 at_least = 0.7
-now = 0.6186
-recorded = "2026-12-01: first recording, read from the same commands run in an engine test on the MacBook Air (0.3417 before the axis was held to the scan and the profile taken from the section)"
+now = 0.8496
+recorded = "2026-12-12: the windows cut from the hub along their own walls before the spokes are lofted onto it"
 
 # The same wheel by the automatic route, as a person who knows no tool's name would run it.
 [[job]]
@@ -216,20 +250,52 @@ what = "the scan within 0.2 mm of the model"
 step = 1
 value = "/verdict/scan_within"
 at_least = 0.9
-now = 0.9833
-recorded = "2026-12-01: Scan to CAD wraps a part its route builds badly (second try)"
+now = 0.846
+recorded = "2026-12-12: 2026-12-11: Scan to CAD keeps its rim (RE-UX) over the wheel's spoke roots: 84.6 %"
 
 [[job.check]]
 what = "the model within 0.2 mm of the scan"
 step = 1
 value = "/verdict/model_within"
 at_least = 0.9
-now = 0.9825
-recorded = "2026-12-01: Scan to CAD wraps a part its route builds badly (second try)"
+now = 0.8418
+recorded = "2026-12-12: 2026-12-11: Scan to CAD keeps its rim (RE-UX) over the wheel's spoke roots: 84.6 %"
 
 # The same wheel, for what the person came for: its bolt pattern (6 on 139.7, a 5.5 inch circle),
 # its stud holes of one size evenly round it, and its bore about the same middle. The mounting
 # face's flatness is not held here: it needs a point on the face.
+[[job]]
+name = "rim-copy"
+scan = "car-rim"
+person = "Copy this wheel as scanned."
+seconds_max = 2400
+steps = """
+[
+ {"command": "file.insert_mesh", "params": {"path": "{scan}"}},
+ {"command": "scan.to_cad", "params": {"tolerance": 0.2, "want": "exact"}}
+]
+"""
+
+# The wheel copied as scanned: the closest copy, a wrap over its whole scan, beside the rim the
+# automatic route builds as features (rim-automatic). Until 2026-12-10 Scan to CAD swapped its
+# features for this wrap unasked, and rim-automatic read the wrap (0.9864); since then it keeps
+# the features and the wrap is asked for, as the bracket's copy is.
+[[job.check]]
+what = "the scan within 0.2 mm of the model"
+step = 1
+value = "/verdict/scan_within"
+at_least = 0.9
+now = 0.9866
+recorded = "2026-12-12: 2026-12-12: the wheel copied as scanned, its wrap asked for (want: exact)"
+
+[[job.check]]
+what = "the model within 0.2 mm of the scan"
+step = 1
+value = "/verdict/model_within"
+at_least = 0.9
+now = 0.9863
+recorded = "2026-12-12: 2026-12-12: the wheel copied as scanned, its wrap asked for (want: exact)"
+
 [[job]]
 name = "rim-bolt-pattern"
 scan = "car-rim"
@@ -249,7 +315,7 @@ step = 3
 value = "/count"
 at_least = 6.0
 now = 6
-recorded = "2026-12-01: Bolt Pattern reads it in one step"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
 [[job.check]]
 what = "six stud holes (no more)"
@@ -257,7 +323,7 @@ step = 3
 value = "/count"
 at_most = 6.0
 now = 6
-recorded = "2026-12-01: Bolt Pattern reads it in one step"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
 [[job.check]]
 what = "the bolt circle within 0.3 mm of 139.7 (from below)"
@@ -265,7 +331,7 @@ step = 3
 value = "/pcd"
 at_least = 139.4
 now = 139.6363
-recorded = "2026-12-01: Bolt Pattern reads it in one step"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
 [[job.check]]
 what = "the bolt circle within 0.3 mm of 139.7 (from above)"
@@ -273,7 +339,7 @@ step = 3
 value = "/pcd"
 at_most = 140.0
 now = 139.6363
-recorded = "2026-12-01: Bolt Pattern reads it in one step"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
 [[job.check]]
 what = "the holes evenly round the circle, in degrees"
@@ -282,7 +348,7 @@ value = "/off_even"
 at_most = 0.2
 slack = 0.05
 now = 0.071
-recorded = "2026-12-01: Bolt Pattern reads it in one step"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
 [[job.check]]
 what = "the smallest stud hole within 0.1 mm of 18.5"
@@ -290,7 +356,7 @@ step = 3
 value = "/hole_diameter_least"
 at_least = 18.4
 now = 18.4993
-recorded = "2026-12-01: Bolt Pattern reads it in one step"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
 [[job.check]]
 what = "the largest stud hole within 0.1 mm of 18.5"
@@ -298,7 +364,7 @@ step = 3
 value = "/hole_diameter_most"
 at_most = 18.6
 now = 18.5431
-recorded = "2026-12-01: Bolt Pattern reads it in one step"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
 [[job.check]]
 what = "the bore's middle from the bolt circle's, in mm"
@@ -307,14 +373,91 @@ value = "/bore_off"
 at_most = 0.1
 slack = 0.03
 now = 0.0745
-recorded = "2026-12-01: Bolt Pattern reads it in one step"
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
 
-# A cast bracket with a bore, a square flange, four bolt holes and ribs, by the automatic route.
-# Its features hold 88 % of the scan, so the second try wraps it and the wrap is kept: close to
-# the scan, but a freeform body. The job after this one holds the editable model.
+# A cast bracket with a bore, a square flange, four bolt holes and ribs, by the automatic route,
+# asked for the closest copy: its features hold 88 % of the scan, so the wrap is kept, close to
+# the scan but a freeform body. (Asked for nothing, Scan to CAD keeps the features since
+# 2026-12-10.) The job after this one holds the editable model.
 [[job]]
 name = "bracket-copy"
 scan = "industrial-part"
+person = "Copy this as scanned."
+seconds_max = 1800
+steps = """
+[
+ {"command": "file.insert_mesh", "params": {"path": "{scan}"}},
+ {"command": "scan.to_cad", "params": {"tolerance": 0.2, "want": "exact"}}
+]
+"""
+
+[[job.check]]
+what = "the scan within 0.2 mm of the model"
+step = 1
+value = "/verdict/scan_within"
+at_least = 0.9
+now = 0.9998
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
+
+[[job.check]]
+what = "the model within 0.2 mm of the scan"
+step = 1
+value = "/verdict/model_within"
+at_least = 0.9
+now = 0.9998
+recorded = "2026-12-07: 2026-12-06: Stack It guards from the scan tolerance, slab ends found between slices"
+
+# The same bracket as features to edit: the automatic route's own model, with no second try.
+[[job]]
+name = "bracket-editable"
+scan = "industrial-part"
+person = "Copy this as scanned, as editable CAD."
+seconds_max = 1800
+steps = """
+[
+ {"command": "file.insert_mesh", "params": {"path": "{scan}"}},
+ {"command": "scan.to_cad", "params": {"tolerance": 0.2, "want": "editable"}},
+ {"command": "inspect.measure", "params": {"bodies": ["Group20242 Reconstructed"]}}
+]
+"""
+
+# Features a person can edit, not a slab for each slice: the same model met both shares as 23
+# slabs with 1,618 faces, every round a run of steps 0.4 mm apart (2026-12-07). By its loops it is
+# 19 features and their fillets.
+[[job.check]]
+what = "the model's faces (features, not a step for each slice)"
+step = 2
+value = "/bodies/0/faces"
+at_most = 400.0
+now = 302
+recorded = "2026-12-12: the boss's seven ribs lofted from their sections across (width, full-round crown, foot at the pocket floor), and fit_features searching after the rounds what is built after them"
+
+[[job.check]]
+what = "the scan within 0.2 mm of the model"
+step = 1
+value = "/verdict/scan_within"
+at_least = 0.9
+now = 0.9326
+recorded = "2026-12-12: the boss's seven ribs lofted from their sections across (width, full-round crown, foot at the pocket floor), and fit_features searching after the rounds what is built after them"
+
+[[job.check]]
+what = "the model within 0.2 mm of the scan"
+step = 1
+value = "/verdict/model_within"
+at_least = 0.9
+now = 0.8988
+recorded = "2026-12-12: the boss's seven ribs lofted from their sections across (width, full-round crown, foot at the pocket floor), and fit_features searching after the rounds what is built after them"
+
+# A water pump's housing: a thin-walled casting, 8.1 million triangles, no prism and no turned
+# part, so its model is a wrap. Until 2026-12-08 it got none: the wrap's pieces meet at one
+# point, which the sew refused ("bodies touch only at a vertex"), and Scan to CAD answered
+# "nothing was built" beside a wrap its route had kept. Open on it: the wrap is bound by the most
+# patches (the tolerance asks for about 30,000), the verdict is not done for eight places a
+# feature wide, and the wrapped body fails the kernel's validity check (27 edges up to 0.002 mm
+# off their surfaces; `scan.wrap_scan`'s own reply says so, this job does not read it).
+[[job]]
+name = "pump-copy"
+scan = "water-pump"
 person = "Copy this as scanned."
 seconds_max = 1800
 steps = """
@@ -329,42 +472,13 @@ what = "the scan within 0.2 mm of the model"
 step = 1
 value = "/verdict/scan_within"
 at_least = 0.9
-now = 0.9998
-recorded = "2026-12-01: Scan to CAD wraps a part its route builds badly (second try)"
+now = 0.968
+recorded = "2026-12-08: a wrap whose pieces meet at a point is sewn; Scan to CAD names the wrap its route made"
 
 [[job.check]]
 what = "the model within 0.2 mm of the scan"
 step = 1
 value = "/verdict/model_within"
 at_least = 0.9
-now = 0.9997
-recorded = "2026-12-01: Scan to CAD wraps a part its route builds badly (second try)"
-
-# The same bracket as features to edit: the automatic route's own model, with no second try.
-[[job]]
-name = "bracket-editable"
-scan = "industrial-part"
-person = "Copy this as scanned, as editable CAD."
-seconds_max = 1800
-steps = """
-[
- {"command": "file.insert_mesh", "params": {"path": "{scan}"}},
- {"command": "scan.to_cad", "params": {"tolerance": 0.2, "second_try": false}}
-]
-"""
-
-[[job.check]]
-what = "the scan within 0.2 mm of the model"
-step = 1
-value = "/verdict/scan_within"
-at_least = 0.9
-now = 0.8802
-recorded = "2026-12-01: Scan to CAD wraps a part its route builds badly (second try)"
-
-[[job.check]]
-what = "the model within 0.2 mm of the scan"
-step = 1
-value = "/verdict/model_within"
-at_least = 0.9
-now = 0.8542
-recorded = "2026-12-01: Scan to CAD wraps a part its route builds badly (second try)"
+now = 0.9583
+recorded = "2026-12-08: a wrap whose pieces meet at a point is sewn; Scan to CAD names the wrap its route made"

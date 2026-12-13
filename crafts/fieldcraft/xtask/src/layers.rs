@@ -55,13 +55,16 @@ pub const TABLE: &[(&str, Class)] = &[
     ("lbm", Class::Layer(2)),
     ("fcm", Class::Layer(2)),
     ("fv", Class::Layer(2)),
-    // L3: coupling between solvers (`fsi`, later).
+    // L3: a solver's step taken from the model (`fcm-step`, the grid solve SolidCraft links); coupling
+    // between solvers (`fsi`, later).
+    ("fcm-step", Class::Layer(3)),
     // L4 and up: the document, files, commands, UI.
     ("doc", Class::Layer(4)),
     ("io", Class::Layer(5)),
     ("engine", Class::Layer(6)),
     ("gpu", Class::Layer(7)),
     ("lbm-gpu", Class::Layer(7)),
+    ("fv-gpu", Class::Layer(7)),
     ("mesh-gpu", Class::Layer(7)),
     // L7: the 3D mouse's HID device layer (native only; empty on wasm32). It reads devices with
     // SolidCraft's shared crate through the UI kit, which brings egui and wgpu, so it sits with
@@ -82,7 +85,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     // The finite cell solver assembles into the implicit solver's sparse matrices and factors
     // with its Cholesky.
     &["solver", "fcm"],
-    // The finite-volume flow solver factors its pressure equation with the same Cholesky.
+    // The finite-volume flow solver takes the Cholesky pivot tolerance from the solver crate.
     &["solver", "fv"],
     // The window draws through the GPU crate's pipelines.
     &["gpu", "ui-egui"],
@@ -90,6 +93,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["gpu", "mcp"],
     // The lattice Boltzmann GPU backend opens its device with the GPU crate's adapter policy.
     &["gpu", "lbm-gpu"],
+    // The finite-volume GPU zone opens its device with the GPU crate's adapter policy too.
+    &["gpu", "fv-gpu"],
     // So does the projection smoothing GPU device.
     &["gpu", "mesh-gpu"],
     // The window reads the 3D mouse through its device layer.
@@ -250,6 +255,15 @@ pub fn check(crates: &[Crate]) -> Vec<Violation> {
             if d.name == c.name {
                 continue;
             }
+            // SolidCraft's crates are checked by name first, wherever they come from: a path
+            // dependency on a local checkout reads as "workspace" in the metadata, and must not
+            // slip past the rules for the git dependency.
+            if is_solidcraft_crate(&d.name) {
+                if !may_use_solidcraft(short_name(&c.name), &d.name) {
+                    out.push(Violation::SolidCraftOutsideGeometry { krate: c.name.clone(), dep: d.name.clone() });
+                }
+                continue;
+            }
             if d.workspace {
                 if class == Class::Standalone {
                     out.push(Violation::StandaloneHasWorkspaceDep { krate: c.name.clone(), dep: d.name.clone() });
@@ -275,8 +289,6 @@ pub fn check(crates: &[Crate]) -> Vec<Violation> {
                         }
                     }
                 }
-            } else if is_solidcraft_crate(&d.name) && !may_use_solidcraft(short_name(&c.name), &d.name) {
-                out.push(Violation::SolidCraftOutsideGeometry { krate: c.name.clone(), dep: d.name.clone() });
             } else if layer < UI_MIN_LAYER && is_ui_crate(&d.name) {
                 out.push(Violation::UiBelowUiLayer { krate: c.name.clone(), dep: d.name.clone(), layer });
             }
@@ -457,6 +469,26 @@ mod tests {
         for app in ["fieldcraft", "fieldcraft-cli", "xtask"] {
             assert!(check(&[c(app, &[("egui", Normal, false), ("fieldcraft-ui-egui", Normal, true)])]).is_empty());
         }
+    }
+
+    #[test]
+    fn a_path_dependency_on_solidcraft_is_checked_like_the_git_one() {
+        // A local checkout of SolidCraft gives its crates a "path" in the metadata.
+        let meta: Value = serde_json::from_str(
+            r#"{"packages":[
+                {"name":"fieldcraft-geometry","dependencies":[
+                    {"name":"solidcraft-space-mouse","kind":null,"path":"/x/solidcraft/crates/space-mouse"},
+                    {"name":"solidcraft-kernel","kind":null,"path":"/x/solidcraft/crates/kernel"}]},
+                {"name":"fieldcraft-spacemouse-hid","dependencies":[
+                    {"name":"solidcraft-ui-kit","kind":null,"path":"/x/solidcraft/crates/ui-kit"}]}
+            ]}"#,
+        )
+        .unwrap();
+        let v = check(&from_metadata(&meta).unwrap());
+        assert!(
+            matches!(&v[..], [Violation::SolidCraftOutsideGeometry { krate, dep }] if krate == "fieldcraft-geometry" && dep == "solidcraft-space-mouse"),
+            "{v:?}"
+        );
     }
 
     #[test]

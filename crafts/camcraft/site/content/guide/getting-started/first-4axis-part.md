@@ -29,13 +29,15 @@ camcraft-cli process examples/first-4axis-part.camproj -o first-4axis-part.nc
 ```
 
 Continuous 4-axis work, where A turns during the cut, is a different job
-and is not walked through here. `tormach.cps` posts it (issue #796). Four
+and is not walked through here. `tormach.cps` posts it. Four
 hand-written motion tests in the PathPilot simulator confirm the control
 behavior. The posted continuous program still needs a simulator run and a
 hardware check. See
 [Your first continuous 4-axis program](@/guide/getting-started/first-continuous-4axis-part.md),
 [Continuous 4-axis](@/guide/multi-axis/continuous-4-axis.md) and
 [What the post refuses](#what-the-post-refuses) below.
+
+The walkthrough puts the chuck on the left side of the table. For a rotary on the right side, see [A rotary on the right side of the table](@/guide/multi-axis/continuous-4-axis.md#a-rotary-on-the-right-side-of-the-table).
 
 ## The part and how it is held
 
@@ -121,6 +123,10 @@ Make two tools:
 | **Spindle rpm** | 6000 | 8000 |
 | Feed (in/min) | 15 | 8 |
 
+T1 is a 1/4 in flat end mill. Its flat end makes each shallow flat in one pass.
+T2 is a 1/8 in flat end mill. Its diameter matches the cross slot width.
+Keep the saved names `EM 1/4` and `EM 1/8` in the table above.
+
 Choose **Add tool** for each one. The tools post as T1 and T2, in list
 order. If your machine's tool table uses other numbers, set
 **Tool number** on each tool (0 takes the next unused number). See
@@ -128,7 +134,7 @@ order. If your machine's tool table uses other numbers, set
 
 ## The five operations
 
-Each operation is a {{ <icon name="op-slot" /> }} **Slot** from the **Milling 2D** group: one straight
+Each operation is a {{ <icon name="op-slot" /> }} **Slot** from the **2D** workflow tab: one straight
 pass between two typed points. For each row of the tables below:
 
 1. Add a **Slot**. Set its **Tool**, and keep **Source** on Stock.
@@ -202,14 +208,16 @@ When you post, CamCraft runs these checks on the indexed program:
 - **Shank and holder.** The tool's shank and holder are read against the
   stock and the part along the tilted moves.
 
-The stock simulation does not judge a tilted program. {{ <icon name="act-simulate" /> }} **Simulate**
-and **Deviate** report a refusal for the stock, and the post result says:
+The stock display can show material removal by the tilted tool. The stock
+verdict does not judge a tilted program. A picture from {{ <icon name="act-simulate" /> }} **Simulate**
+is not a gouge check. **Deviate** and the post result report that the stock
+was not judged. The post result says:
 
 ```text
 stock sim did not judge this program: Flat A-90: move 2: posed moves are not modelled by the column engine (its atoms stand upright on +Z; a tilted tool cut upright is a wrong verdict)
 ```
 
-This is a statement that the cut was not simulated. It is not a pass. The
+This is a statement that the stock was not judged. It is not a pass. The
 program still posts. The proof for this part is the PathPilot simulator and
 an air cut, below. See [Checks](@/guide/multi-axis/checks.md).
 
@@ -226,6 +234,7 @@ The program starts in inches, changes to T1 and makes the first index:
 (Tormach 770MX + microARC 4)
 G20 G17 G90 G91.1 G94 G40 G49 G80
 G64 P0.001
+(SETUP: Setup1)
 (OPERATION: Flat A-90 - SLOT - G54)
 G17 G90 G54 G40 G49 G80
 (T1 EM 1/4 - FLAT END MILL D0.25)
@@ -247,8 +256,6 @@ G0 X-0.9 Y0 Z0.4537
 G1 X-0.9 Y0 Z0.355 F4
 G1 X-0.4 Y0 Z0.355 F15
 G0 X-0.4 Y0 Z0.875
-M9
-M5
 ```
 
 Read it in this order:
@@ -261,6 +268,9 @@ Read it in this order:
 - **The cut.** After the index, Z is the distance from the centreline.
   At A-90 the tool centre travels from X-0.9 to X-0.4 at Z0.355.
   The bar's skin at Z0.375 is the top of stock.
+- The spindle stays on. The four flats use T1 at 6000 rpm. Between
+  them the program writes no `M5`, no new `S6000 M3` and no `M9`. Only the
+  index lifts Z to the top of travel.
 
 Each index brings its face to the tool. Compare the X endpoints and Z
 height in the two `G1` lines of each flat. Y stays zero because each pass
@@ -384,7 +394,7 @@ that your table turns. Do these steps in order:
 
 ## What the post refuses
 
-`tormach.cps` indexes A between operations. Since issue #796 it also posts an
+`tormach.cps` indexes A between operations. It also posts an
 operation that turns A while it cuts (continuous 4-axis, for example Rotary
 Parallel): A keeps counting past 360, and the moves that turn A run in `G93`.
 It refuses these cases by name and writes no file:
@@ -397,8 +407,7 @@ It refuses these cases by name and writes no file:
 | An A angle outside the machine file's travel | `is beyond the A axis travel` |
 | An arc in an indexed operation | `arc on an indexed A` ... `the indexed frame posts lines only` |
 
-Continuous 4-axis output for the microARC 4 is new in issue
-[#796](https://github.com/NeoTech/Camcraft/issues/796). Four hand-written
+Continuous 4-axis output for the microARC 4 is supported. Four hand-written
 motion tests in the PathPilot simulator confirm the control behavior. The
 posted continuous program still needs a simulator run and a hardware check.
 Air-cut a continuous program slowly before you cut with it.
@@ -411,7 +420,8 @@ Other limits of indexed work today:
 
 ## Images to add
 
-When the reproducible UI renders are on `main`, add these images:
+Headless UI capture is available. These guide images still need to be
+captured and checked:
 
 - The bar, the stock box and the work offset on the A centreline.
 - The Heights tab with **Tilted plane (3+2)** ticked for Flat A90.

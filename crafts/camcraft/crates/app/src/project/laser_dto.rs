@@ -6,6 +6,8 @@
 
 use super::*;
 
+use super::plasma_leads_dto::{ContourLeadDto, LeadKeys, LeadStyleDto};
+
 use crate::operation::{JetLead, JetSide, LaserOp};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -32,10 +34,30 @@ pub struct LaserDto {
     pub linearize: Option<f64>,
     #[serde(default, skip_serializing_if = "PathPicksDto::is_empty")]
     pub picks: PathPicksDto,
+    /// #4584: absent = no corner loops, no overcut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_loops: Option<CornerLoopsDto>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub overcut: f64,
+    /// #5107: the lead plan, on the keys of the plasma profile; each
+    /// absent is the cut of an earlier file.
+    #[serde(default, skip_serializing_if = "LeadStyleDto::is_arc")]
+    pub lead_in_style: LeadStyleDto,
+    #[serde(default, skip_serializing_if = "LeadStyleDto::is_arc")]
+    pub lead_out_style: LeadStyleDto,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub corner_start: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_start: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contour_leads: Vec<ContourLeadDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut_sequence: Vec<u32>,
 }
 
 impl LaserDto {
     pub(super) fn from_op(p: &LaserOp) -> Self {
+        let leads = LeadKeys::from_plan(&p.leads);
         LaserDto {
             clearance_z: p.clearance_z.into(),
             top_z: p.top_z.into(),
@@ -60,6 +82,25 @@ impl LaserDto {
             pierce_time: p.pierce_time,
             linearize: p.linearize,
             picks: PathPicksDto::from_picks(&p.picks),
+            corner_loops: p.finish.corner_loops.map(CornerLoopsDto::from_loops),
+            overcut: p.finish.overcut,
+            lead_in_style: leads.lead_in_style,
+            lead_out_style: leads.lead_out_style,
+            corner_start: leads.corner_start,
+            edge_start: leads.edge_start,
+            contour_leads: leads.contour_leads,
+            cut_sequence: leads.cut_sequence,
+        }
+    }
+
+    fn lead_keys(&self) -> LeadKeys {
+        LeadKeys {
+            lead_in_style: self.lead_in_style,
+            lead_out_style: self.lead_out_style,
+            corner_start: self.corner_start,
+            edge_start: self.edge_start,
+            contour_leads: self.contour_leads.clone(),
+            cut_sequence: self.cut_sequence.clone(),
         }
     }
 
@@ -88,6 +129,8 @@ impl LaserDto {
             pierce_time: self.pierce_time,
             linearize: self.linearize,
             picks: self.picks.to_picks(),
+            finish: finish_of(self.corner_loops, self.overcut),
+            leads: self.lead_keys().to_plan(),
         })
     }
 }

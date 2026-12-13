@@ -6,7 +6,7 @@
 //! Provenance: our own ECS helper, the `step_source` pattern; the digest is
 //! the kernel's FIPS 180-4 SHA-256.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use flecs_ecs::core::EntityViewGet;
 use flecs_ecs::prelude::{Entity, World};
@@ -16,6 +16,11 @@ use crate::schema::ModelSource;
 /// The largest SHA-256 hex text a file may hold for one source (64 chars).
 const DIGEST_LEN: usize = 64;
 
+fn identity(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+        .map_err(|error| std::io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+}
+
 /// The source recorded on `entity`, if the model is linked.
 #[must_use]
 pub fn of(world: &World, entity: &Entity) -> Option<ModelSource> {
@@ -23,6 +28,25 @@ pub fn of(world: &World, entity: &Entity) -> Option<ModelSource> {
         .entity_view(world)
         .try_get::<&ModelSource>(|s| s.clone())
         .filter(|s| !s.path.is_empty())
+}
+
+/// Every model linked to `path`, with each model's original link text.
+/// The caller can therefore update every copy and preserve relative links.
+pub fn linked_models_at(
+    world: &World,
+    path: &Path,
+    project: Option<&Path>,
+) -> std::io::Result<Vec<(String, ModelSource)>> {
+    let opened = identity(path)?;
+    let mut links = Vec::new();
+    for (name, entity) in crate::model::model_entities(world) {
+        let Some(source) = of(world, &entity) else { continue };
+        let linked = identity(&resolve(&source, project))?;
+        if linked == opened {
+            links.push((name, source));
+        }
+    }
+    Ok(links)
 }
 
 /// Link (`Some`) or unlink (`None`) `entity`.

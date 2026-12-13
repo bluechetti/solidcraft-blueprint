@@ -2,8 +2,7 @@
 //! a laser cutter only (the family door both ways), generation over a
 //! holed plate (hole first, pierces in the scrap, every note in the
 //! laser's words), the tool doors, undo / redo, the project round trip,
-//! the laser machine check, and the post and sim refusals that hold
-//! until the laser post exists.
+//! and the laser machine check. The post is pinned in `laser_post.rs`.
 //! Provenance: our own tests over our own fixtures; the sheet rules
 //! they pin are cited in `crates/motion/src/laser/mod.rs`.
 
@@ -20,7 +19,7 @@ use camcraft_app::stock::StockShape;
 use camcraft_app::world::new_world;
 use camcraft_tools::laser::laser_tool;
 
-const HEAD: &str = "Beam";
+pub(super) const HEAD: &str = "Beam";
 
 fn ring(h: f64, z: f64) -> [Point3; 4] {
     [Point3::new(-h, -h, z), Point3::new(h, -h, z), Point3::new(h, h, z), Point3::new(-h, h, z)]
@@ -46,7 +45,7 @@ fn walls(r: f64, z0: f64, z1: f64, outward: bool, out: &mut Vec<Triangle>) {
 }
 
 /// A 40x40x3 plate with a 10x10 square hole through it.
-fn holed_plate() -> Mesh {
+pub(super) fn holed_plate() -> Mesh {
     let mut f = Vec::new();
     annulus(ring(20.0, 3.0), ring(5.0, 3.0), true, &mut f);
     annulus(ring(20.0, 0.0), ring(5.0, 0.0), false, &mut f);
@@ -55,9 +54,9 @@ fn holed_plate() -> Mesh {
     Mesh::from_facets(f)
 }
 
-const LASER: &str = r#"{"general":{"model":"Laser test","kind":"laser"},"kinematics":{"default":{"parts":[{"name":"X","type":"linear","travel":{"min":-100,"max":360}},{"name":"Y","type":"linear","travel":{"min":-150,"max":150}},{"name":"Z","type":"linear","travel":{"min":-20,"max":60}},{"name":"laser head","type":"head"}]}},"controller":{"synced_configuration":{"parts":{"X":{"coordinate":0,"max_normal_speed":10000},"Y":{"coordinate":1,"max_normal_speed":10000},"Z":{"coordinate":2,"max_normal_speed":1000}}}}}"#;
+pub(super) const LASER: &str = r#"{"general":{"model":"Laser test","kind":"laser"},"kinematics":{"default":{"parts":[{"name":"X","type":"linear","travel":{"min":-100,"max":360}},{"name":"Y","type":"linear","travel":{"min":-150,"max":150}},{"name":"Z","type":"linear","travel":{"min":-20,"max":60}},{"name":"laser head","type":"head"}]}},"controller":{"synced_configuration":{"parts":{"X":{"coordinate":0,"max_normal_speed":10000},"Y":{"coordinate":1,"max_normal_speed":10000},"Z":{"coordinate":2,"max_normal_speed":1000}}}}}"#;
 
-fn laser_op() -> LaserOp {
+pub(super) fn laser_op() -> LaserOp {
     LaserOp {
         clearance_z: Height::fixed(10.0),
         top_z: Height::fixed(3.0),
@@ -75,11 +74,13 @@ fn laser_op() -> LaserOp {
         pierce_time: 0.4,
         linearize: None,
         picks: Default::default(),
+        finish: Default::default(),
+        leads: Default::default(),
     }
 }
 
 /// A laser document: the laser cutter mounted, the head, the plate.
-fn laser_doc() -> (World, History) {
+pub(super) fn laser_doc() -> (World, History) {
     let world = new_world();
     let mut h = History::default();
     let m = machine::parse_mch(LASER).expect("valid laser");
@@ -90,12 +91,12 @@ fn laser_doc() -> (World, History) {
     (world, h)
 }
 
-fn cut(world: &World, h: &mut History, params: OpParams) {
+pub(super) fn cut(world: &World, h: &mut History, params: OpParams) {
     h.execute(world, CreateOperation::new(world, "Laser1", HEAD, SrcRef::Entity("plate".into()), params).expect("op"));
     h.execute(world, GenerateOperation::new(world, "Laser1").expect("generates"));
 }
 
-fn path(world: &World) -> camcraft_app::cl::Toolpath {
+pub(super) fn path(world: &World) -> camcraft_app::cl::Toolpath {
     let e = model::find_by_name(world, "Laser1").expect("op");
     model::toolpath_of(world, &e).expect("generated").path
 }
@@ -197,18 +198,33 @@ fn the_op_round_trips_byte_identically() {
     assert_eq!(first, second, "byte-identical");
 }
 
+/// #4584: the laser cut takes corner loops and the contour overcut
+/// through the commands and the project file, in the laser's voice.
 #[test]
-fn the_post_and_the_stock_sim_refuse_laser_work_by_name() {
+fn corner_loops_and_the_overcut_edit_generate_and_round_trip() {
+    use camcraft_app::sheet::{ContourFinish, CornerLoops, LoopShape};
     let (world, mut h) = laser_doc();
     cut(&world, &mut h, OpParams::LaserProfile(laser_op()));
-    let report = camcraft_app::posting::verification_report(&world);
-    let refusal = report.problems.iter().find(|p| p.contains("Laser1") && p.contains("laser posting is unavailable"))
-        .unwrap_or_else(|| panic!("the laser operation must be refused by name: {:?}", report.problems));
-    for missing in ["beam on/off", "power records", "pierce dwell"] {
-        assert!(refusal.contains(missing), "{refusal}");
-    }
-    let Err(sim) = camcraft_app::stock_sim::simulate_document(&world) else {
-        panic!("the sim refuses laser removal");
+    let finish = ContourFinish { corner_loops: Some(CornerLoops { min_angle: 60.0, size: 1.0, shape: LoopShape::Arc }), overcut: 0.5 };
+    let p1 = OpParams::LaserProfile(LaserOp { finish, ..laser_op() });
+    h.execute(&world, EditOperationParams::new(&world, "Laser1", p1.clone()).expect("edit"));
+    let stamp = |finish| {
+        let p = OpParams::LaserProfile(LaserOp { finish, ..laser_op() });
+        camcraft_app::operation::current_stamp(&world, HEAD, &SrcRef::Entity("plate".into()), &p, "Laser1", None).map(|g| g.0).expect("stamp")
     };
-    assert!(sim.contains("Laser1: laser stock removal is not judged"), "{sim}");
+    assert_ne!(stamp(ContourFinish::default()), stamp(finish), "the stamp digests the loops and the overcut");
+    h.execute(&world, GenerateOperation::new(&world, "Laser1").expect("generates"));
+    let notes = path(&world).notes;
+    assert!(notes.iter().any(|n| n.starts_with("laser: ") && n.contains("takes 4 corner loop(s) in the scrap (arc")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.starts_with("laser: ") && n.contains("is cut on 0.500 mm past its start (overcut)")), "{notes:?}");
+    let file = std::env::temp_dir().join(format!("camcraft_laser_finish_{}.ccam", std::process::id()));
+    camcraft_app::project::save(&world, &file).expect("save");
+    let again = new_world();
+    camcraft_app::project::load(&again, &file).expect("load");
+    let _ = std::fs::remove_file(&file);
+    let loaded = model::find_by_name(&again, "Laser1").and_then(|e| model::operation_of(&again, &e)).map(|o| o.params);
+    assert_eq!(loaded, Some(p1));
+    let op = OpParams::LaserProfile(LaserOp { finish: ContourFinish { corner_loops: Some(CornerLoops { size: 0.0, ..finish.corner_loops.expect("loops") }), ..finish }, ..laser_op() });
+    let why = format!("{:?}", EditOperationParams::new(&world, "Laser1", op).err().expect("refused"));
+    assert!(why.contains("Laser Profile: the corner loop size must be a positive number"), "{why}");
 }

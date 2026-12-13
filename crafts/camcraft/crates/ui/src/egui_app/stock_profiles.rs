@@ -1,5 +1,5 @@
-//! The Stock page's "DXF profiles" group (#1863): the "Add DXF profile…"
-//! door, and one row per profile placed on the active setup's stock with
+//! The Stock page's Profiles group (#1863, #2679): add a profile from DXF
+//! or typed text, and edit one row per profile placed on the active setup's stock with
 //! its placement (X, Y on the stock top and a turn about its normal),
 //! Hide / Show and Delete. A placement edit is a draft until "Place
 //! profile" queues one `MoveSketch`; Delete queues one `DeleteEntity`.
@@ -15,24 +15,32 @@ use camcraft_app::{model, setup, sketch};
 use crate::state::{CommandKind, State};
 
 use super::fields::{num, num_plain, numeric};
-use super::layout::{named_by, prop_grid};
+use super::layout::{named_by, note, prop_grid};
 
 /// The door's label (also what the structural tests read).
 pub(crate) const ADD_LABEL: &str = "Add DXF profile…";
 
 pub(super) fn profiles_group(ui: &mut Ui, state: &mut State) {
     let active = setup::active(&state.world);
-    let has_face = sketch::face_frame(&state.world, active.as_deref()).is_some();
-    let add = ui
-        .add_enabled(has_face, egui::Button::new(ADD_LABEL))
-        .on_hover_text("Place a DXF drawing on the top of this stock, as a profile for 2D, plasma and wire EDM operations")
-        .on_disabled_hover_text("make a stock first - a DXF profile is placed on the stock top");
-    if add.clicked() {
-        state.pending.push_back(CommandKind::AddDxfProfileDialog);
-    }
+    let disabled_help = match sketch::stock_face(&state.world, active.as_deref()) {
+        Ok(Some(_)) => None,
+        Ok(None) => Some("Make a stock first to place text on its top face."),
+        Err(why) => Some(why),
+    };
+    ui.horizontal_wrapped(|ui| {
+        let add = ui
+            .add_enabled(disabled_help.is_none(), egui::Button::new(ADD_LABEL))
+            .on_hover_text("Place a DXF drawing on the top of this stock, as a profile for 2D, plasma and wire EDM operations")
+            .on_disabled_hover_text("make a stock first - a DXF profile is placed on the stock top");
+        if add.clicked() {
+            state.pending.push_back(CommandKind::AddDxfProfileDialog);
+        }
+        super::stock_text::text_button(ui, state, disabled_help);
+    });
+    super::stock_text::text_form(ui, state, disabled_help);
     let names = sketch::placed_in(&state.world, active.as_deref());
     if names.is_empty() {
-        ui.label(RichText::new("No DXF profiles on this stock.").weak());
+        note(ui, "No profiles on this stock.");
         return;
     }
     for name in names {
@@ -51,6 +59,9 @@ fn profile_row(ui: &mut Ui, state: &mut State, name: &str) {
     let mut draft = state.sketch_ui.drafts.get(name).copied().unwrap_or(placed);
     ui.separator();
     ui.label(RichText::new(name).strong());
+    if let Some(warning) = crate::off_stock_memo::off_stock_warning(&state.world, u, name) {
+        ui.colored_label(super::colorvision::text_inks(ui, &state.world).warn, warning);
+    }
     if let Some(recipe) = profile.recipe {
         super::stock_quick_op::recipe_fields(ui, state, name, entity.0, recipe);
     }
@@ -81,6 +92,62 @@ fn profile_row(ui: &mut Ui, state: &mut State, name: &str) {
         }
         if ui.button("Delete profile").clicked() {
             state.pending.push_back(CommandKind::DeleteByName(name.to_owned()));
+        }
+    });
+    // #4476: this profile's circles as the hole pattern's points.
+    let fill = ui
+        .button("Use circle centres")
+        .on_hover_text("Fill the Hole pattern form with the centres and the diameter of this profile's circles");
+    if fill.clicked() {
+        super::stock_quick_op::hole_pattern_run::fill_from_sketch(ui.ctx(), state, name);
+    }
+    chain_edit(ui, state, name, &profile);
+}
+
+/// The most chain rows one profile row lists (a big drawing stays usable).
+const MAX_CHAIN_ROWS: usize = 100;
+
+/// #5049: tick chains, name a layer and "Move chains to layer", or
+/// "Split into parts": each button queues one undoable command; a
+/// refusal shows as the page's setup error.
+fn chain_edit(ui: &mut Ui, state: &mut State, name: &str, profile: &camcraft_app::schema::Sketch) {
+    let chains = profile.data.chains();
+    let rows: Vec<_> = chains.all().take(MAX_CHAIN_ROWS).map(|c| (c.id(), c.is_closed(), c.layer().to_owned())).collect();
+    let total = chains.closed.len() + chains.open.len();
+    if total > rows.len() {
+        ui.label(RichText::new(format!("{name}: first {} of {total} chains listed", rows.len())).weak());
+    }
+    let mut picks = state.sketch_ui.chain_picks.get(name).cloned().unwrap_or_default();
+    for (i, (id, closed, layer)) in rows.iter().enumerate() {
+        let mut on = picks.contains(id);
+        let label = format!("{name} chain {} · {} · {layer}", i + 1, if *closed { "closed" } else { "open" });
+        if ui.checkbox(&mut on, label).changed() {
+            if on {
+                picks.insert(*id);
+            } else {
+                picks.remove(id);
+            }
+        }
+    }
+    if picks.is_empty() {
+        state.sketch_ui.chain_picks.remove(name);
+    } else {
+        state.sketch_ui.chain_picks.insert(name.to_owned(), picks.clone());
+    }
+    let mut layer = state.sketch_ui.layer_drafts.get(name).cloned().unwrap_or_default();
+    prop_grid(ui, &format!("stock_profile_layer_grid_{name}"), |ui| {
+        let l = ui.label("Target layer");
+        ui.add(egui::TextEdit::singleline(&mut layer)).labelled_by(l.id);
+        ui.end_row();
+    });
+    state.sketch_ui.layer_drafts.insert(name.to_owned(), layer.clone());
+    ui.horizontal(|ui| {
+        if ui.button("Move chains to layer").clicked() {
+            let chains = picks.iter().copied().collect();
+            state.pending.push_back(CommandKind::MoveChainsToLayer { name: name.to_owned(), chains, layer: layer.clone() });
+        }
+        if ui.button("Split into parts").clicked() {
+            state.pending.push_back(CommandKind::SplitSketch { name: name.to_owned() });
         }
     });
 }

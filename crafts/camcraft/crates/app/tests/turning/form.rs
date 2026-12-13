@@ -128,7 +128,7 @@ fn machine(word: &str) -> Machine {
 /// A document the form kind lives in: the formed bar AND a smooth
 /// wall in bar-sized stock, the lathe mounted, the catalog crown
 /// gauge (and the other lathe steel) on the rack.
-fn form_world() -> (World, History) {
+pub(super) fn form_world() -> (World, History) {
     let world = new_world();
     let mut history = History::default();
     history.execute(
@@ -154,7 +154,7 @@ fn form_world() -> (World, History) {
     (world, history)
 }
 
-fn form_params() -> OpParams {
+pub(super) fn form_params() -> OpParams {
     OpParams::FormTurning {
         tolerance: 0.05,
         clearance_z: Height::fixed(24.0),

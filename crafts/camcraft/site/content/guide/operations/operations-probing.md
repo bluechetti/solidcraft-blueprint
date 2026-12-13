@@ -75,8 +75,9 @@ contact. Then the result: with **Set G54..G59** the found position is
 written into that work offset; with **Report and stop** nothing is set.
 Either way, a found position further than **Tolerance** from the model
 stops the program with a message, and a touch that finds nothing alarms.
-The Fanuc, Haas, Heidenhain, Sinumerik, Mazak, Doosan, Tormach and Carvera
-posts write probing; a post script that cannot is refused by name
+The Fanuc, Haas, Sinumerik, Mazak, Doosan DNM and Tormach posts write
+probing. The Heidenhain and Carvera posts refuse probing. A post script
+that cannot write a probing move is refused by name
 ("probing: this post script does not define onProbeMove - it cannot write
 a probing (skip) move, so the probe operation is refused").
 

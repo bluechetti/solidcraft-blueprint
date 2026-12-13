@@ -38,6 +38,7 @@ fn params() -> PlasmaParams {
         rules: Default::default(),
         tabs: None,
         leads: Default::default(),
+        finish: Default::default(),
     }
 }
 

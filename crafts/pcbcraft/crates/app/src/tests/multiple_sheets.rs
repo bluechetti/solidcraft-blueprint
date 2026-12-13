@@ -178,7 +178,7 @@ fn different_sheets_in_split_panes_keep_edits_and_net_inspection_local() {
     assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(power)));
     assert_eq!(h.state().views.view(first).unwrap().camera.saved_state(), before);
     assert!(h.state().views.view(first).unwrap().schematic.selection.is_empty());
-    click(&mut h, "Toggle Net Inspector");
+    toggle_net_inspector(&mut h);
     h.get_by_label("R2.1");
     h.get_by_label("R2.2");
     assert!(h.query_by_label("R1.1").is_none());
@@ -504,8 +504,11 @@ fn paper_preferences_are_optional_and_cancelable() {
         click(&mut h, "Preferences");
         assert!(h.get_by_role_and_label(egui::Role::ColorWell, "Sheet color").accesskit_node().is_disabled());
         assert!(!h.get_by_role_and_label(egui::Role::ColorWell, "Canvas color").accesskit_node().is_disabled());
+        let hint = "The page and the area around it both use the canvas color.";
+        assert!(h.query_by_label(hint).is_some(), "Uniform says what surrounds the page");
         click(&mut h, "Shaded");
         assert_eq!(h.state().preferences.schematic_paper_background, PaperBackground::Shaded);
+        assert!(h.query_by_label(hint).is_none());
         click(&mut h, "Custom");
         assert!(!h.get_by_role_and_label(egui::Role::ColorWell, "Sheet color").accesskit_node().is_disabled());
         h.get_by_role_and_label(egui::Role::ColorWell, "Canvas color").click();

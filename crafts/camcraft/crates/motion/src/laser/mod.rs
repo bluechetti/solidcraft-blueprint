@@ -20,10 +20,10 @@
 use crate::cl::Toolpath;
 use crate::geo2d::{Loop, Point2, Region};
 use crate::machining2d::GenError;
-use crate::sheet::Voice;
-use crate::waterjet::{waterjet_profile, WaterjetParams};
+use crate::sheet::{ContourFinish, Voice};
+use crate::waterjet::{waterjet_profile_on_plate, WaterjetParams};
 
-pub use crate::waterjet::{AutoTabs, JetTabs, LeadShape, OpenSide, TabOverride};
+pub use crate::waterjet::{AutoTabs, ContourLead, JetTabs, LeadPlan, LeadShape, LeadStyle, OpenSide, TabOverride};
 
 /// Everything the generator reads, resolved to plain numbers (mm,
 /// mm/min, seconds, percent).
@@ -59,6 +59,11 @@ pub struct LaserParams {
     /// How much coarser than the importer's promise the model is, mm
     /// (#1053).
     pub model_excess: f64,
+    /// Corner loops and the overcut of each closed contour with no
+    /// tabs (#4584).
+    pub finish: ContourFinish,
+    /// The sheet lead plan (#4586, #5107), read as the waterjet reads it.
+    pub leads: LeadPlan,
 }
 
 impl LaserParams {
@@ -83,6 +88,8 @@ impl LaserParams {
             cut_z: self.cut_z,
             model_excess: self.model_excess,
             voice: Voice::LASER,
+            finish: self.finish,
+            leads: self.leads.clone(),
         }
     }
 
@@ -104,10 +111,16 @@ impl LaserParams {
 /// empty region the part is read from the closed contours by nesting
 /// parity and judged all the same (#4802, said in the notes).
 pub fn laser_profile(loops: &[Loop], chains: &[Vec<Point2>], part: &Region, p: &LaserParams) -> Result<Toolpath, GenError> {
+    laser_profile_on_plate(loops, chains, part, p, None)
+}
+
+/// [`laser_profile`] on a sheet whose outline is known (#5107): an edge
+/// start reads `plate`; `None` with an edge start is refused by name.
+pub fn laser_profile_on_plate(loops: &[Loop], chains: &[Vec<Point2>], part: &Region, p: &LaserParams, plate: Option<&Region>) -> Result<Toolpath, GenError> {
     p.door()?;
-    let mut path = waterjet_profile(loops, chains, part, &p.as_sheet())?;
+    let mut path = waterjet_profile_on_plate(loops, chains, part, &p.as_sheet(), plate)?;
     path.notes.push(format!(
-        "laser: requested power {:.1} % of the source's maximum at {:.0} mm/min; no power record is posted yet",
+        "laser: requested power {:.1} % of the source's maximum at {:.0} mm/min",
         p.power, p.feed
     ));
     Ok(path)

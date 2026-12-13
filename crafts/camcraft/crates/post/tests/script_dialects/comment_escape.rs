@@ -9,7 +9,8 @@
 //! blocks, and the LinuxCNC G-code manual's active comments.
 //!
 //! Gate map (#594): covers post::post (the seven assets/posts/*.cps
-//! header and comment helpers, the PRELUDE's writeComment default).
+//! header and comment helpers, the PRELUDE's writeComment default; #5421:
+//! the grbl, grblhal, fluidnc and carvera cleaners).
 //! Lane shape (M4.4): all tests here run in milliseconds.
 
 use camcraft_post::cl::{Move, MoveKind, Toolpath};
@@ -114,9 +115,11 @@ fn hostile_names_post_well_formed_comments_in_every_mill_dialect() {
             "haas" => "(MSG, Mill A B*)",
             _ => "(- MSG, Mill A B*)",
         };
-        assert!(nc.lines().any(|l| l == header), "{stem}: no {header:?}\n{nc}");
-        assert!(nc.contains("OPERATION: Op 1 debug*"), "{stem}:\n{nc}");
-        assert!(nc.contains("SETUP: Set up 1"), "{stem}:\n{nc}");
+        // #4531: the Mazak ISO tape code has upper case letters only.
+        let iso = |s: &str| if stem == "mazak" { s.to_uppercase() } else { s.to_string() };
+        assert!(nc.lines().any(|l| l == iso(header)), "{stem}: no {header:?}\n{nc}");
+        assert!(nc.contains(&iso("OPERATION: Op 1 debug*")), "{stem}:\n{nc}");
+        assert!(nc.contains(&iso("SETUP: Set up 1")), "{stem}:\n{nc}");
         assert!(nc.contains(" EM 6 *"), "{stem}: the tool's name, cleaned\n{nc}");
     }
 
@@ -137,6 +140,44 @@ fn hostile_names_post_well_formed_comments_in_every_mill_dialect() {
         assert!(!l.contains('(') && !l.contains(')'), "heidenhain: {l:?}");
     }
     assert!(nc.starts_with("%MSG__Mill__A___B_ G71 *\n"), "{nc}");
+}
+
+/// #5421: Grbl takes `!` (feed hold) and `~` (cycle start) out of the
+/// stream anywhere, a comment included. No name or note keeps one.
+#[test]
+fn grbl_family_comments_hold_no_real_time_character() {
+    let d = Dump {
+        op_name: "Rough!~pass", op_kind: "2D Contour", setup_name: "Fix!ture~A", tool_number: 3,
+        tool_name: "EM!6~", tool_kind: "flat", tool_diameter: 6.0, rpm: 8000.0,
+        clearance_z: 10.0, retract_z: 5.0, ..Default::default()
+    };
+    let mut m = mill("Sheet 1! go~");
+    m["safeRetractZ"] = json!(150.0);
+    let id = ProgramId { notes: vec!["Hold! then~ resume".into()], ..Default::default() };
+    let options = json!({ "writeMachine": true, "writeToolList": true });
+    for stem in ["grbl", "grblhal", "fluidnc", "carvera"] {
+        let mut records = dump(&path(), &d);
+        // Carvera declares no afterModes: the engine refuses a setup change there by name.
+        let mut kept = vec!["(Sheet 1 go)", "(MACHINE: Sheet 1 go)", "SETUP: Fix ture A", "OPERATION: Rough pass", " EM 6", "(Hold then resume)"];
+        if stem != "carvera" {
+            for (name, value) in [("AfterOperation", "stop"), ("SetupChange", "Flip!~B")] {
+                records.insert(0, cnc::Record::Param { name: name.into(), value: json!(value) });
+            }
+            kept.push("(SETUP CHANGE - NEXT: Flip B)");
+        }
+        let script = read(&format!("assets/posts/{stem}.cps"));
+        let out = engine::run_program_with(&script, &m, &cnc::serialize(&records), &options, &id)
+            .unwrap_or_else(|e| panic!("{stem}: must post: {e}"));
+        assert!(out.warnings.is_empty(), "{stem}: {:?}", out.warnings);
+        let nc = out.program;
+        for l in nc.lines() {
+            assert!(!l.contains(['!', '~']), "{stem}: a real-time character in {l:?}\n{nc}");
+        }
+        for text in kept {
+            assert!(nc.contains(text), "{stem}: no {text:?}\n{nc}");
+        }
+        assert!(nc.matches(" EM 6").count() >= 2, "{stem}: the tool list and the tool note\n{nc}");
+    }
 }
 
 /// #4349: the Doosan DNM header cleans the machine name (a `%` in it
@@ -270,7 +311,7 @@ fn assert_klartext_header_notes(script: &str, id: &ProgramId, note: &str) {
     let baseline = klartext_blocks(&baseline);
     let with_notes = klartext_blocks(&with_notes);
     let header: Vec<_> = with_notes[1..].iter().map_while(|line| line.strip_prefix("; ")).collect();
-    assert!(header.len() > id.notes.len(), "the long note spans several blocks");
+    assert!(header.iter().all(|l| l.len() <= 72), "no header block is longer than 72: {header:?}"); // #6547
     assert_eq!(header.join(" "), format!("{note} Reduced accuracy: model bad G0 X999 M3 checked to 0.024 mm"));
     // The only difference allowed is the numbered header comments immediately after BEGIN PGM.
     assert_eq!(with_notes[0], baseline[0]);
@@ -317,9 +358,12 @@ fn header_notes_use_each_shipped_dialect_and_keep_the_full_surface_bound() {
             continue;
         }
         let out = result.unwrap_or_else(|e| panic!("{stem}: {e}"));
-        let line = out.program.lines().find(|l| l.contains(note))
+        // #4531: the Mazak ISO tape code has upper case letters only.
+        let iso = |s: &str| if stem == "mazak" { s.to_uppercase() } else { s.to_string() };
+        let note = &iso(note);
+        let line = out.program.lines().find(|l| l.contains(note.as_str()))
             .unwrap_or_else(|| panic!("{stem}: full bound absent\n{}", out.program));
-        if stem == "sinumerik" {
+        if matches!(stem, "sinumerik" | "centroid-mill" | "centroid-lathe") {
             assert_eq!(line, format!("; {note}"), "{stem}");
         } else if stem == "heidenhain" {
             assert!(line.contains(&format!("; {note}")) && line.ends_with('*'), "{stem}: {line}");
@@ -327,10 +371,10 @@ fn header_notes_use_each_shipped_dialect_and_keep_the_full_surface_bound() {
             assert_paren_line(stem, line);
             assert!(line.contains(&format!("({note})")), "{stem}: {line}");
         }
-        let hostile_line = out.program.lines().find(|l| l.contains("model bad"))
+        let hostile_line = out.program.lines().find(|l| l.contains(&iso("model bad")))
             .unwrap_or_else(|| panic!("{stem}: hostile name lost\n{}", out.program));
-        assert!(hostile_line.contains("M3 checked to 0.024 mm"), "{stem}: a control character split the note: {hostile_line}");
-        if stem == "sinumerik" {
+        assert!(hostile_line.contains(&iso("M3 checked to 0.024 mm")), "{stem}: a control character split the note: {hostile_line}");
+        if matches!(stem, "sinumerik" | "centroid-mill" | "centroid-lathe") {
             assert!(hostile_line.starts_with("; ") && hostile_line.matches(';').count() == 1, "{stem}: {hostile_line}");
         } else if stem == "heidenhain" {
             assert!(hostile_line.contains("; ") && hostile_line.ends_with('*') && hostile_line.matches('*').count() == 1, "{stem}: {hostile_line}");
@@ -350,4 +394,35 @@ fn header_notes_use_each_shipped_dialect_and_keep_the_full_surface_bound() {
     assert!(shipped.iter().any(|s| s == "fanuc"), "the read found the shipped posts folder: {shipped:?}");
     assert_eq!(native_refusals, 1, "the native Agie dispatcher refused the notes");
     assert_eq!(text_posts, shipped.len() - native_refusals, "every shipped text post writes both notes: {shipped:?}");
+}
+
+#[test]
+fn g_edm_comments_hold_no_real_time_character() {
+    let cps = read("assets/posts/g-edm.cps");
+    let m = json!({ "name": "G-EDM! ~Wire", "kind": "wire_edm", "edm": { "awt": false } });
+    let p = |name: &str, value: serde_json::Value| cnc::Record::Param { name: name.into(), value };
+    let mv = cnc::MoveRec {
+        kind: MoveKind::Feed, x: -20.0, y: 0.0, z: 0.0,
+        feed: None, center: None, ccw: false, plane: Default::default(), abc: None,
+    };
+    let records = vec![
+        p("StartX", json!(-30.0)), p("StartY", json!(0.0)),
+        p("OperationName", json!("Op! ~1")), p("OperationKind", json!("Wire! ~Contour")),
+        p("SetupName", json!("Set! ~up")), p("WireSide", json!("Punch! ~Side")),
+        p("EdmCondition", json!("R1! ~rough")),
+        cnc::Record::Section { begin: true }, cnc::Record::Move(mv), cnc::Record::Section { begin: false },
+    ];
+    let id = ProgramId { notes: vec!["Note! ~check".into()], ..Default::default() };
+    let out = engine::run_program_with(&cps, &m, &cnc::serialize(&records), &json!({}), &id).expect("posts");
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    for l in out.program.lines() {
+        assert_paren_line("g-edm", l);
+        assert!(!l.contains('!') && !l.contains('~'), "g-edm real-time char in {l:?}");
+    }
+    for expected in [
+        "(G-EDM Wire)", "(Note check)", "(Op 1 - Wire Contour)", "(SETUP Set up)",
+        "(SIDE PUNCH SIDE - KERF IN THE PATH)", "(CONDITION R1 rough - SET ITS POWER AT THE CONTROLLER)",
+    ] {
+        assert!(out.program.contains(expected), "missing {expected:?} in:\n{}", out.program);
+    }
 }

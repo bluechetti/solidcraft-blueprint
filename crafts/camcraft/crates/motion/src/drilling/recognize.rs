@@ -106,7 +106,7 @@ pub fn recognize_cross(tris: &[Triangle]) -> Vec<CrossHole> {
 /// a through-slot's wall fitted no circle and dropped before too.
 /// A slot still drops (a racetrack fits no circle in any plane); a
 /// boss still votes away; a chamfer ring still folds into its hole.
-fn analyze(tris: &[Triangle]) -> (Vec<Hole>, Vec<CrossHole>) {
+pub(super) fn analyze(tris: &[Triangle]) -> (Vec<Hole>, Vec<CrossHole>, Vec<super::counterbore::Counterbore>) {
     // Mesh extents: what makes a Z hole "through".
     let mut mins = [f64::INFINITY; 3];
     for t in tris {
@@ -121,7 +121,7 @@ fn analyze(tris: &[Triangle]) -> (Vec<Hole>, Vec<CrossHole>) {
         }
     }
     if !mins[2].is_finite() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
 
     let mut found: [Vec<Found>; 3] = [Vec::new(), Vec::new(), Vec::new()];

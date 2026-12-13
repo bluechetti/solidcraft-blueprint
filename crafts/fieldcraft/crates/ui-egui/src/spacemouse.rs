@@ -284,11 +284,18 @@ impl Nav {
         self.enabled
     }
 
+    /// The device reader was asked to start and could not (a window's navigator only: a
+    /// detached one has no reader to start).
+    pub fn start_failed(&self) -> bool {
+        self.enabled && self.ctx.is_some() && self.device.is_none()
+    }
+
     /// Open the device (`true`) or close it (`false`, the reader thread stops and no device stays
     /// open). Closing also ends the gesture in progress and forgets the device's last sample and
     /// button edges, so switching back on starts from rest.
     pub fn set_enabled(&mut self, on: bool) {
-        if on == self.enabled {
+        // Switching on again retries a reader that could not be started.
+        if on == self.enabled && !(on && self.start_failed()) {
             return;
         }
         self.enabled = on;
@@ -300,6 +307,7 @@ impl Nav {
         self.processor.reset();
         self.resting = true;
         self.woke = None;
+        self.last_active = None;
         self.rotating = false;
         self.pivot = None;
         if let (true, Some(ctx)) = (on, &self.ctx) {
@@ -493,6 +501,7 @@ impl Nav {
                     self.woke = None;
                     self.rotating = false;
                     self.pivot = None;
+                    self.last_active = None;
                 }
                 DeviceEvent::Buttons { state, changed, at } => self.button_event(state, changed, at),
             }
@@ -535,7 +544,12 @@ impl Nav {
             self.pivot = None;
             return None;
         }
-        let raw = self.last.map_or(RawAxes::ZERO, |s| RawAxes::from_array(s.normalised_at(now, self.full_scale)));
+        // A report from before the window (or the view) last got focus moved the cap for another
+        // application: only reports since count.
+        let raw = self
+            .last
+            .filter(|s| self.focus_since.is_none_or(|since| s.at >= since))
+            .map_or(RawAxes::ZERO, |s| RawAxes::from_array(s.normalised_at(now, self.full_scale)));
         // Roll is not representable on the turntable camera: the processor drops it before the
         // dominant-axis choice ([`turntable_processor`]), so it neither moves the view, keeps the
         // gesture alive, nor suppresses a motion the view can show.
@@ -546,7 +560,6 @@ impl Nav {
             self.pivot = None;
             return None;
         }
-        self.last_active = Some(now);
         Some(m)
     }
 }
@@ -640,6 +653,16 @@ impl ModelApp {
         }
     }
 
+    /// A frame without the viewport (the start page covers the workspace): the cap and its buttons
+    /// do nothing, so the navigator counts as unfocused, its queued reports are read and dropped,
+    /// and a press made now cannot act once the workspace is back.
+    pub(crate) fn spacemouse_idle(&mut self) {
+        let Some(nav) = self.spacemouse.as_mut() else { return };
+        nav.focus(false, Instant::now());
+        nav.poll();
+        let _ = nav.take_actions();
+    }
+
     /// Do what the buttons pressed since the last frame do, in order; a menu opens at `at` (the
     /// view's centre for `None`).
     fn spacemouse_buttons(&mut self, at: Option<egui::Pos2>) {
@@ -681,8 +704,9 @@ impl ModelApp {
     fn spacemouse_step(&mut self, sample: Option<MotionSample>, now: Instant, focused: bool) -> bool {
         let Some(nav) = self.spacemouse.as_mut() else { return false };
         let Some(m) = nav.step(sample, now, focused) else { return false };
-        // A mouse drag that navigates wins; the cap's smoothing runs on so nothing jumps after.
-        if self.viewport.drag.is_some() {
+        // A mouse drag that navigates wins; the cap's smoothing runs on so nothing jumps after. A
+        // drag that does nothing to the camera (a button the preset leaves free) leaves the cap be.
+        if self.viewport.drag.is_some_and(|d| d.mode.is_some()) {
             return true;
         }
         // A document just opened: its home view comes first (`apply_reframe`, once the viewport
@@ -705,6 +729,10 @@ impl ModelApp {
         self.reframe = None;
         self.viewport.recheck = 0;
         self.cam = apply(&self.cam, &m, Some(pivot));
+        // Only a cap motion that moved the camera holds off the driver's emulated wheel.
+        if let Some(nav) = self.spacemouse.as_mut() {
+            nav.last_active = Some(now);
+        }
         true
     }
 }
@@ -1110,13 +1138,33 @@ mod tests {
 
     #[test]
     fn wheel_is_ignored_just_after_cap_motion() {
-        let mut nav = Nav::detached(Arc::new(AtomicBool::new(true)));
+        let mut app = app_with_block();
         let t0 = Instant::now();
-        assert!(!nav.wheel_blocked(t0));
+        let blocked = |app: &ModelApp, at| app.spacemouse.as_ref().is_some_and(|n| n.wheel_blocked(at));
+        assert!(!blocked(&app, t0));
         let at = t0 + Duration::from_millis(16);
-        nav.step(Some(sample([0, FULL, 0, 0, 0, 0], at)), at, true).unwrap();
-        assert!(nav.wheel_blocked(at + Duration::from_millis(50)));
-        assert!(!nav.wheel_blocked(at + WHEEL_QUIET + Duration::from_millis(1)));
+        assert!(app.spacemouse_step(Some(sample([0, FULL, 0, 0, 0, 0], at)), at, true));
+        assert!(blocked(&app, at + Duration::from_millis(50)));
+        assert!(!blocked(&app, at + WHEEL_QUIET + Duration::from_millis(1)));
+    }
+
+    /// While a mouse drag navigates, the cap does not move the camera, so the wheel is not held
+    /// off either.
+    #[test]
+    fn a_cap_held_during_a_mouse_drag_leaves_the_wheel_alone() {
+        let mut app = app_with_block();
+        app.viewport.drag = Some(crate::Drag {
+            button: crate::navigation::NavButton::Left,
+            mode: Some(crate::NavMode::Orbit),
+            on_model: false,
+            pivot: None,
+            about: None,
+            flip: false,
+            roll: false,
+        });
+        let at = Instant::now() + Duration::from_millis(16);
+        assert!(app.spacemouse_step(Some(sample([0, FULL, 0, 0, 0, 0], at)), at, true));
+        assert!(!app.spacemouse.as_ref().is_some_and(|n| n.wheel_blocked(at + Duration::from_millis(10))));
     }
 
     fn app_with_block() -> ModelApp {
@@ -1180,16 +1228,31 @@ mod tests {
     fn a_mouse_drag_wins_over_the_cap_and_an_active_cap_drops_a_pending_framing() {
         let mut app = app_with_block();
         let t0 = Instant::now();
-        app.viewport.drag = Some(crate::NavMode::Orbit);
+        let drag = crate::Drag {
+            button: crate::navigation::NavButton::Left,
+            mode: Some(crate::NavMode::Orbit),
+            on_model: false,
+            pivot: None,
+            about: None,
+            flip: false,
+            roll: false,
+        };
+        app.viewport.drag = Some(drag);
         let before = app.cam;
         let at = t0 + Duration::from_millis(16);
         assert!(app.spacemouse_step(Some(sample([FULL, 0, 0, 0, 0, 0], at)), at, true), "still moving: keep repainting");
         assert_eq!(app.cam, before, "the mouse drag navigates alone");
-        app.viewport.drag = None;
-        app.reframe = Some(crate::framing::Reframe::Fit);
+        // A held button that does nothing to the camera (a right drag in Blender) leaves the cap be.
+        app.viewport.drag = Some(crate::Drag { mode: None, ..drag });
         let at = at + Duration::from_millis(16);
         assert!(app.spacemouse_step(Some(sample([FULL, 0, 0, 0, 0, 0], at)), at, true));
-        assert_ne!(app.cam, before);
+        assert_ne!(app.cam, before, "the cap moves the view");
+        app.viewport.drag = None;
+        app.reframe = Some(crate::framing::Reframe::Fit);
+        let before = app.cam;
+        let at = at + Duration::from_millis(16);
+        assert!(app.spacemouse_step(Some(sample([FULL, 0, 0, 0, 0, 0], at)), at, true));
+        assert_ne!(app.cam, before, "the cap moves the view and the framing is dropped");
         assert!(app.reframe.is_none());
     }
 

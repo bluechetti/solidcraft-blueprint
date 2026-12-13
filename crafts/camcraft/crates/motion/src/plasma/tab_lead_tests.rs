@@ -48,6 +48,7 @@ fn params(tabs: Option<SheetTabs>, leads: LeadPlan) -> PlasmaParams {
         rules: PathRules::default(),
         tabs,
         leads,
+        finish: Default::default(),
     }
 }
 

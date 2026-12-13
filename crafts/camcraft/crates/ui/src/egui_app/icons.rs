@@ -25,7 +25,28 @@ use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 /// names the kit asks for. They are not textures of this set: their SVG
 /// masters (Tabler geometry, assets/ui/LICENSES.md) are in
 /// `layout/kit_icons.rs`, and `ensure_kit_icons` installs them into the kit.
-pub(crate) const KIT_GLYPHS: [&str; 2] = ["chevron", "chevron_right"];
+pub(crate) const KIT_GLYPHS: [&str; 19] = [
+    "chevron",
+    "chevron_right",
+    "home",
+    "settings",
+    "help",
+    "bug_report",
+    "heart",
+    "close",
+    "status_warning",
+    // #5952: the kit Browser row's eye and state marks.
+    "eye",
+    "suppress",
+    "row_warning",
+    "error",
+    "new",
+    "folder",
+    "warning",
+    "delete",
+    "copy",
+    "status_pin",
+];
 pub(crate) use super::layout::ensure_kit_icons;
 
 /// One table row per slot: the variant, its PNG stem under assets/ui/
@@ -69,10 +90,8 @@ icon_table! {
     OpenModel => "folder-open", "icon-open-model";
     OpenProject => "file-import", "icon-open-project";
     Save => "device-floppy", "icon-save";
-    /// The project's donation link: Tabler's heart outline (MIT).
-    Donate => "heart", "icon-donate";
-    /// The start page (#2384): Tabler's home outline (MIT).
-    Home => "home", "icon-home";
+    // #5232: Donate and Home moved to the application bar, which draws
+    // the kit's glyphs (`layout/kit_icons.rs`); their PNG slots are gone.
     // The CamCraft actions and tree rows (#661 slice 2): original SVG
     // masters too - `act-*` for the actions, `tree-*` for the browser's
     // setup rows.
@@ -143,6 +162,9 @@ icon_table! {
     /// flow lines crossing it - the helical band the picked chains
     /// span.
     RotaryFlow => "op-rotary-flow", "icon-rotary-flow";
+    /// Rotary Guided (#6463): the bar with two passes running its
+    /// length, both bent the same way by the guide they follow.
+    RotaryGuided => "op-rotary-guided", "icon-rotary-guided";
     MultiAxisRough => "op-multiaxis-rough", "icon-multiaxis-rough";
     Flow5D => "op-flow5d", "icon-flow5d";
     MultiAxisContour => "op-multiaxis-contour", "icon-multiaxis-contour";

@@ -40,6 +40,8 @@ mod cutter_tools;
 mod cutting_tools;
 mod do_not_touch;
 mod edit;
+// #5619: a stated stepover under a strategy that spaces by load.
+mod stepover_unread;
 // #3812: external stdio MCP servers - their tools' names, and the client.
 pub mod external_tools;
 #[cfg(not(target_arch = "wasm32"))]
@@ -54,9 +56,10 @@ mod holders;
 mod holder_dxf_tools;
 mod job;
 mod kind_fields;
+mod kind_ranges;
 mod listen;
 pub mod link;
-mod link_client;
+pub(crate) mod link_client;
 pub mod link_owner;
 mod port_flag;
 mod wire;
@@ -74,10 +77,15 @@ mod outline_text_tools;
 // #45: an operation's display name and its place in its setup.
 mod machine_tools;
 mod order_tools;
+mod program_entry_tools;
 // #3012: pattern folders (linear and grid copies at the post).
 mod pattern_tools;
 // #3195: Drill, Bore and Thread holes from numbers (line, grid, bolt circle).
 mod hole_pattern_tools;
+// #6098: one picked hole in or out of a hole list.
+mod hole_pick_tools;
+// #6131: grouped hole detection and one-action operation creation.
+mod hole_groups;
 mod pick;
 // #979: the box pick, the viewport's Ctrl+drag box select headless.
 mod box_pick;
@@ -86,7 +94,6 @@ mod pockets;
 mod agie_inspection;
 mod post_options_tools;
 mod output_schemas;
-mod post_files;
 mod post_tools;
 mod post_offer_view;
 // #3915: what a re-import moved, in the `import_model` answer.
@@ -102,6 +109,7 @@ mod tool_rename;
 mod tool_edit;
 mod tools;
 mod wcs_circle;
+mod measure_tools;
 mod vise_tools;
 mod accessory_tools;
 mod plate_tools;
@@ -128,8 +136,15 @@ mod thread_infeed_tools;
 mod workholding_tools;
 // #3070: the guided sheet job.
 mod sheet_job_tools;
+// #3543: list_tool_catalog with a kind, diameter and text filter.
+mod tool_catalog_tools;
+// #4590: the sheet job report.
+mod sheet_report_tools;
 // #4608: the New setup guide's Finish as one undo step.
 mod setup_guide_tools;
+mod setup_sheet_pdf_tools;
+// #5772: pick a setup's stock source (own vs from_previous).
+mod setup_stock_tools;
 // #3406: part-in-spindle mode and table tool stations.
 mod part_in_spindle_tools;
 // #3196: face a block to height from numbers.

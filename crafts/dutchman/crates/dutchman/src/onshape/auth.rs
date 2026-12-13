@@ -34,10 +34,10 @@ impl Credentials {
         // Current access keys carry a prefix such as `on_`: any printable character but a space is
         // allowed, as for the secret.
         if !access.bytes().all(|b| b.is_ascii_graphic()) {
-            return refuse("The Onshape access key contains a space, tab or line break inside it; paste it again on one line.");
+            return refuse("The Onshape access key contains a space, tab, or line break inside it; paste it again on one line.");
         }
         if !secret.bytes().all(|b| b.is_ascii_graphic()) {
-            return refuse("The Onshape secret key contains a space, tab or line break inside it; paste it again on one line.");
+            return refuse("The Onshape secret key contains a space, tab, or line break inside it; paste it again on one line.");
         }
         Ok(Self {
             access,
@@ -417,7 +417,7 @@ mod token_file_tests {
                 Replacement::Symlink => symlink(&original, &path).unwrap(),
                 // The POSIX utility is available on Unix, including macOS where
                 // rustix does not expose mkfifoat. No writer is attached.
-                Replacement::Fifo => assert!(std::process::Command::new("mkfifo")
+                Replacement::Fifo => assert!(dutchman_core::background_command("mkfifo")
                     .args(["-m", "600"])
                     .arg(&path)
                     .status()

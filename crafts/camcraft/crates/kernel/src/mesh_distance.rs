@@ -18,7 +18,7 @@ fn cylindrical(f: &Frame, p: P3) -> Option<(f64, f64)> {
 }
 
 /// The distance from `p` to the untrimmed analytic surface of a record
-/// face, `None` for a surface with no closed form here (splines, blends,
+/// face, `None` for a surface with no closed form here (splines, blends, sweeps,
 /// revolutions) or a degenerate frame.
 #[must_use]
 pub fn analytic_distance(s: &brep::Surface, p: P3) -> Option<f64> {

@@ -5,7 +5,7 @@ use egui::{Id, ScrollArea, Ui};
 use crate::state::guided_tool::{GuidedTool, Review, Start, Step, UNAVAILABLE_TYPE};
 use crate::state::{CommandKind, State, is_spun_kind};
 
-use super::fields::combo_owned;
+use super::fields::search_combo_owned;
 use super::layout::{self, CTRL_W, group_open, guide, note, prop_row, text_row};
 use super::tool_library_dialog::assembly_group::short;
 use super::{tool_preview, tool_settings_grid as rows};
@@ -138,7 +138,7 @@ fn start(ui: &mut Ui, state: &State, draft: &mut GuidedTool) -> Option<String> {
         .map_or(0, |i| i + 1);
     let mut selected = before;
     prop_row(ui, label, |ui| {
-        combo_owned(ui, "source_tool", &mut selected, &choices.names)
+        search_combo_owned(ui, "source_tool", &mut selected, &choices.names)
     });
     if selected != before {
         let source = selected.checked_sub(1).and_then(|i| choices.tools.get(i));
@@ -207,7 +207,7 @@ fn holder(ui: &mut Ui, state: &State, guide: &mut GuidedTool) {
         .position(|pick| *pick == guide.holder)
         .unwrap_or(0);
     prop_row(ui, "Holder", |ui| {
-        combo_owned(ui, "guided_holder", &mut selected, &choices.names)
+        search_combo_owned(ui, "guided_holder", &mut selected, &choices.names)
     });
     if let Some(pick) = choices.picks.get(selected)
         && *pick != guide.holder

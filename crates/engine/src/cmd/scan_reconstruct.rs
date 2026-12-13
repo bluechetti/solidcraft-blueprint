@@ -7,10 +7,11 @@
 //! it, `scan.cut_it` cuts a round hole, and `scan.pattern_it` repeats a cut hole as its row or
 //! ring does. The first body built is new (`<scan> Reconstructed`) and each after joins it.
 
+use cad_geom::det::DetMath as _;
 use std::sync::Arc;
 
+use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_scan::Scan;
 pub use solidcraft_scan::fit::Shape;
@@ -29,7 +30,7 @@ use crate::schema::scan_reconstruct::{
     ScanExtrudeItParams, ScanFilletItParams, ScanFilletItResult, ScanFilleted, ScanFindAllParams, ScanFindAllResult, ScanHole, ScanHoleForm,
     ScanHoleItParams, ScanNestParams, ScanPatternItParams, ScanPrism, ScanReconstructParams, ScanReconstructResult, ScanReconstructSelectionParams,
     ScanRepeat, ScanRestParams, ScanRestResult, ScanRevolveItParams, ScanRotational, ScanShapeFound, ScanShapeItParams, ScanShell, ScanShellItParams,
-    ScanSpokes, ScanStackItParams, ScanToCadParams, ScanToCadResult, ScanTurned, ScanWheelBuilt, ScanWheelSpoke,
+    ScanSpokes, ScanStackItParams, ScanToCadParams, ScanToCadResult, ScanTurned, ScanWheelBuilt, ScanWheelLofted, ScanWheelSpoke,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -54,9 +55,8 @@ const CHAMFER_IT_CONTRACT: TypedContract<ScanChamferItParams> = TypedContract::n
 const NEST_ASTRAY: f64 = 0.01;
 const NEST_CONTRACT: TypedContract<ScanNestParams> = TypedContract::new();
 const SHELL_IT_CONTRACT: TypedContract<ScanShellItParams> = TypedContract::new();
-/// What to try when the kernel refuses Shell It's shell.
-const SHELL_IT_FIX: &str =
-    "run Shell It before Fillet It (a round on the rim stops the kernel shelling a drafted body), or shell by hand with a thinner wall (solid.shell)";
+/// What to try when the kernel refuses Shell from Scan's shell.
+const SHELL_IT_FIX: &str = "run Shell from Scan before Fillet All from Scan (a round on the rim stops the kernel shelling a drafted body), or shell by hand with a thinner wall (solid.shell)";
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("scan.find_all", "Find All", crate::checked!("scan.find_all", find_all))
@@ -72,7 +72,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&RECONSTRUCT_CONTRACT)
         .output(output_schema_for::<ScanReconstructResult>)
-        .params("body?: mesh body (default: the selected or only one); tolerance?: mm (Find All read again with this least tolerance, as scan.find_all takes it); selected?: bool (default false: the whole scan; true: only the part of it selected, read as a part of its own, and each step proposed takes `selected`): what Find All's shapes make (it runs Find All first when it has not run on this scan): prisms (stretches of one section along a direction a plane faces), a turned part (most of the shapes about one axis), repeats (in a row, round an axis, in a grid, drilled along the radius) and the round holes no profile holds; reads only → shapes, in_shapes, prisms [{index, direction, middle, depth, walls, ends, open, draft (degrees the walls lean in, a moulded part's)}], turned? {point, direction, faces, share}, shell? {thickness, inner, open} (walls of one thickness, open at an end: Shell It hollows the body), holes [{index, shape, radius, diameter, mouth, bottom, depth, repeat?, layout?}], repeats, built?, proposals [{command, params}], note?"),
+        .params("body?: mesh body (default: the selected or only one); tolerance?: mm (Find All read again with this least tolerance, as scan.find_all takes it); selected?: bool (default false: the whole scan; true: only the part of it selected, read as a part of its own, and each step proposed takes `selected`): what Find All's shapes make (it runs Find All first when it has not run on this scan): prisms (stretches of one section along a direction a plane faces), a turned part (most of the shapes about one axis), repeats (in a row, round an axis, in a grid, drilled along the radius) and the round holes no profile holds; reads only → shapes, in_shapes, prisms [{index, direction, middle, depth, walls, ends, open, draft (degrees the walls lean in, a moulded part's)}], turned? {point, direction, faces, share}, shell? {thickness, inner, open} (walls of one thickness, open at an end: Shell from Scan hollows the body), holes [{index, shape, radius, diameter, mouth, bottom, depth, repeat?, layout?}], repeats, built?, proposals [{command, params}], note?"),
     CommandSpec::new("scan.reconstruct_selection", "Reconstruct Selection", crate::checked!("scan.reconstruct_selection", read_selection))
         .at("SCAN", "RECONSTRUCT")
         .icon("auto_constrain")
@@ -90,83 +90,83 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("auto_constrain")
         .contract(&TO_CAD_CONTRACT)
         .output(output_schema_for::<ScanToCadResult>)
-        .params("body? (or scan?): mesh body (default: the selected or only one); clean?: bool (default true: the clean steps scan.survey names first: repair, remove floating, its tolerance, and denoise or fill holes when it names them); tolerance?: mm (set before Find All, instead of Survey's); rest?: 0 to 20 rounds of scan.reconstruct_rest after the proposed steps (default 6; 0: none); second_try?: bool (default true: where the route's model holds less than the plan's target of the scan, or nothing was built, the scan is wrapped too, scan.wrap_scan, and the wrap kept in the route's place when it holds clearly more, `second_try` in the reply saying which and why; false keeps the route's own model, features to edit, whatever it holds): the automatic route in one command, as the scripted benchmark runs it: scan.find_all, scan.reconstruct, each step it proposes run into `<scan> Reconstructed` (a step whose fit verdict is worse, or that is refused, taken back), the rest rounds, then scan.verdict; one undo step. A scan in the wrong unit, or a wall or panel, builds nothing and says what to run in `next`. Run it first, then work on the verdict's places Every loss is listed whatever the verdict says (a step refused or taken back, a piece nothing built, a place the model is off by a feature's width, a tolerance too coarse to see small features). What it builds is edited by name: the base prism's depth is the parameter `thickness` (a plate) or `length`, each hole's size `hole1_diameter` (`hole1_cb_diameter`, `hole1_cb_depth`, `hole1_csk_diameter`) and so on, `_2` after a name that is taken; change one with parameters.change. → body, solid?, steps [{command, kept, verdict?, explained?, why?}], kept, rest?, verdict?, second_try? {kept: wrap|route, route, wrap?, route_body?, wrap_body?, why}, next, losses?[{code, severity (lost, degraded, note), subject, message, area?, at?}]"),
-    CommandSpec::new("scan.extrude_it", "Extrude It", crate::checked!("scan.extrude_it", fitted_extrude_it))
+        .params("body? (or scan?): mesh body (default: the selected or only one); clean?: bool (default true: the clean steps scan.survey names first: repair, remove floating, its tolerance, and denoise or fill holes when it names them); tolerance?: mm (set before Find All, instead of Survey's); rest?: 0 to 20 rounds of scan.reconstruct_rest after the proposed steps (default 6; 0: none); second_try?: bool (default true: where the route built nothing, the scan is wrapped instead, scan.wrap_scan, `second_try` in the reply saying so; a model the route built is always the result, shown, and where it does not hold the scan as the plan asks `next` points to the closest copy; false never wraps); square?: bool (default true: a scan nothing has placed yet (no Move of it) is squared to the world first, scan.quick_align, its own step; false builds where the scan lies); want?: editable|exact|best (the kind of model: editable as second_try false; exact wraps the scan whatever the route holds and keeps the wrap unless the features hold more, the other hidden beside it; best as second_try true; default: the plan's, scan.plan {want}, else best): the automatic route in one command, as the scripted benchmark runs it: scan.find_all, scan.reconstruct, each step it proposes run into `<scan> Reconstructed` (a step whose fit verdict is worse, or that is refused, taken back), the rest rounds, then scan.verdict; one undo step. A scan in the wrong unit, or a wall or panel, builds nothing and says what to run in `next`. Run it first, then work on the verdict's places Every loss is listed whatever the verdict says (a step refused or taken back, a piece nothing built, a place the model is off by a feature's width, a tolerance too coarse to see small features). What it builds is edited by name: the base prism's depth is the parameter `thickness` (a plate) or `length`, each hole's size `hole1_diameter` (`hole1_cb_diameter`, `hole1_cb_depth`, `hole1_csk_diameter`) and so on, `_2` after a name that is taken; change one with parameters.change. → body, solid?, steps [{command, kept, verdict?, explained?, why?}], kept, rest?, verdict?, second_try? {kept: wrap|route, route, wrap?, route_body?, wrap_body?, why}, next, losses?[{code, severity (lost, degraded, note), subject, message, area?, at?}]"),
+    CommandSpec::new("scan.extrude_it", "Extrude from Scan", crate::checked!("scan.extrude_it", fitted_extrude_it))
         .icon("extrude")
         .contract(&EXTRUDE_IT_CONTRACT)
         .output(output_schema_for::<ScanBuildResult>)
         .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); prism?: index of scan.reconstruct's prisms (default 0); into?: body to join (default: `<scan> Reconstructed`, made new when there is none); pattern?: bool (default true: a new prism whose outline repeats round its middle with lands on its tip circle, a gear, is the circle extruded, one gap cut through and the cut patterned, `count` in the reply; false: the whole outline in one sketch): the prism's profile sketched halfway along it off its walls exactly as fitted (lines and arcs from crossing to crossing, joins held tangent) and extruded symmetric to its depth; a drafted prism (its `draft` not 0) sketched at its low end and extruded tapered by its draft; one undo step A straight prism that starts a body has its depth as a parameter: `thickness` when it is no deeper than its outline is wide, else `length` (`_2` after a name that is taken); a joined or drafted prism keeps a number. → sketch, feature, solid, operation, lines, arcs, tangents, depth, fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
-    CommandSpec::new("scan.revolve_it", "Revolve It", crate::checked!("scan.revolve_it", fitted_revolve_it))
+    CommandSpec::new("scan.revolve_it", "Revolve from Scan", crate::checked!("scan.revolve_it", fitted_revolve_it))
         .icon("revolve")
         .contract(&REVOLVE_IT_CONTRACT)
         .output(output_schema_for::<ScanBuildResult>)
-        .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); wall?: mm (one side of a skin, a profile open at both ends, `skin` in the reply: revolved as a surface and thickened this much away from the scanned side, not closed into a solid); into?: body to join (default: `<scan> Reconstructed`, made new when there is none): the turned part's profile sketched on a plane through its axis, each face held to the axis (cylinders level, ends upright, rounds tangent), and revolved all the way round, one undo step → sketch, feature, solid, operation, lines, arcs, tangents, count? and openings? (a wheel's windows), wheel? {profile: section|barrel_only, spoke_angle?, spokes [{angle, refused?, within?}], openings: kept|taken_back|not_cut|none, within_before?, within_after?} (a wheel whose spokes were seen as windows: the spoke sectioned, each section refused and why, and the windows judged as a step of their own), fallbacks? [barrel_only_profile | openings_taken_back] (each also said in note or openings), note?, fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
-    CommandSpec::new("scan.cut_it", "Cut It", crate::checked!("scan.cut_it", fitted_cut_it))
+        .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); wall?: mm (one side of a skin, a profile open at both ends, `skin` in the reply: revolved as a surface and thickened this much away from the scanned side, not closed into a solid); spokes?: turned|patterned|each (a wheel: the web turned and its windows cut; one spoke lofted along its run and patterned; every spoke lofted from its own sections; lofted spokes kept only where the scan lies closer to them; default by the plan's want, editable: patterned, else each); into?: body to join (default: `<scan> Reconstructed`, made new when there is none): the turned part's profile sketched on a plane through its axis, each face held to the axis (cylinders level, ends upright, rounds tangent), and revolved all the way round, one undo step → sketch, feature, solid, operation, lines, arcs, tangents, count? and openings? (a wheel's windows), wheel? {profile: spliced|section|barrel_only, spoke_angle?, spokes [{angle, refused?, within?}], openings: kept|taken_back|not_cut|none, within_before?, within_after?, lofted? {form: patterned|each, kept, count?, sections?, within_turned?, within_lofted?, refused?}} (a wheel whose spokes were seen as windows: the spoke sectioned, each section refused and why, and the windows judged as a step of their own), fallbacks? [barrel_only_profile | openings_taken_back | spokes_not_lofted] (each also said in note or openings), note?, fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
+    CommandSpec::new("scan.cut_it", "Cut Hole from Scan", crate::checked!("scan.cut_it", fitted_cut_it))
         .icon("hole")
         .contract(&CUT_IT_CONTRACT)
         .output(output_schema_for::<ScanBuildResult>)
         .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); hole?: index of scan.reconstruct's holes (default 0); into?: body to cut (default: `<scan> Reconstructed`): a circle sketched square to the hole outside its mouth and cut as deep as the scan has the hole, one undo step → sketch, feature, solid, operation, depth, fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
-    CommandSpec::new("scan.cut_back_it", "Cut Back It", crate::checked!("scan.cut_back_it", fitted_cut_back_it))
+    CommandSpec::new("scan.cut_back_it", "Cut Back from Scan", crate::checked!("scan.cut_back_it", fitted_cut_back_it))
         .icon("extrude")
         .contract(&CUT_BACK_IT_CONTRACT)
         .output(output_schema_for::<ScanBuildResult>)
         .params("body?: mesh body (default: the selected or only one); into?: body to cut (default: `<scan> Reconstructed`): where the body stands over a flat face of the scan (a slab the scan does not have, a step in the part the body fills), cuts the body back to that face. The piece of the scan selected gives the face (scan.select with `unexplained` selects a piece the body does not explain; one whose `side` is `extra` lies inside the body): the plane most of the piece lies on (at least half of it; the rest the steps that rise from it), as far over the scan as the body's material stands over it. Its outline is sketched on the face, grown a little past edges nothing rises from and held at the foot of a step, and cut away as far as the body stands over the face. Refused when the piece is not such a face, the face is under 10 tolerances square or a thousandth of the scan, or the body stands over it by no more than the tolerance or by more than a quarter of its size. Reconstruct the Rest runs it on a piece inside the body that nothing else builds from; one undo step → sketch, feature, solid, operation (cut), lines, depth (how far it cut), note, fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
-    CommandSpec::new("scan.hole_it", "Hole It", crate::checked!("scan.hole_it", fitted_hole_it))
+    CommandSpec::new("scan.hole_it", "Hole from Scan", crate::checked!("scan.hole_it", fitted_hole_it))
         .icon("hole")
         .contract(&HOLE_IT_CONTRACT)
         .output(output_schema_for::<ScanBuildResult>)
         .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); hole?: index of scan.reconstruct's holes (default: the first with a `form`); thread?: bool (default false: a bore the size of a tap drill drilled plain at that size, which the scan cannot tell from a tapped one; true: tapped with the thread its size suggests, listed); into?: body to drill (default: `<scan> Reconstructed`): a hole read as a Hole feature makes it (its `form`: counterbore, countersink, drilled blind with its drill point or a flat bottom, tapped) drilled with Hole at its mouth along its axis, through or as deep as the scan has it, the sizes read as designed; one undo step The hole's size is a parameter, `hole1_diameter` for hole 0 (`hole1_cb_diameter` and `hole1_cb_depth` for a counterbore, `hole1_csk_diameter` for a countersink); its depth stays a number. → feature, solid, operation, depth, fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
-    CommandSpec::new("scan.loft_it", "Loft It", crate::checked!("scan.loft_it", fitted_loft_it))
+    CommandSpec::new("scan.loft_it", "Loft from Scan", crate::checked!("scan.loft_it", fitted_loft_it))
         .icon("loft")
         .contract(&SHAPE_IT_CONTRACT)
         .output(output_schema_for::<ScanBuildResult>)
         .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); into?: body to join (default: `<scan> Reconstructed`, made new when there is none): the part scan.reconstruct reads as sections lofted (its `loft`: no prism, turned part, pipe or coil read, every slice square to the direction it runs one closed loop; the direction two flat ends face apart along, else its longest): each section sketched as a closed fit-point spline through the slice's points, laid out from matching starts so the loft does not twist, and lofted end to end; one undo step → feature, solid, operation, depth (the length), fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
-    CommandSpec::new("scan.stack_it", "Stack It", crate::checked!("scan.stack_it", fitted_stack_it))
+    CommandSpec::new("scan.stack_it", "Stacked Extrudes from Scan", crate::checked!("scan.stack_it", fitted_stack_it))
         .icon("extrude")
         .contract(&STACK_IT_CONTRACT)
         .output(output_schema_for::<ScanBuildResult>)
-        .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); into?: body to join (default: `<scan> Reconstructed`, made new when there is none); direction?: [x,y,z] to stack along (default: the axis scan.reconstruct reads, `turned` or `partly_turned`; with none, whichever of the ways the part's walls stand and its largest planes face reads it in fewest slabs): the part read as slabs along that direction, off the scan's own sections: sliced square to the axis from end to end, the slices whose loops match and each lean in a line with height within the tolerance one slab; a slab that does not lean: its middle slice fitted as Section to Sketch fits a cut (lines and arcs, its holes too, the profiles that are material in the cut), sketched at the slab's low end and extruded to its high end; one whose loops lean (a cone, a drafted casting): each loop extruded tapered by its own draft, holes cut, straight where the kernel will not taper; nothing built for a slab stands more than two tolerances past the scan's own loops in the slab's lowest and highest slices: a tapered slab that would is built straight from its middle slice, and a straight one that would is built a step for each slice (`note` names them, `fallbacks` holds `slabs_in_steps`, and `lip_in_steps` when it is a turned part's end, which Revolve It turns from a section); the slabs joined into one body, specks apart from it taken away; for a part whose shapes make no prism and no turned profile Revolve It can build (a cast flange, a wheel's hub); one undo step → sketch (the last), feature (the last), solid, operation, lines, arcs, depth (the slabs' heights together), fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
-    CommandSpec::new("scan.pipe_it", "Pipe It", crate::checked!("scan.pipe_it", fitted_pipe_it))
+        .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); into?: body to join (default: `<scan> Reconstructed`, made new when there is none); direction?: [x,y,z] to stack along (default: the axis scan.reconstruct reads, `turned` or `partly_turned`; with none, whichever of the ways the part's walls stand and its largest planes face reads it in fewest slabs); features?: bool (default true: where the loops of the slices that last hold the slices, the part is built one feature for each loop for as long as it lasts, an outline or a pocket sketched once and extruded both ways to its two ends with its draft, a circle whose radius is in no line revolved, the rounds its walls end in filleted where the kernel builds them, `note` saying what was built; false: slabs always): the part read as slabs along that direction, off the scan's own sections: sliced square to the axis from end to end, the slices whose loops match and each lean in a line with height within the tolerance one slab; a slab that does not lean: its middle slice fitted as Section to Sketch fits a cut (lines and arcs, its holes too, the profiles that are material in the cut), sketched at the slab's low end and extruded to its high end; one whose loops lean (a cone, a drafted casting): each loop extruded tapered by its own draft, holes cut, straight where the kernel will not taper; nothing built for a slab stands more than two tolerances past the scan's own loops in the slab's lowest and highest slices: a tapered slab that would is built straight from its middle slice, and a straight one that would is built a step for each slice (`note` names them, `fallbacks` holds `slabs_in_steps`, and `lip_in_steps` when it is a turned part's end, which Revolve from Scan turns from a section); the slabs joined into one body, specks apart from it taken away; for a part whose shapes make no prism and no turned profile Revolve from Scan can build (a cast flange, a wheel's hub); one undo step → sketch (the last), feature (the last), solid, operation, lines, arcs, depth (the slabs' heights together), fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
+    CommandSpec::new("scan.pipe_it", "Pipe from Scan", crate::checked!("scan.pipe_it", fitted_pipe_it))
         .icon("pipe")
         .contract(&SHAPE_IT_CONTRACT)
         .output(output_schema_for::<ScanBuildResult>)
         .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); into?: body to join (default: `<scan> Reconstructed`, made new when there is none): the bar bent along a flat path scan.reconstruct reads (its `pipe`: cylinders for the straight runs, tori of the same tube for the bends, each running on from the one before): the path through their axes sketched as lines and arcs, joined where a run touches a bend, and the bar's circle swept along it with Pipe; one undo step → sketch, feature, solid, operation, lines, arcs, depth (the path's length), fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
-    CommandSpec::new("scan.tubes_it", "Tubes It", crate::checked!("scan.tubes_it", fitted_tubes_it))
+    CommandSpec::new("scan.tubes_it", "Tubes from Scan", crate::checked!("scan.tubes_it", fitted_tubes_it))
         .icon("pipe")
         .contract(&SHAPE_IT_CONTRACT)
         .output(output_schema_for::<ScanBuildResult>)
         .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); into?: body to join (default: `<scan> Reconstructed`, made new when there is none): the round tubes bent through space scan.reconstruct reads (its `tubes`: tori of one tube radius for the bends, cylinders for the straight stretches, each running on from the one before, in any direction; a manifold's runners): each tube's path a 3D spline through points along its axis (its own sketch, `Tube N Path`), the tube's circle swept along it with Pipe and joined into one body; one undo step → feature (the last), solid, operation, count (tubes swept), depth (their length together), note? (the tubes the kernel could not sweep), fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?}"),
-    CommandSpec::new("scan.coil_it", "Coil It", crate::checked!("scan.coil_it", fitted_coil_it))
+    CommandSpec::new("scan.coil_it", "Coil from Scan", crate::checked!("scan.coil_it", fitted_coil_it))
         .icon("coil")
         .contract(&SHAPE_IT_CONTRACT)
         .output(output_schema_for::<ScanBuildResult>)
         .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); into?: body to join (default: `<scan> Reconstructed`, made new when there is none): the coil spring scan.reconstruct reads (its `coil`: tori alike round one axis, each leaning by the helix's angle; the pitch that lines the wire up on one helix, the turns the scan's height holds, the hand): the wire's circle sketched where it starts, on the plane through the axis, and wound with Coil; one undo step → sketch, feature, solid, operation, depth (the height wound), fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
-    CommandSpec::new("scan.thread_it", "Thread It", crate::checked!("scan.thread_it", fitted_thread_it))
+    CommandSpec::new("scan.thread_it", "Thread from Scan", crate::checked!("scan.thread_it", fitted_thread_it))
         .icon("thread")
         .contract(&SHAPE_IT_CONTRACT)
         .output(output_schema_for::<ScanBuildResult>)
         .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); into?: body to thread (default: `<scan> Reconstructed`): the screw thread scan.reconstruct reads (its `thread`: the flanks swept by one helical motion about the axis of a cylinder of the part, as deep as a thread's teeth for their pitch; its pitch, diameters, length and hand), cut as a modelled ISO metric thread (its `designation`, the nearest size within the scan's reading) on the body's cylinder about that axis, from the free end the teeth start at; one undo step → feature, solid, operation, depth (the thread's length), fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
-    CommandSpec::new("scan.pattern_it", "Pattern It", crate::checked!("scan.pattern_it", fitted_pattern_it))
+    CommandSpec::new("scan.pattern_it", "Pattern from Scan", crate::checked!("scan.pattern_it", fitted_pattern_it))
         .icon("pattern_circ")
         .contract(&PATTERN_IT_CONTRACT)
         .output(output_schema_for::<ScanBuildResult>)
-        .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); hole?: index of scan.reconstruct's holes, one that repeats (default: the first that does); feature?: the cut to repeat (default: the one Cut It made for that hole): the cut repeated as the row or ring of holes is, with its count and spacing, one undo step → feature, solid, count, fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
-    CommandSpec::new("scan.fillet_it", "Fillet It", crate::checked!("scan.fillet_it", fitted_fillet_it))
+        .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); hole?: index of scan.reconstruct's holes, one that repeats (default: the first that does); feature?: the cut to repeat (default: the one Cut Hole from Scan made for that hole): the cut repeated as the row or ring of holes is, with its count and spacing, one undo step → feature, solid, count, fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
+    CommandSpec::new("scan.fillet_it", "Fillet All from Scan", crate::checked!("scan.fillet_it", fitted_fillet_it))
         .icon("fillet")
         .contract(&FILLET_IT_CONTRACT)
         .output(output_schema_for::<ScanFilletItResult>)
         .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); into?: body to fillet (default: `<scan> Reconstructed`): each round along an edge that scan.reconstruct reads and no profile holds (its `fillets`), measured off the scan as Fillet from Scan does at the edge of the body it rounds; the edges where a round fits the scan filleted at the radius measured (to 0.01 mm, edges within 3 % of each other at their mean: no rounding to a stock size), one Fillet for each radius, one undo step; an edge where the scan shows a sharp edge, or no edge of the body, is set aside → body, solid, fillets [{radius, edges, suggested? (the multiple of 0.5 mm it is near, not used)}], set_aside, features, fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
-    CommandSpec::new("scan.shell_it", "Shell It", crate::checked!("scan.shell_it", fitted_shell_it))
+    CommandSpec::new("scan.shell_it", "Shell from Scan", crate::checked!("scan.shell_it", fitted_shell_it))
         .icon("shell")
         .contract(&SHELL_IT_CONTRACT)
         .output(output_schema_for::<ScanBuildResult>)
-        .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); into?: body to hollow (default: `<scan> Reconstructed`): the body hollowed to the thickness of the walls scan.reconstruct reads (its `shell`: planes in pairs facing apart, one behind the other, the same distance apart), the faces with no inner face behind them left open; run it after Extrude It and before Fillet It; one undo step → feature, solid, operation, depth (the thickness), fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
+        .params("body?: mesh body; selected?: bool (default false; true: the reading of the part of the scan selected, as scan.reconstruct with selected gave it); into?: body to hollow (default: `<scan> Reconstructed`): the body hollowed to the thickness of the walls scan.reconstruct reads (its `shell`: planes in pairs facing apart, one behind the other, the same distance apart), the faces with no inner face behind them left open; run it after Extrude from Scan and before Fillet All from Scan; one undo step → feature, solid, operation, depth (the thickness), fit {solid, before?, after: {within, explained, rms, points}, verdict: first|better|same|worse, note?} (the body measured against a sample of the scan before and after the step)"),
     CommandSpec::new("scan.nest", "Nest", crate::checked!("scan.nest", nest))
         .icon("extrude")
         .contract(&NEST_CONTRACT)
         .output(output_schema_for::<ScanBuildResult>)
         .params("body?: mesh body; selected?: bool; prism?: index of scan.reconstruct's prisms (default 0; a prism with square walls: a drafted one is refused); clearance?: mm or a length expression such as a parameter's name (default 0.3 mm: the gap round the part and under it; the pocket follows it up to twice what it is built with, tight inside corners being cut square for that); allowance?: mm added to the clearance (default: measured, how far the scan stands proud of the fitted outline and of the end it sits on, so the least gap is the clearance; 0 for the clearance alone); margin?: mm of block round the part and under it (default 10); deep?: share of the part's depth the pocket holds (default 0.5); turned?: bool (default: true when Reconstruct reads a turned part and no prism): the prism's outline sketched (`Nest Pocket`), offset outward by the clearance as a sketch offset (so the pocket follows it), and cut into a block (`<scan> Nest`) drawn round it; a turned part (turned: true) lies on its side in a cradle instead: its profile revolved (`<scan> Nest Part`), every face of it offset outward by the clearance, and cut from a block whose top holds that share of the part's diameter (allowance 0); one undo step → sketch, feature (the cut), solid, depth (of the pocket, less the clearance), allowance, lines, arcs"),
-    CommandSpec::new("scan.chamfer_it", "Chamfer It", crate::checked!("scan.chamfer_it", fitted_chamfer_it))
+    CommandSpec::new("scan.chamfer_it", "Chamfer All from Scan", crate::checked!("scan.chamfer_it", fitted_chamfer_it))
         .icon("chamfer")
         .contract(&CHAMFER_IT_CONTRACT)
         .output(output_schema_for::<ScanChamferItResult>)
@@ -213,6 +213,27 @@ impl RegionShapes {
 
 /// The reading a Reconstruct step works from: the whole scan's, or (`selected`) the part of it
 /// selected now.
+/// The builders' questions answered from what each is about. While they are switched one at a
+/// time, `SOLIDCRAFT_SCAN_OWN` (a list of form, step, speck, snap, guard) names more to try.
+const OWN: solidcraft_scan::budget::Own = solidcraft_scan::budget::Own { form: false, step: true, speck: true, snap: false, guard: true };
+
+fn own() -> solidcraft_scan::budget::Own {
+    let mut own = OWN;
+    if let Ok(more) = std::env::var("SOLIDCRAFT_SCAN_OWN") {
+        for name in more.split(',') {
+            match name.trim() {
+                "form" => own.form = true,
+                "step" => own.step = true,
+                "speck" => own.speck = true,
+                "snap" => own.snap = true,
+                "guard" => own.guard = true,
+                _ => {}
+            }
+        }
+    }
+    own
+}
+
 struct View {
     found: Arc<ScanShapes>,
     region: Option<Arc<RegionShapes>>,
@@ -221,6 +242,18 @@ struct View {
 impl View {
     fn reading(&self) -> &Reading {
         self.region.as_ref().map_or(&self.found.reading, |r| &r.region.reading)
+    }
+
+    /// The distances a builder reads this scan by ([`solidcraft_scan::budget::Measures`]): each
+    /// question in [`OWN`] from what it is about (the scan's noise, triangles and tolerance), the
+    /// rest from Find All's tolerance.
+    fn measures(&self, s: &Session) -> solidcraft_scan::budget::Measures {
+        let outcome = self.outcome();
+        let scan = &self.found.scan;
+        let edge = super::with_shown(s, scan, |pos, tri| solidcraft_scan::remesh::typical_edge(&self.scan(pos, tri))).unwrap_or(0.0);
+        let scanned =
+            solidcraft_scan::budget::Scanned { find_all: outcome.tolerance, noise: outcome.noise, tolerance: super::tolerance::of(s, scan), edge };
+        solidcraft_scan::budget::Measures::of(scanned, own())
     }
 
     fn outcome(&self) -> &Outcome {
@@ -394,6 +427,19 @@ pub(crate) fn shapes(s: &mut Session, p: &Value, cmd: &str, show: bool) -> Resul
     let found = Arc::new(ScanShapes { scan: name, fingerprint: print, held: at, outcome, reading, regions, shown: show, region: None, least });
     s.scan_shapes = Some(found.clone());
     Ok(found)
+}
+
+/// What Find All found on the scan `name` before, if that is still the scan as it is now.
+pub(crate) fn shapes_known(s: &Session, name: &str) -> Option<Arc<ScanShapes>> {
+    s.scan_shapes.clone().filter(|k| k.scan == name && k.current(s))
+}
+
+/// Find All's shapes alone (no holes along an axis, nothing read off them, nothing kept in the
+/// session) on `scan`, a reduction of the scan `name`, read with that scan's tolerance.
+pub(crate) fn shapes_on(s: &Session, name: &str, scan: &Scan, cmd: &str) -> Result<segment::Outcome> {
+    let least = least_tolerance(s, &Value::Null, name, cmd)?;
+    let stop = || solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled());
+    Ok(segment::find_all(scan, &segment::Options { least_tolerance: least, ..segment::Options::default() }, &stop))
 }
 
 fn at(v: Vec3) -> [f64; 3] {
@@ -631,7 +677,7 @@ pub fn proposals(reading: &Reading, built: bool) -> Vec<Proposal> {
             out.push(Proposal::Pattern(k));
         }
     }
-    // A thread once the shank or bore it is cut on is built (an ISO metric size: Thread It cuts no
+    // A thread once the shank or bore it is cut on is built (an ISO metric size: Thread from Scan cuts no
     // other).
     if reading.thread.as_ref().is_some_and(|t| shapes::metric_designation(t).is_some()) {
         out.push(Proposal::Thread);
@@ -831,11 +877,11 @@ pub(super) fn read_scan(s: &mut Session, p: &Value) -> Result<Value> {
     } else if let (true, Some(why)) = (reading.prisms.is_empty(), &reading.turned_unread) {
         let route = reading.revolve.as_ref().map(|r| by_hand(&found.scan, &at(r.axis.point), &at(r.axis.direction))).unwrap_or_default();
         Some(format!(
-            "the part turns about one axis, but Revolve It cannot read its profile: {why}. Stack It (`scan.stack_it`) builds it from its sections instead, as slabs along the axis{route}"
+            "the part turns about one axis, but Revolve from Scan cannot read its profile: {why}. Stacked Extrudes from Scan (`scan.stack_it`) builds it from its sections instead, as slabs along the axis{route}"
         ))
     } else if let (Some(sp), Some(r)) = (&reading.spokes, &reading.revolve) {
         Some(format!(
-            "a wheel: {} spokes (`spokes`) repeat round the turned part's axis, {}; Revolve It turns the rim and hub, then cuts one opening between the spokes (read off the scan seen along the axis) and patterns it {} times round the axis (`solid.pattern.circular`, axis {{\"origin\": [{:.3}, {:.3}, {:.3}], \"dir\": [{:.4}, {:.4}, {:.4}]}}); its reply's `openings` says what was cut",
+            "a wheel: {} spokes (`spokes`) repeat round the turned part's axis, {}; Revolve from Scan turns the rim and hub, then cuts one opening between the spokes (read off the scan seen along the axis) and patterns it {} times round the axis (`solid.pattern.circular`, axis {{\"origin\": [{:.3}, {:.3}, {:.3}], \"dir\": [{:.4}, {:.4}, {:.4}]}}); its reply's `openings` says what was cut",
             sp.count,
             if sp.faces.is_empty() {
                 "seen as the windows between them along the axis (no face of theirs read)".to_owned()
@@ -868,7 +914,7 @@ pub(super) fn read_scan(s: &mut Session, p: &Value) -> Result<Value> {
     } else if let Some(held) = prisms_hold(reading).filter(|&h| h < FREEFORM_HELD && reading.revolve.is_none() && reading.tubes.is_empty()) {
         let of = if view.selected() { "what is selected" } else { "the scan" };
         Some(format!(
-            "the prisms read hold only {:.0}% of {of} ({:.0}% of it is in shapes): it is mostly freeform (a casting's or a moulding's surfaces). Extrude It builds its machined faces only; surface the rest with Fit Patches (`scan.fit_patches` on a region selected), a free form (`scan.free_form`) or Wrap Surface (`scan.wrap_surface`)",
+            "the prisms read hold only {:.0}% of {of} ({:.0}% of it is in shapes): it is mostly freeform (a casting's or a moulding's surfaces). Extrude from Scan builds its machined faces only; surface the rest with Fit Patches (`scan.fit_patches` on a region selected), a free form (`scan.free_form`) or Wrap Surface (`scan.wrap_surface`)",
             100.0 * held,
             100.0 * reading.in_shapes
         ))
@@ -1074,7 +1120,7 @@ fn draw(sk: &mut Sketch, outline: &Outline, level: &Level<'_>, drawn: &mut Drawn
         let u = piece_direction(&pieces(k), outline.corners[k], outline.corners[(k + 1) % n], true);
         let v = piece_direction(&pieces(j), outline.corners[j], outline.corners[(j + 1) % n], false);
         if let (true, Some(u), Some(v)) = (arcy, u, v)
-            && u.dot(v) > 3f64.to_radians().cos()
+            && u.dot(v) > 3f64.to_radians().det_cos()
             && sk.add_constraint(ConstraintKind::Tangent { a: here, b: there }, None).is_ok()
         {
             drawn.tangents += 1;
@@ -1502,10 +1548,10 @@ pub(super) fn extrude_it(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut drawn = Drawn::default();
     // Sizes within a quarter of the scan's tolerance of a round size are read as designed, as
-    // Hole It reads a hole's.
+    // Hole from Scan reads a hole's.
     let round = solidcraft_scan::hole_form::SNAP_SHARE * view.outcome().tolerance;
     let depth = solidcraft_scan::hole_form::snapped(prism.depth(), round);
-    let (draft, name) = (outer, format!("Extrude It {}", index + 1));
+    let (draft, name) = (outer, format!("Extrude from Scan {}", index + 1));
     // A pocket cut as the plug read off its open walls (one end with no face: the walls stop short
     // of the body's face they open on, where the body explains the scan) runs on through that
     // face, as far as the body goes there: cut only as far as the walls were read, it left a skin
@@ -1526,7 +1572,7 @@ pub(super) fn extrude_it(s: &mut Session, p: &Value) -> Result<Value> {
                     points.push(*corner);
                     if let Piece::Arc { center, .. } = piece {
                         let d = *corner - *center;
-                        let r = d.x.hypot(d.y);
+                        let r = d.x.det_hypot(d.y);
                         points.extend([Vec2::new(center.x - r, center.y - r), Vec2::new(center.x + r, center.y + r)]);
                     }
                 }
@@ -2074,7 +2120,7 @@ fn round_corners(
         let edges: Vec<[f64; 3]> = group
             .iter()
             .map(|corner| {
-                let halfway = corner.moved(0.5 * depth * draft.tan());
+                let halfway = corner.moved(0.5 * depth * draft.det_tan());
                 at(plane.origin + plane.x * halfway.x + plane.y * halfway.y + up * (0.5 * depth))
             })
             .collect();
@@ -2100,13 +2146,19 @@ pub(super) fn revolve_it(s: &mut Session, p: &Value) -> Result<Value> {
             (Some(count), Some(axis)) => Some(solidcraft_scan::wheel::opening(&scan, axis, count).ok_or(count)),
             _ => None,
         };
-        (profile, opening)
+        // The window's wall through the web, for a cut that follows it.
+        let wall = match (&opening, &axis) {
+            (Some(Ok(opening)), Some(axis)) => solidcraft_scan::wheel::window_wall(&scan, axis, opening),
+            _ => None,
+        };
+        (profile, opening.map(|o| o.map(|opening| Window { opening, wall })))
     };
     let wall = match p.get("wall").filter(|v| !v.is_null()) {
         None => None,
         Some(v) => Some(v.as_f64().filter(|w| w.is_finite() && *w > 0.0).ok_or_else(|| bad(cmd, "`wall` is a thickness in mm, above 0"))?),
     };
     let (operation, solid, how) = into_params(s, &found.scan, p, cmd)?;
+    let form = spokes_form(s, &found.scan, p, cmd)?;
     // A wheel whose spokes were only seen as the windows between them: Find All read no face on
     // its spokes, nor on the hub they run to, so the faces' profile is the barrel alone (a car
     // rim, 2026-12-01: 35 % of the scan within 0.2 mm). Its profile is the scan's own section
@@ -2114,6 +2166,9 @@ pub(super) fn revolve_it(s: &mut Session, p: &Value) -> Result<Value> {
     // spoke's section closes or turns.
     let seen: Vec<f64> = view.reading().spokes.as_ref().filter(|sp| sp.faces.is_empty()).map(|sp| sp.angles.clone()).unwrap_or_default();
     let mut sectioned = None;
+    // The design before the wheel was built, and where the planes between the spokes are (radians
+    // round the axis; degrees as Section to Sketch turns its plane): what lofted spokes start from.
+    let mut lofting: Option<(_, Vec<f64>, Vec<f64>)> = None;
     // Each spoke's section tried, and why it was refused: a wheel built from its faces alone
     // says so, with the first refusal (the errors were dropped, and the barrel built with no word:
     // scan audit of 2026-12-02).
@@ -2125,17 +2180,35 @@ pub(super) fn revolve_it(s: &mut Session, p: &Value) -> Result<Value> {
         // spokes differ by a casting mark, a valve hole, a patch the scanner missed: 64.6 to
         // 66.1 % of the scan within 0.2 mm by the spoke, 2026-12-01). The first of equals.
         let (mut best, mut best_score) = (None, f64::NEG_INFINITY);
+        let mut not_spliced: Option<String> = None;
+        // Where the planes through the axis pass between the spokes: the middle of each window
+        // and a few degrees either side, for the barrel's own section.
+        let between_round: Vec<f64> =
+            profile::between_spokes(&seen).iter().flat_map(|&window| BETWEEN_SPOKES.iter().map(move |off| window + off.to_radians())).collect();
+        let between: Vec<f64> = between_round.iter().map(|&angle| solidcraft_scan::wheel::spoke_turn(axis, angle)).collect();
+        lofting = Some((before.clone(), between_round, between.clone()));
         for &angle in &seen {
             // The spoke's angle as Section to Sketch takes it with this axis (`angle`), so the
             // section can be made again by hand.
             let turn = solidcraft_scan::wheel::spoke_turn(axis, angle);
-            match section_revolved(s, &found.scan, axis, angle, &operation) {
-                Ok(made) => {
+            // Spliced first; the spoke's own section whole where the splice is refused.
+            let spliced = section_revolved(s, &found.scan, axis, angle, &between, &operation);
+            let tried_one = match spliced {
+                Ok(made) => Ok((made, true)),
+                Err(e) => {
+                    not_spliced.get_or_insert_with(|| e.to_string());
+                    s.doc = before.clone();
+                    s.refresh();
+                    section_revolved(s, &found.scan, axis, angle, &[], &operation).map(|made| (made, false))
+                }
+            };
+            match tried_one {
+                Ok((made, spliced)) => {
                     let within = super::step_fit::sample(s, &found.scan, &solid).map(|fit| fit.within);
                     tried.push(ScanWheelSpoke { angle: turn, refused: None, within });
                     let score = within.unwrap_or(0.0);
                     if score > best_score {
-                        (best, best_score) = (Some((s.doc.clone(), made, turn)), score);
+                        (best, best_score) = (Some((s.doc.clone(), made, turn, spliced, angle)), score);
                     }
                 }
                 Err(e) => tried.push(ScanWheelSpoke { angle: turn, refused: Some(e.to_string()), within: None }),
@@ -2143,17 +2216,119 @@ pub(super) fn revolve_it(s: &mut Session, p: &Value) -> Result<Value> {
             s.doc = before.clone();
             s.refresh();
         }
-        if let Some((doc, made, turn)) = best {
+        if let Some((doc, made, turn, spliced, round)) = best {
             s.doc = doc;
             s.refresh();
-            sectioned = Some((made, turn));
+            sectioned = Some((made, turn, spliced.then_some(String::new()).ok_or(not_spliced.unwrap_or_default()), round));
         }
     }
-    if let Some(((sketch, feature, drawn), angle)) = sectioned {
+    if let Some(((mut sketch, mut feature, mut drawn), angle, spliced, round)) = sectioned {
+        // How far from the axis the windows begin and end: where a lofted spoke leaves the hub
+        // and meets the barrel.
+        let reach = opening
+            .as_ref()
+            .and_then(|o| o.as_ref().ok())
+            .map(|window| window.opening.outline.iter().fold((f64::INFINITY, 0.0_f64), |(near, far), p| (near.min(p.len()), far.max(p.len()))));
+        let window: Option<Window> = opening.as_ref().and_then(|o| o.as_ref().ok()).cloned();
         let cut = openings_judged(s, &found.scan, opening, axis, spokes, &solid);
-        let (count, openings) = (cut.count, cut.said.clone());
-        let fallbacks = cut.fallbacks();
-        let wheel = Some(cut.wheel("section", Some(angle), tried));
+        let (mut count, mut openings) = (cut.count, cut.said.clone());
+        let mut fallbacks = cut.fallbacks();
+        let mut built = cut.wheel(if spliced.is_ok() { "spliced" } else { "section" }, Some(angle), tried);
+        // The spokes lofted along their run, the hub and the barrel turned apart: kept where the
+        // scan lies closer to that body than to the turned web with its windows.
+        let mut lofted_said = String::new();
+        // Not where the turned web already holds the scan (a wheel whose spokes are a plain web
+        // with windows: 97.9 % within tolerance turned): there is nothing for a loft to gain, and
+        // a refused loft would be said as a fallback from a body that needs none.
+        let within_turned =
+            if form != SpokesForm::Turned && spliced.is_ok() { super::step_fit::sample(s, &found.scan, &solid).map(|fit| fit.within) } else { None };
+        let web_holds = within_turned.is_some_and(|within| within >= TURNED_WEB_HOLDS);
+        if let (true, true, Some((start, between_round, between)), Some((near, far)), Some(axis)) =
+            (form != SpokesForm::Turned && !web_holds, spliced.is_ok(), lofting, reach, axis.as_ref())
+        {
+            let turned = s.doc.clone();
+            s.doc = start.clone();
+            s.refresh();
+            let wheel = WheelRead { axis, round, seen: &seen, between_round: &between_round, between: &between, near, far, window: window.as_ref() };
+            // The spokes with their roots flared into the barrel's flange, and carried straight
+            // into its wall as before: each built and measured, the one the scan lies closer to
+            // kept (the flare's sections may be more than a loft takes).
+            let flared = lofted_spokes(s, &found.scan, &solid, &operation, &wheel, form, true);
+            let within_flared = flared.as_ref().ok().and_then(|_| super::step_fit::sample(s, &found.scan, &solid)).map(|fit| fit.within);
+            let flare_refused = flared.as_ref().err().map(ToString::to_string);
+            let flared_doc = s.doc.clone();
+            s.doc = start;
+            s.refresh();
+            let plain = lofted_spokes(s, &found.scan, &solid, &operation, &wheel, form, false);
+            let within_plain = plain.as_ref().ok().and_then(|_| super::step_fit::sample(s, &found.scan, &solid)).map(|fit| fit.within);
+            let flare_kept =
+                matches!((within_flared, within_plain), (Some(f), Some(p)) if f > p) || (within_flared.is_some() && within_plain.is_none());
+            let (made, within_lofted) = if flare_kept {
+                s.doc = flared_doc;
+                s.refresh();
+                (flared, within_flared)
+            } else {
+                (plain, within_plain)
+            };
+            let kept = matches!((within_turned, within_lofted), (Some(t), Some(l)) if l > t + WITHIN_STEP);
+            let form_name = if form == SpokesForm::Patterned { "patterned" } else { "each" };
+            let percent = |w: Option<f64>| w.map_or_else(|| "an unmeasured share".to_owned(), |w| format!("{:.1} %", 100.0 * w));
+            let (sections, refused) = match made {
+                Ok(lofted) if kept => {
+                    lofted_said = format!(
+                        "; its spokes are lofted along their run through the scan's own sections ({}), joined to the hub and the barrel turned apart: {} of the scan within tolerance, {} with the web turned and its windows cut; their roots {}",
+                        if form == SpokesForm::Patterned { "one spoke, patterned round the axis" } else { "each spoke from its own" },
+                        percent(within_lofted),
+                        percent(within_turned),
+                        if flare_kept {
+                            format!("flared into the barrel's flange ({} with them carried straight into its wall)", percent(within_plain))
+                        } else if let Some(why) = &flare_refused {
+                            format!("carried straight into the barrel's wall (flared into its flange they were not built: {why})")
+                        } else {
+                            format!("carried straight into the barrel's wall ({} with them flared into its flange)", percent(within_flared))
+                        }
+                    );
+                    (sketch, feature, drawn) = (lofted.sketch, lofted.feature, lofted.drawn);
+                    count = Some(seen.len());
+                    openings = Some(format!("the {} windows are the gaps between the lofted spokes: none is cut", seen.len()));
+                    (lofted.sections, None)
+                }
+                Ok(lofted) => {
+                    lofted_said = format!(
+                        "; lofted spokes were built and not kept: {} of the scan within tolerance with them, {} with the web turned",
+                        percent(within_lofted),
+                        percent(within_turned)
+                    );
+                    (lofted.sections, None)
+                }
+                Err(e) => {
+                    lofted_said = format!("; its spokes were not lofted along their run ({e}): the web is turned and its windows cut");
+                    (Vec::new(), Some(e.to_string()))
+                }
+            };
+            if !kept {
+                s.doc = turned;
+                s.refresh();
+                fallbacks.push("spokes_not_lofted".to_owned());
+            }
+            built.lofted = Some(ScanWheelLofted {
+                form: form_name.to_owned(),
+                kept,
+                count: (!sections.is_empty()).then_some(seen.len()),
+                sections,
+                within_turned,
+                within_lofted,
+                refused,
+            });
+        }
+        // The hub's holes, whichever body was kept: stud holes and the like, off the scan's slices.
+        let near = reach.map(|(near, _)| near);
+        if let (Some(near), Some(axis)) = (near, axis.as_ref()) {
+            let measures = view.measures(s);
+            let holes = tracks::hub_holes(s, &view, &found.scan, &solid, axis, near, &measures)?;
+            lofted_said.push_str(&holes);
+        }
+        let wheel = Some(built);
         return reply(ScanBuildResult {
             body: found.scan.clone(),
             sketch: Some(sketch),
@@ -2170,8 +2345,12 @@ pub(super) fn revolve_it(s: &mut Session, p: &Value) -> Result<Value> {
             allowance: None,
             changed: None,
             note: Some(format!(
-                "a wheel: its profile is the scan's own section through a spoke, the one at {angle:.1}° round the axis as scan.section_sketch takes `angle`{} (the hub and spokes have no face Find All reads)",
-                chosen_of(wheel.as_ref())
+                "a wheel: its profile is the scan's own section through a spoke, the one at {angle:.1}° round the axis as scan.section_sketch takes `angle`{}{}{lofted_said} (the hub and spokes have no face Find All reads)",
+                chosen_of(wheel.as_ref()),
+                match &spliced {
+                    Ok(_) => ", its barrel from the sections between the spokes (`between`), joined at the barrel's inner skin".to_owned(),
+                    Err(why) => format!(", the barrel as that one section has it (not spliced with the sections between the spokes: {why})"),
+                }
             )),
             fit: None,
             wheel,
@@ -2210,7 +2389,7 @@ pub(super) fn revolve_it(s: &mut Session, p: &Value) -> Result<Value> {
             (feature, Some(format!("one side of a skin: revolved as a surface and thickened {} mm away from the scanned side", wall.unwrap_or(0.0))))
         }
         other => {
-            let revolve = merged(json!({"sketch": sketch, "axis": "x", "name": "Revolve It"}), operation);
+            let revolve = merged(json!({"sketch": sketch, "axis": "x", "name": "Revolve from Scan"}), operation);
             let feature = run(s, "solid.revolve", revolve)?;
             let skin = match (other, closing) {
                 (Some(Err(e)), _) => Some(format!("one side of a skin, but it could not be thickened ({e}): closed straight across into a solid")),
@@ -2270,6 +2449,13 @@ pub(super) fn revolve_it(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// The share of the scan's tolerance a wheel's sectioned profile is fitted within.
+const WHEEL_FIT_SHARE: f64 = 0.5;
+
+/// How far either side of a window's middle (degrees) a wheel's barrel is sectioned between the
+/// spokes: five planes to a window, clear of the spokes' flanks.
+const BETWEEN_SPOKES: [f64; 5] = [-5.0, -2.5, 0.0, 2.5, 5.0];
+
 /// How the spoke sectioned was chosen, for the note: of how many, and how the others held.
 fn chosen_of(wheel: Option<&ScanWheelBuilt>) -> String {
     let Some(wheel) = wheel else { return String::new() };
@@ -2317,9 +2503,14 @@ impl OpeningsJudged {
             openings: self.state.to_owned(),
             within_before: self.within.map(|w| w.0),
             within_after: self.within.map(|w| w.1),
+            lofted: None,
         }
     }
 }
+
+/// A wheel's turned web with its windows holding at least this share of the scan within its
+/// tolerance (the verdict's default target) is the wheel: its spokes are not lofted.
+const TURNED_WEB_HOLDS: f64 = 0.9;
 
 /// A fall in the share of the scan within its tolerance smaller than this is no fall: the two
 /// measurements read the same places, and a mesh of the body made again moves a share by less.
@@ -2342,7 +2533,7 @@ fn openings_hold(before: &ScanFitSample, after: &ScanFitSample) -> bool {
 fn openings_judged(
     s: &mut Session,
     scan: &str,
-    opening: Option<std::result::Result<solidcraft_scan::wheel::Opening, usize>>,
+    opening: Option<std::result::Result<Window, usize>>,
     axis: Option<solidcraft_scan::reconstruct::Axis>,
     spokes: Option<usize>,
     solid: &str,
@@ -2399,14 +2590,20 @@ fn judged(
 /// and what to say of them.
 fn openings_cut(
     s: &mut Session,
-    opening: Option<std::result::Result<solidcraft_scan::wheel::Opening, usize>>,
+    opening: Option<std::result::Result<Window, usize>>,
     axis: Option<solidcraft_scan::reconstruct::Axis>,
     spokes: Option<usize>,
     solid: &str,
 ) -> (Option<usize>, Option<String>) {
     match (opening, axis) {
-        (Some(Ok(opening)), Some(axis)) => match cut_openings(s, &opening, &axis, spokes.unwrap_or(opening.alike), solid) {
-            Ok(n) => (Some(n), Some(format!("{n} openings between the spokes cut through it and patterned round the axis"))),
+        (Some(Ok(window)), Some(axis)) => match cut_openings(s, &window, &axis, spokes.unwrap_or(window.opening.alike), solid) {
+            Ok((n, true)) => (
+                Some(n),
+                Some(format!(
+                    "{n} openings between the spokes cut through it, each a loft along the window's own wall as the scan has it through the web, and patterned round the axis"
+                )),
+            ),
+            Ok((n, false)) => (Some(n), Some(format!("{n} openings between the spokes cut through it and patterned round the axis"))),
             Err(e) => (None, Some(format!("the openings between the spokes were not cut: {e}"))),
         },
         (Some(Err(count)), _) => {
@@ -2416,9 +2613,209 @@ fn openings_cut(
     }
 }
 
+/// How a wheel's spokes are built (`spokes`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpokesForm {
+    Turned,
+    Patterned,
+    Each,
+}
+
+/// `spokes` as given, else by the kind of model the plan asks for: one spoke patterned is one
+/// feature to edit; each spoke from its own sections holds a cast wheel's spokes as they are.
+fn spokes_form(s: &Session, scan: &str, p: &Value, cmd: &str) -> Result<SpokesForm> {
+    match str_(p, "spokes").map(str::trim) {
+        Some("turned") => Ok(SpokesForm::Turned),
+        Some("patterned") => Ok(SpokesForm::Patterned),
+        Some("each") => Ok(SpokesForm::Each),
+        Some(_) => Err(bad(cmd, "`spokes` is turned, patterned or each")),
+        None if s.doc.scan_plans.get(scan).and_then(|plan| plan.want) == Some(solidcraft_doc::scan_plan::Want::Editable) => Ok(SpokesForm::Patterned),
+        None => Ok(SpokesForm::Each),
+    }
+}
+
+/// What a wheel's lofted spokes are read from: its axis, the spoke its profile was sectioned
+/// through (`round`, radians round the axis), every spoke seen, the planes between them (radians,
+/// and degrees as Section to Sketch turns its plane), and how far from the axis the windows begin
+/// and end.
+struct WheelRead<'a> {
+    axis: &'a solidcraft_scan::reconstruct::Axis,
+    round: f64,
+    seen: &'a [f64],
+    between_round: &'a [f64],
+    between: &'a [f64],
+    near: f64,
+    far: f64,
+    /// The window between the spokes, cut from the hub before the spokes are lofted onto it.
+    window: Option<&'a Window>,
+}
+
+/// [`lofted_spokes`]'s body: the hub's sketch and revolve, what was drawn, and each spoke's
+/// sections.
+struct LoftedSpokes {
+    sketch: u64,
+    feature: Value,
+    drawn: Drawn,
+    sections: Vec<usize>,
+}
+
+/// The share of the scan's tolerance a spoke's section may stray from the spline fitted to it.
+const SPOKE_FIT_SHARE: f64 = 0.25;
+
+/// A wheel with its spokes lofted: the hub turned from the spliced profile no farther out than
+/// the windows' near edge, each spoke a loft through the scan's own sections square to its run
+/// ([`solidcraft_scan::spoke`]) joined to it (one spoke patterned, or each from its own), and the
+/// barrel, as the sections between the spokes have it, turned onto the spokes' ends. The windows
+/// are what is left between the spokes: a window cut through lofted faces is what the kernel
+/// refuses (`wheel_cases_tests`). Every loft's and the barrel's gain in volume is measured: a
+/// loft whose skin folds leaves a body the kernel's check passes with nothing added. Why not,
+/// with the design as it was left for the caller to put back.
+fn lofted_spokes(
+    s: &mut Session,
+    scan: &str,
+    solid: &str,
+    operation: &Value,
+    wheel: &WheelRead,
+    form: SpokesForm,
+    flare: bool,
+) -> Result<LoftedSpokes> {
+    let cmd = "scan.revolve_it";
+    let axis = wheel.axis;
+    let tolerance = super::tolerance::of(s, scan);
+    let fit = WHEEL_FIT_SHARE * tolerance;
+    let angles: Vec<f64> = if form == SpokesForm::Each { wheel.seen.to_vec() } else { vec![wheel.round] };
+    let spokes = super::with_shown(s, scan, |p, t| {
+        let scan = Scan::new(p, t);
+        let turns: Vec<f64> = wheel.between_round.iter().map(|b| b - wheel.round).collect();
+        let splice = solidcraft_scan::wheel::splice(&scan, &solidcraft_scan::spoke::through(axis, wheel.round), &turns, fit)?;
+        solidcraft_scan::spoke::spokes(&scan, axis, &angles, wheel.near, wheel.far, &|height| splice.wall(height), tolerance, flare)
+    })
+    .unwrap_or(Err("the body is not a scan"))
+    .map_err(|why| bad(cmd, why))?;
+    let about = json!({"origin": at(axis.point), "dir": at(axis.direction)});
+    let turn = solidcraft_scan::wheel::spoke_turn(axis, wheel.round);
+    // A part of the spliced profile sketched and turned: its sketch, the revolve's reply, what
+    // was drawn.
+    let turned = |s: &mut Session, part: &str, name: &str, operation: Value| -> Result<(u64, Value, Drawn)> {
+        let mut ask = json!({"body": scan, "axis": about, "angle": turn, "loops": "main", "tolerance": fit, "between": wheel.between, "part": part});
+        if part == "hub" {
+            ask["within"] = json!(wheel.near);
+        }
+        let cut = run(s, "scan.section_sketch", ask).map_err(|e| bad(cmd, format!("the wheel's {part}: {e}")))?;
+        let sketch = cut.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the section's sketch was not made"))?;
+        let read = |key: &str| cut.get(key).and_then(Value::as_u64);
+        if read("outlines") != Some(1) || read("left_out") != Some(0) {
+            return Err(bad(cmd, format!("the wheel's {part} is not one closed outline")));
+        }
+        let count = |key: &str| cut.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        let drawn = Drawn { lines: count("lines"), arcs: count("arcs"), tangents: count("tangents"), ..Drawn::default() };
+        let feature = run(s, "solid.revolve", merged(json!({"sketch": sketch, "axis": "x", "name": name}), operation))
+            .map_err(|e| bad(cmd, format!("the wheel's {part}, turned: {e}")))?;
+        Ok((sketch, feature, drawn))
+    };
+    let volume = |s: &Session| -> Option<f64> {
+        let state = s.model.state();
+        crate::kernel::measure(&state.body(solid)?.body).ok().map(|m| m.volume)
+    };
+    let grown = |s: &Session, before: Option<f64>, what: &str| -> Result<Option<f64>> {
+        let after = volume(s);
+        match (before, after) {
+            (Some(before), Some(after)) if after > before => Ok(Some(after)),
+            _ => Err(bad(cmd, format!("{what} added nothing to the body"))),
+        }
+    };
+    let join = json!({"operation": "join", "targets": [solid]});
+    let (sketch, feature, drawn) = turned(s, "hub", "Revolve from Scan", operation.clone())?;
+    // The windows cut from the hub along their own walls: turned, the hub's rim is round out to
+    // the windows' near edge at every height, where a cast wheel's windows slope in at their
+    // inner edge (a car rim's to 115 mm on the front of a hub turned to 126.5: the hub's rim 8 to
+    // 11 mm proud of the scan at every window, 2026-12-12). Where the kernel refuses the cut, the
+    // hub stays as turned.
+    if let Some(window) = wheel.window {
+        let before = s.doc.clone();
+        if cut_openings(s, window, axis, wheel.seen.len(), solid).is_err() {
+            s.doc = before;
+            s.refresh();
+        }
+    }
+    let mut size = volume(s);
+    let mut counts = Vec::new();
+    let mut used: Vec<u64> = Vec::new();
+    for (index, spoke) in spokes.iter().enumerate() {
+        let mut sections = Vec::new();
+        for (k, section) in spoke.sections.iter().enumerate() {
+            let origin = axis.point + spoke.out * section.station;
+            let name = format!("Spoke {} Section {}", index + 1, k + 1);
+            let made =
+                super::new_sketch(s, json!({"plane": {"origin": at(origin), "x_dir": at(spoke.across), "y_dir": at(axis.direction)}, "name": name}))?;
+            let id = made.get("sketch").and_then(Value::as_u64).ok_or_else(|| EngineError::Other("the sketch was not made".into()))?;
+            let points: Vec<[f64; 2]> = section.ring.iter().map(|q| [q.x, q.y]).collect();
+            // As close as a quarter of the tolerance; looser, up to the whole of it, where a loop
+            // is too sharp for that.
+            let mut fitted = Ok(Value::Null);
+            for loose in [1.0, 2.0, 4.0] {
+                fitted = run(
+                    s,
+                    "sketch.spline.fit_tolerance",
+                    json!({"points": points, "tolerance": loose * SPOKE_FIT_SHARE * tolerance, "periodic": true}),
+                );
+                if fitted.is_ok() {
+                    break;
+                }
+            }
+            if let Err(e) = fitted {
+                let _ = run(s, "sketch.cancel", json!({}));
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "section {} of spoke {} (at {:.1} mm from the axis) is not a loop a spline follows: {e}",
+                        k + 1,
+                        index + 1,
+                        section.station
+                    ),
+                ));
+            }
+            // Held where the scan has them, as Loft from Scan holds a section's points.
+            super::super::sketch_store::update(s, id, |_, _, sk| {
+                for point in 1..sk.points.len() {
+                    sk.add_constraint(solidcraft_sketch::ConstraintKind::Fix { p: point }, None)?;
+                }
+                Ok(())
+            })?;
+            run(s, "sketch.finish", json!({}))?;
+            sections.push(json!({"sketch": id}));
+        }
+        counts.push(sections.len());
+        let name = if form == SpokesForm::Patterned { "Spoke".to_owned() } else { format!("Spoke {}", index + 1) };
+        let loft = run(s, "solid.loft", json!({"sections": sections, "operation": "join", "targets": [solid], "name": name}))
+            .map_err(|e| bad(cmd, format!("spoke {}, lofted onto the hub: {e}", index + 1)))?;
+        used.extend(sections.iter().filter_map(|k| k.get("sketch").and_then(Value::as_u64)));
+        size = grown(s, size, "a lofted spoke")?;
+        if form == SpokesForm::Patterned {
+            let name = loft.get("name").and_then(Value::as_str).unwrap_or("Spoke").to_owned();
+            run(s, "solid.pattern.circular", json!({"features": [name], "axis": about, "count": wheel.seen.len(), "name": "Spokes"}))
+                .map_err(|e| bad(cmd, format!("the lofted spoke, patterned: {e}")))?;
+            size = grown(s, size, "the pattern of the lofted spoke")?;
+        }
+    }
+    turned(s, "barrel", "Barrel", join)?;
+    grown(s, size, "the barrel turned onto the spokes' ends")?;
+    // The sections are the lofts' now: left shown, their 18 loops a spoke draw lines across every
+    // spoke, and the wheel looks built of slices (2026-12-08). Hidden last: a sketch opened after
+    // shows the others again.
+    for id in used {
+        if !s.visibility.hidden_sketches.contains(&id) {
+            s.visibility.hidden_sketches.push(id);
+        }
+    }
+    Ok(LoftedSpokes { sketch, feature, drawn, sections: counts })
+}
+
 /// A wheel's turned body from the scan's own half section through the spoke at `angle` round
 /// `axis` (radians, as the reading's spokes give theirs): the section's
-/// largest closed outline on that side of the axis, sketched and revolved about it. The sketch,
+/// largest closed outline on that side of the axis, sketched and revolved about it; with
+/// `between` (degrees, as Section to Sketch takes `between`), spliced: the barrel from the
+/// sections there. The sketch,
 /// the revolve's reply and what was drawn; why not, with the design as it was left for the caller
 /// to put back.
 fn section_revolved(
@@ -2426,15 +2823,22 @@ fn section_revolved(
     scan: &str,
     axis: &solidcraft_scan::reconstruct::Axis,
     angle: f64,
+    between: &[f64],
     operation: &Value,
 ) -> Result<(u64, Value, Drawn)> {
     let cmd = "scan.revolve_it";
     let turn = solidcraft_scan::wheel::spoke_turn(axis, angle);
-    let cut = run(
-        s,
-        "scan.section_sketch",
-        json!({"body": scan, "axis": {"origin": at(axis.point), "dir": at(axis.direction)}, "angle": turn, "loops": "main"}),
-    )?;
+    // The profile's lines and arcs may stray half the scan's tolerance from the section, the
+    // other half left to the scan's own noise: fitted to within the whole of it, a barrel's
+    // gently curved skin was drawn straight, 0.2 to 0.4 mm inside the scan for a third of its
+    // height (a car rim, 2026-12-07).
+    let fit = WHEEL_FIT_SHARE * super::tolerance::of(s, scan);
+    let mut ask =
+        json!({"body": scan, "axis": {"origin": at(axis.point), "dir": at(axis.direction)}, "angle": turn, "loops": "main", "tolerance": fit});
+    if !between.is_empty() {
+        ask["between"] = json!(between);
+    }
+    let cut = run(s, "scan.section_sketch", ask)?;
     let sketch = cut.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the section's sketch was not made"))?;
     // One closed outline and nothing beside it: at an angle that misses the spoke the hub and
     // the barrel are two outlines, and the larger alone is half a wheel.
@@ -2444,7 +2848,7 @@ fn section_revolved(
     }
     let count = |key: &str| cut.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
     let drawn = Drawn { lines: count("lines"), arcs: count("arcs"), tangents: count("tangents"), ..Drawn::default() };
-    let feature = run(s, "solid.revolve", merged(json!({"sketch": sketch, "axis": "x", "name": "Revolve It"}), operation.clone()))?;
+    let feature = run(s, "solid.revolve", merged(json!({"sketch": sketch, "axis": "x", "name": "Revolve from Scan"}), operation.clone()))?;
     Ok((sketch, feature, drawn))
 }
 
@@ -2469,11 +2873,11 @@ fn skin(s: &mut Session, sketch: u64, ends: [Vec2; 2], wall: f64, solid: &str, o
     };
     let sheet = format!("{solid} Skin");
     let across = |s: &mut Session, thickness: f64| -> Result<(f64, Value)> {
-        run(s, "surface.revolve", json!({"sketch": sketch, "curves": curves, "axis": "x", "name": "Revolve It", "body_name": sheet}))?;
+        run(s, "surface.revolve", json!({"sketch": sketch, "curves": curves, "axis": "x", "name": "Revolve from Scan", "body_name": sheet}))?;
         let made = run(
             s,
             "surface.thicken",
-            merged(json!({"bodies": [sheet], "thickness": format!("{thickness} mm"), "name": "Revolve It Wall"}), operation.clone()),
+            merged(json!({"bodies": [sheet], "thickness": format!("{thickness} mm"), "name": "Revolve from Scan Wall"}), operation.clone()),
         )?;
         let state = s.model.state();
         let body = state.body(solid).ok_or_else(|| bad(cmd, "the skin was not thickened into a body"))?;
@@ -2495,10 +2899,76 @@ fn skin(s: &mut Session, sketch: u64, ends: [Vec2; 2], wall: f64, solid: &str, o
     }
 }
 
-/// One opening between a wheel's spokes cut through `solid`: its outline fitted with lines and
-/// arcs in a sketch square to the axis at the scan's front, cut through the wheel, and patterned
-/// `count` times round the axis. How many there are after.
-fn cut_openings(
+/// A window between a wheel's spokes: its outline seen along the axis, and its wall through the
+/// web where the scan shows it.
+#[derive(Clone)]
+struct Window {
+    opening: solidcraft_scan::wheel::Opening,
+    wall: Option<solidcraft_scan::wheel::WindowWall>,
+}
+
+/// One opening between a wheel's spokes cut through `solid` and patterned `count` times round
+/// the axis: how many there are after, and whether each follows the window's wall. Where the
+/// scan shows the wall through the web, the cut is a loft between the wall's outline at the web's
+/// two faces (seen along the axis a window is only as wide as its narrowest height, and its wall
+/// near that outline a few millimetres of the web: a car rim's windows were cut 7 mm into a web
+/// 35 mm thick, 2026-12-07); else, or when the kernel refuses the loft, the outline seen along
+/// the axis is cut straight through.
+fn cut_openings(s: &mut Session, window: &Window, axis: &solidcraft_scan::reconstruct::Axis, count: usize, solid: &str) -> Result<(usize, bool)> {
+    if let Some(wall) = &window.wall {
+        let before = s.doc.clone();
+        if let Ok(n) = loft_openings(s, wall, &window.opening, axis, count, solid) {
+            return Ok((n, true));
+        }
+        s.doc = before;
+        s.refresh();
+    }
+    straight_openings(s, &window.opening, axis, count, solid).map(|n| (n, false))
+}
+
+/// [`cut_openings`]'s loft: the wall's two outlines, each a closed spline on its own sketch
+/// square to the axis at its height, lofted as a cut and patterned.
+fn loft_openings(
+    s: &mut Session,
+    wall: &solidcraft_scan::wheel::WindowWall,
+    opening: &solidcraft_scan::wheel::Opening,
+    axis: &solidcraft_scan::reconstruct::Axis,
+    count: usize,
+    solid: &str,
+) -> Result<usize> {
+    let mut sections = Vec::new();
+    for ((height, ring), name) in [(&wall.low, "Spoke Opening Low"), (&wall.high, "Spoke Opening High")] {
+        let origin = axis.point + axis.direction * *height;
+        let made = super::new_sketch(s, json!({"plane": {"origin": at(origin), "x_dir": at(opening.x), "y_dir": at(opening.y)}, "name": name}))?;
+        let sketch = made.get("sketch").and_then(Value::as_u64).ok_or_else(|| EngineError::Other("the sketch was not made".into()))?;
+        let points: Vec<[f64; 2]> = ring.iter().map(|q| [q.x, q.y]).collect();
+        if let Err(e) = run(s, "sketch.spline.fit_point", json!({"points": points, "periodic": true})) {
+            let _ = run(s, "sketch.cancel", json!({}));
+            return Err(e);
+        }
+        // Held where the wall's model has them, as Loft from Scan holds a section's points.
+        super::super::sketch_store::update(s, sketch, |_, _, sk| {
+            for point in 1..sk.points.len() {
+                sk.add_constraint(solidcraft_sketch::ConstraintKind::Fix { p: point }, None)?;
+            }
+            Ok(())
+        })?;
+        run(s, "sketch.finish", json!({}))?;
+        sections.push(json!({"sketch": sketch}));
+    }
+    let cut = run(s, "solid.loft", json!({"sections": sections, "operation": "cut", "targets": [solid], "name": "Spoke Opening"}))?;
+    let name = cut.get("name").and_then(Value::as_str).unwrap_or("Spoke Opening").to_owned();
+    run(
+        s,
+        "solid.pattern.circular",
+        json!({"features": [name], "axis": {"origin": at(axis.point), "dir": at(axis.direction)}, "count": count, "name": "Spoke Openings"}),
+    )?;
+    Ok(count)
+}
+
+/// [`cut_openings`]'s straight cut: the outline seen along the axis fitted with lines and arcs in
+/// a sketch square to the axis, cut through the wheel, and patterned.
+fn straight_openings(
     s: &mut Session,
     opening: &solidcraft_scan::wheel::Opening,
     axis: &solidcraft_scan::reconstruct::Axis,
@@ -2551,11 +3021,11 @@ fn built_body(s: &Session, scan: &str, p: &Value, cmd: &str) -> Result<String> {
     match s.model.state().body(&name) {
         Some(b) if !b.body.is_mesh() => Ok(name),
         Some(_) => Err(bad(cmd, format!("`{name}` is a mesh: cut a solid body"))),
-        None => Err(bad(cmd, format!("there is no `{name}` yet: build it first with Extrude It or Revolve It"))),
+        None => Err(bad(cmd, format!("there is no `{name}` yet: build it first with Extrude from Scan or Revolve from Scan"))),
     }
 }
 
-/// Shell It: the body Reconstruct builds hollowed to the thickness of the scan's walls, each face
+/// Shell from Scan: the body Reconstruct builds hollowed to the thickness of the scan's walls, each face
 /// with no inner face behind it (an end of the main prism) left open.
 pub(super) fn shell_it(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "scan.shell_it";
@@ -2568,9 +3038,9 @@ pub(super) fn shell_it(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(cmd, "Reconstruct reads no walls of one thickness open at an end: the part is solid, or its inside is not scanned"))?;
     let solid = built_body(s, &found.scan, p, cmd)?;
     let faces: Vec<[f64; 3]> = shell.points.iter().map(|q| at(*q)).collect();
-    // Read as designed, as Extrude It reads its depth: 2 mm, not the 2.000021 the scan measures.
+    // Read as designed, as Extrude from Scan reads its depth: 2 mm, not the 2.000021 the scan measures.
     let thickness = solidcraft_scan::hole_form::snapped(shell.thickness, solidcraft_scan::hole_form::SNAP_SHARE * view.outcome().tolerance);
-    let made = run(s, "solid.shell", json!({"faces": faces, "thickness": format!("{thickness} mm"), "body": solid, "name": "Shell It"}))
+    let made = run(s, "solid.shell", json!({"faces": faces, "thickness": format!("{thickness} mm"), "body": solid, "name": "Shell from Scan"}))
         .map_err(|e| super::refusal::refused_trying(cmd, "the kernel could not hollow the body to the scan's walls", &e.to_string(), SHELL_IT_FIX))?;
     reply(ScanBuildResult {
         body: found.scan.clone(),
@@ -2595,14 +3065,14 @@ pub(super) fn shell_it(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-/// The name Cut It gives the cut of hole `index`.
+/// The name Cut Hole from Scan gives the cut of hole `index`.
 fn cut_name(index: usize) -> String {
-    format!("Cut It {}", index + 1)
+    format!("Cut Hole from Scan {}", index + 1)
 }
 
 /// The name for a new cut of hole `index`: [`cut_name`], or where a cut of another reading (a part
-/// of the scan selected and built before) has it, `Cut It 1.2`, `Cut It 1.3` and so on, so that
-/// Pattern It repeats this cut and not that one.
+/// of the scan selected and built before) has it, `Cut Hole from Scan 1.2`, `Cut Hole from Scan 1.3` and so on, so that
+/// Pattern from Scan repeats this cut and not that one.
 fn free_cut_name(s: &Session, index: usize) -> String {
     let base = cut_name(index);
     let taken = |n: &str| s.doc.features.iter().any(|f| f.name == n);
@@ -2612,10 +3082,11 @@ fn free_cut_name(s: &Session, index: usize) -> String {
     (2..).map(|k| format!("{base}.{k}")).find(|n| !taken(n)).unwrap_or(base)
 }
 
-/// The latest cut of hole `index` Cut It or Hole It made ([`free_cut_name`]): the one Pattern It
+/// The latest cut of hole `index` Cut Hole from Scan or Hole from Scan made ([`free_cut_name`]): the one Pattern from Scan
 /// repeats.
 fn last_cut_name(s: &Session, index: usize) -> String {
-    let names = [cut_name(index), hole_name(index)];
+    // The names designs saved before 2026-12-11 gave them (`Cut It 1`, `Hole It 1`) are found too.
+    let names = [cut_name(index), hole_name(index), format!("Cut It {}", index + 1), format!("Hole It {}", index + 1)];
     let of = |name: &str| {
         names
             .iter()
@@ -2624,9 +3095,9 @@ fn last_cut_name(s: &Session, index: usize) -> String {
     s.doc.features.iter().rev().find(|f| of(&f.name)).map_or_else(|| names[0].clone(), |f| f.name.clone())
 }
 
-/// The name Hole It gives the hole of hole `index`.
+/// The name Hole from Scan gives the hole of hole `index`.
 fn hole_name(index: usize) -> String {
-    format!("Hole It {}", index + 1)
+    format!("Hole from Scan {}", index + 1)
 }
 
 /// A user parameter holding `value` mm, named `base` (`base_2`, `base_3` ... when the name is taken), so that
@@ -2704,7 +3175,7 @@ fn entry_on_body(s: &Session, solid: &str, mouth: Vec3, inward: Vec3, reach: f64
     Some((out + inside) * 0.5)
 }
 
-/// Hole It: a hole read as a Hole feature makes it, drilled with Hole at its mouth along its axis.
+/// Hole from Scan: a hole read as a Hole feature makes it, drilled with Hole at its mouth along its axis.
 pub(super) fn hole_it(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "scan.hole_it";
     let view = view(s, p, cmd, false)?;
@@ -2712,11 +3183,9 @@ pub(super) fn hole_it(s: &mut Session, p: &Value) -> Result<Value> {
     let reading = view.reading();
     let index = match p.get("hole").and_then(Value::as_u64) {
         Some(k) => k as usize,
-        None => reading
-            .holes
-            .iter()
-            .position(|h| h.form.is_some())
-            .ok_or_else(|| bad(cmd, "Reconstruct reads no counterbore, countersink, blind or tapped hole: cut round holes with Cut It"))?,
+        None => reading.holes.iter().position(|h| h.form.is_some()).ok_or_else(|| {
+            bad(cmd, "Reconstruct reads no counterbore, countersink, blind or tapped hole: cut round holes with Cut Hole from Scan")
+        })?,
     };
     let hole = reading
         .holes
@@ -2845,7 +3314,7 @@ pub(super) fn cut_it(s: &mut Session, p: &Value) -> Result<Value> {
         .get(index)
         .ok_or_else(|| bad(cmd, format!("there are {} holes: `hole` is 0 to {}", reading.holes.len(), reading.holes.len() - 1)))?;
     let solid = built_body(s, &found.scan, p, cmd)?;
-    // Along the grid's axis when it is that near it, as Hole It drills: a hole a few thousandths
+    // Along the grid's axis when it is that near it, as Hole from Scan drills: a hole a few thousandths
     // of a degree off leaves the kernel ellipses it cannot convert within its tolerance.
     let inward = (hole.bottom - hole.mouth).normalized().ok_or_else(|| bad(cmd, "the hole has no depth on the scan"))?;
     let inward = solidcraft_scan::reconstruct::on_grid(square_to_entry(s, &solid, hole.mouth, inward, hole.depth(), view.outcome().tolerance));
@@ -2891,11 +3360,36 @@ pub(super) fn cut_it(s: &mut Session, p: &Value) -> Result<Value> {
         .body(&solid)
         .is_some_and(|b| matches!(b.body.classify_point(bottom + inward * skin), Ok(solidcraft_kernel::PointClass::Outside)));
     let depth = (bottom - mouth).dot(inward) + margin + if through { skin + margin } else { 0.0 };
-    let feature = run(
-        s,
-        "solid.extrude",
-        json!({"sketch": sketch, "distance": depth, "operation": "cut", "targets": [solid], "name": free_cut_name(s, index)}),
-    )?;
+    // A hole that goes through, with none of the body past where it comes out, is cut Through
+    // All: the designer's "through", so it stays through when the part is made thicker. Cut to its
+    // depth on a tilted plate it came out blind at 16 mm thick (a fixed 12.56 mm; RE-UX research
+    // 2026-12-10). Where more of the body lies further along (a second wall) it keeps its depth,
+    // so the cut does not run on into material the scan shows whole.
+    let through_all = through && {
+        // Along the part's size, in at most 48 steps; a point outside the body's box is outside
+        // it, unclassified (each classify on a degenerate body can take a good part of a second).
+        let reach = reading.size.max(skin);
+        let step = (reading.size / 48.0).max(skin).max(1e-3);
+        let state = s.model.state();
+        state.body(&solid).is_some_and(|b| {
+            let Ok(bounds) = b.body.exact_bounds() else { return false };
+            let bounds = bounds.inflated(skin);
+            let mut along = skin;
+            let mut clear = true;
+            while clear && along <= reach {
+                let at = bottom + inward * along;
+                clear = !bounds.contains(at) || matches!(b.body.classify_point(at), Ok(solidcraft_kernel::PointClass::Outside));
+                along += step;
+            }
+            clear
+        })
+    };
+    let params = if through_all {
+        json!({"sketch": sketch, "distance": depth, "through_all": true, "operation": "cut", "targets": [solid], "name": free_cut_name(s, index)})
+    } else {
+        json!({"sketch": sketch, "distance": depth, "operation": "cut", "targets": [solid], "name": free_cut_name(s, index)})
+    };
+    let feature = run(s, "solid.extrude", params)?;
     // Opening on the face it opens on, and through to the face it comes out of: see `anchor`.
     anchor::anchor_cut(s, sketch, &solid, 2.0 * margin + view.outcome().tolerance, view.outcome().tolerance);
     reply(ScanBuildResult {
@@ -2932,12 +3426,16 @@ pub(super) fn pattern_it(s: &mut Session, p: &Value) -> Result<Value> {
             .iter()
             .find(|r| r.members.first() == Some(&k))
             .ok_or_else(|| bad(cmd, format!("prism {k} does not repeat: Reconstruct reads no row or ring of prisms alike starting with it")))?;
-        let name = format!("Extrude It {}", k + 1);
+        let name = format!("Extrude from Scan {}", k + 1);
         let feature_name = str_(p, "feature")
             .filter(|f| !f.trim().is_empty())
             .map(str::to_owned)
-            .or_else(|| s.doc.features.iter().rev().find(|f| f.name == name).map(|f| f.name.clone()))
-            .ok_or_else(|| bad(cmd, format!("there is no `{name}`: extrude prism {k} first with Extrude It")))?;
+            // Or as designs saved before 2026-12-11 named it.
+            .or_else(|| {
+                let old = format!("Extrude It {}", k + 1);
+                s.doc.features.iter().rev().find(|f| f.name == name || f.name == old).map(|f| f.name.clone())
+            })
+            .ok_or_else(|| bad(cmd, format!("there is no `{name}`: extrude prism {k} first with Extrude from Scan")))?;
         let solid = built_body(s, &found.scan, &json!({}), cmd)?;
         let count = repeat.places;
         let feature = repeat_feature(s, cmd, &feature_name, count, &repeat.layout)?;
@@ -2973,10 +3471,10 @@ pub(super) fn pattern_it(s: &mut Session, p: &Value) -> Result<Value> {
         .holes
         .get(index)
         .ok_or_else(|| bad(cmd, format!("there are {} holes: `hole` is 0 to {}", reading.holes.len(), reading.holes.len().saturating_sub(1))))?;
-    let (count, layout) = hole.repeat.ok_or_else(|| bad(cmd, format!("hole {index} does not repeat: cut it with Cut It alone")))?;
+    let (count, layout) = hole.repeat.ok_or_else(|| bad(cmd, format!("hole {index} does not repeat: cut it with Cut Hole from Scan alone")))?;
     let feature_name = str_(p, "feature").filter(|f| !f.trim().is_empty()).map_or_else(|| last_cut_name(s, index), str::to_owned);
     if !s.doc.features.iter().any(|f| f.name == feature_name) {
-        return Err(bad(cmd, format!("there is no `{feature_name}`: cut the hole first with Cut It")));
+        return Err(bad(cmd, format!("there is no `{feature_name}`: cut the hole first with Cut Hole from Scan")));
     }
     let solid = built_body(s, &found.scan, &json!({}), cmd)?;
     let layout = parallel_to_the_bore(s, &solid, hole.mouth, hole.radius, layout, view.outcome().tolerance);
@@ -3016,7 +3514,7 @@ fn parallel_to_the_bore(s: &Session, solid: &str, mouth: Vec3, radius: f64, layo
     let state = s.model.state();
     let Some(body) = state.body(solid) else { return layout };
     let bore = body.body.record().faces.iter().find_map(|f| match &f.surface {
-        solidcore_record::brep::Surface::Cylinder { frame, radius: r } if (r - radius).abs() <= tolerance => {
+        solidcraft_kernel::api::record::brep::Surface::Cylinder { frame, radius: r } if (r - radius).abs() <= tolerance => {
             let [x, y, o] = [frame.x_axis, frame.y_axis, frame.origin].map(|a| Vec3::new(a[0], a[1], a[2]));
             let along = x.cross(y).normalized()?;
             let off = mouth - o;
@@ -3062,7 +3560,7 @@ fn on_bore(s: &Session, solid: &str, mouth: Vec3, inward: Vec3, radius: f64, tol
     let state = s.model.state();
     let body = state.body(solid)?;
     body.body.record().faces.iter().find_map(|f| match &f.surface {
-        solidcore_record::brep::Surface::Cylinder { frame, radius: r } if (r - radius).abs() <= tolerance && *r > 0.0 => {
+        solidcraft_kernel::api::record::brep::Surface::Cylinder { frame, radius: r } if (r - radius).abs() <= tolerance && *r > 0.0 => {
             let [x, y, o] = [frame.x_axis, frame.y_axis, frame.origin].map(|a| Vec3::new(a[0], a[1], a[2]));
             let along = x.cross(y).normalized()?;
             let along = if along.dot(inward) < 0.0 { -along } else { along };
@@ -3097,7 +3595,7 @@ fn repeat_feature(s: &mut Session, cmd: &str, feature_name: &str, count: usize, 
     })
 }
 
-/// Fillet It: the rounds along edges Reconstruct reads that no profile holds, each measured off the
+/// Fillet All from Scan: the rounds along edges Reconstruct reads that no profile holds, each measured off the
 /// scan at the edge of the built body it rounds (Fillet from Scan's measure, one edge at a time,
 /// so one the scan shows sharp is set aside rather than refusing the rest). Edges running on
 /// tangentially into each other (a prism's end, its outline of lines and arcs) are one chain, and
@@ -3272,7 +3770,7 @@ pub(super) fn fillet_it(s: &mut Session, p: &Value) -> Result<Value> {
 #[path = "scan_reconstruct_tests.rs"]
 mod tests;
 
-/// Chamfer It: the flat chamfers Reconstruct reads along edges no profile holds, cut on the built
+/// Chamfer All from Scan: the flat chamfers Reconstruct reads along edges no profile holds, cut on the built
 /// body at the distance each one's two faces give, one Chamfer for each distance. A chamfer the
 /// kernel refuses is taken back and the rest tried; it is set aside.
 pub(super) fn chamfer_it(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3401,6 +3899,9 @@ fitted!(
 #[path = "scan_reconstruct_shapes.rs"]
 mod shapes;
 use shapes::{coil_it, loft_it, pipe_it, stack_it, thread_it, tubes_it};
+
+#[path = "scan_reconstruct_tracks.rs"]
+mod tracks;
 
 #[path = "scan_reconstruct_cut_back.rs"]
 mod cut_back;

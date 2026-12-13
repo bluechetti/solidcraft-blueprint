@@ -7,34 +7,9 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
     // file passes through v2's effects before v3's are applied.
     // #3368: a tip-form file reads as the v78 file it is (file.rs).
     file.version = super::tip_form_read_version(file.version);
-    // #4596: the model group step adds group rows to the current project
-    // shape; read them natively.
-    if file.version == super::file::MODEL_GROUP_PROJECT_VERSION
-        && super::file::MODEL_GROUP_PROJECT_VERSION > PROJECT_VERSION
-    {
-        file.version = PROJECT_VERSION;
-    }
-    // #4303: the finish step adds records to the current project shape.
-    // Read them natively, without sending the file through older migrations.
-    if file.version == super::file::CONTOUR_FINISH_PROJECT_VERSION
-        && super::file::CONTOUR_FINISH_PROJECT_VERSION > PROJECT_VERSION
-    {
-        file.version = PROJECT_VERSION;
-    }
-    // #3406: v86 adds spindle mode to the v85 shape; read the mode
-    // natively while retaining the existing migrations for older files.
-    if file.version == super::file::PART_IN_SPINDLE_PROJECT_VERSION
-        && super::file::PART_IN_SPINDLE_PROJECT_VERSION > PROJECT_VERSION
-    {
-        file.version = PROJECT_VERSION;
-    }
-    // #3592: v89 adds the setup's trunnion mount to the v88 shape; the keys
-    // are read natively.
-    if file.version == super::file::TRUNNION_MOUNT_PROJECT_VERSION
-        && super::file::TRUNNION_MOUNT_PROJECT_VERSION > PROJECT_VERSION
-    {
-        file.version = PROJECT_VERSION;
-    }
+    // #6132: normalize conditional v99 document work-offset step natively.
+    super::wcs_pick::normalize_conditional_versions(&mut file.version);
+    super::floor_stock_version::normalize_conditional_versions(&mut file);
     let from = file.version;
     if file.version == 1 {
         // v1 -> v2: entities gained `rotation`; v1 had translation-only
@@ -670,6 +645,8 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
                 .ok_or_else(|| corrupt(format!("unknown wcs-rotation choice {w:?}")))?,
         },
     };
+    // #6542: who chose the document's post; an unknown word reads as the inferred source.
+    let doc_post_source = super::post_source_dto::read(file.post_source.as_deref(), &super::post_source_dto::doc_ref(file.post.clone()));
     let mut doc_script = crate::schema::PostScriptOptions {
         by_post: file
             .post_options
@@ -708,6 +685,7 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
     }
     super::pattern_dto::validate_members(&file.entities)?; // #3012
     super::model_group_dto::validate_members(&file.entities)?; // #4596
+    super::shared_geometry_dto::validate_all(&file.entities)?; // #5985
     // #3645: the component table and every tool's stack, read whole.
     let (components, mut assemblies) = super::assembly_wire::read_all(&file).map_err(corrupt)?;
     freeze_legacy_tool_numbers(&mut file.entities);
@@ -764,6 +742,7 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
             corrupt(format!("unknown workpiece material {w:?}"))
         })?),
     };
+    let doc_work_offset = super::wcs_pick::parse_doc_work_offset(file.work_offset.as_deref()).map_err(corrupt)?;
     if file.active_setup.as_deref().is_some_and(str::is_empty) {
         return Err(corrupt(
             "the active setup names nothing - an empty setup name",
@@ -783,6 +762,7 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
     // legal: `setup::active`'s existence fallback is the same law the
     // live world uses mid-history, so the file reads as it was saved.
     crate::setup::set_active(world, file.active_setup);
+    crate::setup::set_document_work_offset(world, doc_work_offset);
     // Opening lands the post choice too - including the default, so a
     // stale singleton from the previous document can never leak in (the
     // units law again). Paths and registry names are landed as written,
@@ -790,17 +770,10 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
     // refusal is the net (`script_source` reads both, and both refuse
     // by name when gone).
     crate::posting::post_options_set(world, post_options);
+    crate::post_source::document_set(world, doc_post_source);
     crate::setup_post_options::script_document_set(world, doc_script);
     crate::posting::program_info_set(world, program);
-    crate::posting::post_set(
-        world,
-        &match file.post {
-            // #3537: a hidden alias name reads as the registry name it selects.
-            Some(PostDto::Named(name)) => crate::posting::aliases::current_ref(crate::schema::PostRef::Named(name)),
-            Some(PostDto::File(path)) => crate::schema::PostRef::File(path),
-            None => crate::schema::PostRef::Builtin,
-        },
-    );
+    crate::posting::post_set(world, &super::post_source_dto::doc_ref(file.post));
     // The theme is not the document's (#877): opening leaves the user's
     // preference as it is, whatever an older file's `theme` key says.
     // Opening lands the pins too - including the empty default, so a
@@ -821,7 +794,9 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
     for dto in file.entities {
         let kind = dto.kind.unwrap_or(EntityKind::Model);
         let entity = model::spawn(world, &dto.name);
-        model::set_transform(
+        // #5787: the saved bits come back, so a stamp taken before the
+        // save still matches after the open.
+        model::restore_transform(
             world,
             &entity,
             Location {
@@ -850,7 +825,7 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
                 crate::mesh_solids::set(world, &entity, &solids);
                 // #864: the flag lands with the facets it describes; an
                 // absent key, or a value that is no coarse chord, is none.
-                crate::model_fidelity::set_with_cause(world, &entity, crate::model_fidelity::loaded(dto.coarse_mm, dto.fidelity_unknown), dto.file_tolerance);
+                crate::model_fidelity::set_with_reason(world, &entity, crate::model_fidelity::loaded(dto.coarse_mm, dto.fidelity_unknown), dto.file_tolerance, dto.coarse_cause);
                 // #1610: validate_kind refused a hole without the mark.
                 crate::mesh_open::set(world, &entity, dto.mesh_open.as_deref());
                 // #1339: validate_kind refused a vouch beside a flag.
@@ -887,7 +862,7 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
                 // #1056: a model copy carries its source's flag itself;
                 // a parametric block is meshed here, never coarse.
                 if matches!(shape, StockShape::FromModel { .. }) {
-                    crate::model_fidelity::set_with_cause(world, &entity, crate::model_fidelity::loaded(dto.coarse_mm, dto.fidelity_unknown), dto.file_tolerance);
+                    crate::model_fidelity::set_with_reason(world, &entity, crate::model_fidelity::loaded(dto.coarse_mm, dto.fidelity_unknown), dto.file_tolerance, dto.coarse_cause);
                     // #1700: and its source's hole; validate_kind refused
                     // a hole without the mark.
                     crate::mesh_open::set(world, &entity, dto.mesh_open.as_deref());
@@ -924,6 +899,7 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
             EntityKind::ModelGroup => {
                 super::model_group_dto::apply(world, &entity, dto.model_group)?
             }
+            EntityKind::Geometry => super::shared_geometry_dto::apply(world, &entity, dto.geometry)?,
             EntityKind::Sketch => match sketches.remove(&dto.name) {
                 Some(sketch) => {
                     entity.entity_view(world).set(sketch);
@@ -964,6 +940,7 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
                 let odto = dto
                     .operation
                     .ok_or_else(|| corrupt("operation entity without a definition"))?;
+                let decoded_cache = super::cache_codec::decode_cache(&odto, &dto.name)?;
                 let src = match &odto.src {
                     SrcDto::Stock => SrcRef::Stock,
                     SrcDto::Entity { name } => SrcRef::Entity(name.clone()),
@@ -989,8 +966,12 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
                         needs_review: odto.needs_review,
                     });
                 }
-                if let Some(cache) = &odto.cache {
+                if let Some(cache) = decoded_cache {
                     entity.entity_view(world).set(cache.to_cache());
+                }
+                // #4480: the record of a failed generation.
+                if let Some(f) = &odto.failure {
+                    entity.entity_view(world).set(f.to_failure(&dto.name)?);
                 }
             }
             EntityKind::Setup => {
@@ -1061,6 +1042,10 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
                 if let Some(why) = crate::setup_trunnion::invalid(sdto.trunnion_pivot, sdto.work_datum) {
                     return Err(corrupt(format!("setup '{}': {why}", dto.name)));
                 }
+                // #5455: likewise a WCS-from-pivot figure that is not finite.
+                if let Some(why) = crate::posting::swing_pivot::invalid(sdto.wcs_from_pivot) {
+                    return Err(corrupt(format!("setup '{}': {why}", dto.name)));
+                }
                 entity.entity_view(world).set(SetupDef {
                     stock: sdto.stock,
                     // `wcs_one` left exactly one name on every setup.
@@ -1075,6 +1060,8 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
                     part_alignment,
                     machine,
                     post: sdto.post.as_ref().map(SetupPostDto::to_ref),
+                    // #6542: absent in every earlier file - a post of its own reads as a user pick.
+                    post_source: super::post_source_dto::setup(&sdto.post, sdto.post_source.as_deref()),
                     relative_to: sdto.relative_to.clone(),
                     stock_source,
                     post_options,
@@ -1087,6 +1074,8 @@ pub(super) fn check_and_apply(world: &World, mut file: ProjectFile) -> Result<Ve
                     // #3592: absent in every earlier file - states none.
                     trunnion_pivot: sdto.trunnion_pivot,
                     work_datum: sdto.work_datum,
+                    // #5455: absent in every earlier file - states none.
+                    wcs_from_pivot: sdto.wcs_from_pivot,
                     // #3447: absent in every earlier file - name order.
                     order: sdto.order,
                 });

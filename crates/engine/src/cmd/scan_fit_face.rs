@@ -11,11 +11,12 @@
 //! - a torus: the arc of the tube the region spans, turned through the angle it spans round the
 //!   axis.
 
+use cad_geom::det::DetMath as _;
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 
+use cad_values::{Plane, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_scan::fit::{Fitted, Shape};
 
@@ -170,8 +171,8 @@ fn area(ring: &[[f64; 2]]) -> f64 {
 
 fn off_line(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let len = dx.hypot(dy);
-    if len < 1e-12 { (p[0] - a[0]).hypot(p[1] - a[1]) } else { ((p[0] - a[0]) * dy - (p[1] - a[1]) * dx).abs() / len }
+    let len = dx.det_hypot(dy);
+    if len < 1e-12 { (p[0] - a[0]).det_hypot(p[1] - a[1]) } else { ((p[0] - a[0]) * dy - (p[1] - a[1]) * dx).abs() / len }
 }
 
 /// The corners of the open polyline `pts` kept by Douglas-Peucker within `eps`, ends included.
@@ -207,7 +208,7 @@ fn thin_open(pts: &[[f64; 2]], eps: f64, out: &mut Vec<[f64; 2]>) {
 fn thin_ring(ring: &[[f64; 2]], eps: f64) -> Vec<[f64; 2]> {
     let Some(&first) = ring.first() else { return Vec::new() };
     let far = (0..ring.len()).max_by(|&a, &b| {
-        let d = |k: usize| (ring[k][0] - first[0]).hypot(ring[k][1] - first[1]);
+        let d = |k: usize| (ring[k][0] - first[0]).det_hypot(ring[k][1] - first[1]);
         d(a).total_cmp(&d(b))
     });
     let Some(far) = far.filter(|&f| f > 0) else { return ring.to_vec() };
@@ -231,7 +232,7 @@ fn outlines(mesh: &Mesh, triangles: &[usize], plane: &Plane, tolerance: f64, clo
     let Some(outer) = rings.first().cloned() else { return Vec::new() };
     let (lo, hi) =
         outer.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
-    let size = (hi[0] - lo[0]).hypot(hi[1] - lo[1]);
+    let size = (hi[0] - lo[0]).det_hypot(hi[1] - lo[1]);
     // Inlets narrower than `close` of the outline's size filled (a crest's gap in the area round a
     // click); the holes inside are kept as they are.
     if close > 0.0 {
@@ -244,7 +245,7 @@ fn outlines(mesh: &Mesh, triangles: &[usize], plane: &Plane, tolerance: f64, clo
     let whole = area(&rings[0]).abs();
     // An outline of triangle edges steps in and out by about an edge: thinned within an edge's
     // length, the steps go and the corners (the points farthest out) stay where they are.
-    let mut edges: Vec<f64> = outer.iter().zip(outer.iter().cycle().skip(1)).map(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1])).collect();
+    let mut edges: Vec<f64> = outer.iter().zip(outer.iter().cycle().skip(1)).map(|(a, b)| (b[0] - a[0]).det_hypot(b[1] - a[1])).collect();
     edges.sort_by(f64::total_cmp);
     let edge = edges.get(edges.len() / 2).copied().unwrap_or(0.0);
     let mut eps = (2.0 * tolerance).max(0.004 * size).max(edge);
@@ -258,9 +259,7 @@ fn outlines(mesh: &Mesh, triangles: &[usize], plane: &Plane, tolerance: f64, clo
             .collect()
     };
     let crosses = |rings: &[Vec<[f64; 2]>]| {
-        rings
-            .iter()
-            .any(|r| solidcraft_scan::wall_outline::crosses_itself(&r.iter().map(|p| solidcore_record::Vec2::new(p[0], p[1])).collect::<Vec<_>>()))
+        rings.iter().any(|r| solidcraft_scan::wall_outline::crosses_itself(&r.iter().map(|p| cad_values::Vec2::new(p[0], p[1])).collect::<Vec<_>>()))
     };
     loop {
         let thinned = thin(eps);
@@ -307,9 +306,8 @@ pub(super) fn outline_sketch(
     if close > 0.0 && rings.is_empty() {
         return Err(bad(cmd, "the area's outline could not be closed over its inlets"));
     }
-    let crossing = |r: &[[f64; 2]]| {
-        solidcraft_scan::wall_outline::crosses_itself(&r.iter().map(|p| solidcore_record::Vec2::new(p[0], p[1])).collect::<Vec<_>>())
-    };
+    let crossing =
+        |r: &[[f64; 2]]| solidcraft_scan::wall_outline::crosses_itself(&r.iter().map(|p| cad_values::Vec2::new(p[0], p[1])).collect::<Vec<_>>());
     if rings.iter().any(|r| crossing(r)) {
         return Err(bad(cmd, "the area's outline crosses itself once thinned"));
     }
@@ -371,10 +369,11 @@ pub(super) fn keep_face(s: &mut Session, mesh: &Mesh, fitted: &Fitted, tolerance
         }
         Shape::Cylinder { point, axis, radius } => turned(s, &points, point, axis, cmd, |_| radius),
         // From the apex, the radius grows by the half angle's tangent along the axis.
-        Shape::Cone { apex, axis, half_angle } => turned(s, &points, apex, axis, cmd, |h| h.max(0.0) * half_angle.tan()),
+        Shape::Cone { apex, axis, half_angle } => turned(s, &points, apex, axis, cmd, |h| h.max(0.0) * half_angle.det_tan()),
         Shape::Sphere { center, radius } => {
             let pole = points.iter().fold(Vec3::ZERO, |sum, p| sum + (*p - center)).normalized().unwrap_or(Vec3::Z);
-            let farthest = points.iter().filter_map(|p| (*p - center).normalized()).map(|d| d.dot(pole).clamp(-1.0, 1.0).acos()).fold(0.0, f64::max);
+            let farthest =
+                points.iter().filter_map(|p| (*p - center).normalized()).map(|d| d.dot(pole).clamp(-1.0, 1.0).det_acos()).fold(0.0, f64::max);
             let polar = if farthest > PI - WRAPS_GAP { PI } else { farthest.max(1e-3) };
             let (y, _) = across(pole);
             let plane = Plane { origin: center, x: pole, y };
@@ -395,13 +394,13 @@ pub(super) fn keep_face(s: &mut Session, mesh: &Mesh, fitted: &Fitted, tolerance
                 let v = *p - center;
                 let h = v.dot(axis);
                 let out = v - axis * h;
-                round.push(out.dot(e2).atan2(out.dot(e1)));
-                tube.push(h.atan2(out.len() - major));
+                round.push(out.dot(e2).det_atan2(out.dot(e1)));
+                tube.push(h.det_atan2(out.len() - major));
             }
             let (start, sweep) = span(&mut round);
             let (tube_start, tube_sweep) = span(&mut tube);
             let mid = start + sweep / 2.0;
-            let plane = Plane { origin: center, x: axis, y: e1 * mid.cos() + e2 * mid.sin() };
+            let plane = Plane { origin: center, x: axis, y: e1 * mid.det_cos() + e2 * mid.det_sin() };
             let sketch = open_sketch(s, &plane, "Fitted Face")?;
             let ids = drawing(s, |s| {
                 // In the sketch, x along the axis and y out from it: the tube's middle at (0, major),
@@ -409,7 +408,7 @@ pub(super) fn keep_face(s: &mut Session, mesh: &Mesh, fitted: &Fitted, tolerance
                 let drawn = if tube_sweep >= TAU {
                     run(s, "sketch.circle.two_point", json!({"p0": [-minor, major], "p1": [minor, major]}))?
                 } else {
-                    let from = [minor * tube_start.sin(), major + minor * tube_start.cos()];
+                    let from = [minor * tube_start.det_sin(), major + minor * tube_start.det_cos()];
                     run(s, "sketch.arc.center_point", json!({"center": [0.0, major], "start": from, "sweep": -tube_sweep.to_degrees()}))?
                 };
                 Ok(curves(&drawn))
@@ -430,14 +429,14 @@ fn turned(s: &mut Session, points: &[Vec3], origin: Vec3, axis: Vec3, cmd: &str,
         let h = v.dot(axis);
         lo = lo.min(h);
         hi = hi.max(h);
-        round.push(v.dot(e2).atan2(v.dot(e1)));
+        round.push(v.dot(e2).det_atan2(v.dot(e1)));
     }
     if !(hi - lo > 1e-6) {
         return Err(bad(cmd, "the region has no height along the axis to make a face of"));
     }
     let (start, sweep) = span(&mut round);
     let mid = start + sweep / 2.0;
-    let plane = Plane { origin, x: axis, y: e1 * mid.cos() + e2 * mid.sin() };
+    let plane = Plane { origin, x: axis, y: e1 * mid.det_cos() + e2 * mid.det_sin() };
     let sketch = open_sketch(s, &plane, "Fitted Face")?;
     let lo = if radius_at(lo) <= 0.0 && radius_at(hi) > 0.0 { lo.max(0.0) } else { lo };
     let ids = drawing(s, |s| {
@@ -458,4 +457,229 @@ fn revolve(s: &mut Session, sketch: u64, ids: Vec<Value>, sweep: f64) -> Result<
     let feature = run(s, "surface.revolve", p)?;
     let surface = made_body(&feature).unwrap_or_default();
     Ok(ScanFitFace { surface, sketch, feature, sweep: Some(sweep.to_degrees().min(360.0)) })
+}
+
+/// A fitted surface trimmed in its own (u, v) ([`trimmed_in_uv`]).
+pub(super) struct UvTrim {
+    /// Which try made it (from 1), how its outline was thinned (times the tolerance), and whether
+    /// its loops are smooth curves or keep the outline's corners.
+    pub attempt: usize,
+    pub thinned: f64,
+    pub smooth: bool,
+    /// The outline's corners over all loops, its holes kept, and the holes too small to be the
+    /// part's that were left filled.
+    pub corners: usize,
+    pub holes: usize,
+    pub holes_filled: usize,
+    /// The small loops the outline made over itself that were cut off, and the largest one's size
+    /// across in mm ([`solidcraft_scan::uv_ring::untangled`]).
+    pub loops_cut: usize,
+    pub largest_cut: f64,
+    /// The record's tolerance: 2.001 times how far the trimmed sheet's edges lie from the surface.
+    pub gap: f64,
+    pub area: f64,
+}
+
+/// How [`trimmed_in_uv`] draws the outline, try after try: thinned within this many tolerances
+/// (0: every point of the scan's edge), as one smooth curve a loop or with its corners kept.
+const UV_TRIES: [(f64, bool); 5] = [(1.0, true), (1.0, false), (0.25, true), (0.25, false), (0.0, false)];
+/// The most corners a try's outline may have (the scan's edge unthinned can have thousands).
+const UV_MOST: usize = 4 * OUTLINE_MOST;
+
+/// `surface` as the record holds a NURBS surface (a plain B-spline where every weight is 1).
+fn surface_record(n: &solidcraft_geom::bspline::NurbsSurface) -> solidcraft_kernel::api::record::brep::Surface {
+    use solidcraft_kernel::api::record::brep::Surface;
+    let [nu, nv] = n.count();
+    let [u_knots, v_knots] = n.knots().clone();
+    let all = || (0..nu).map(move |i| (0..nv).map(move |j| n.point(i, j)));
+    if all().flatten().all(|h| h.w == 1.0) {
+        return Surface::Spline { u_knots, v_knots, points: all().map(|row| row.map(|h| [h.x, h.y, h.z]).collect()).collect() };
+    }
+    Surface::RationalSpline { u_knots, v_knots, homogeneous: all().map(|row| row.map(|h| [h.x, h.y, h.z, h.w]).collect()).collect() }
+}
+
+/// A closed cubic through `ring`, C1: at each point the tangent is half the step between its
+/// neighbours (Catmull and Rom), a Bézier span between each two points.
+fn smooth_loop(ring: &[[f64; 2]]) -> solidcraft_kernel::api::record::brep::Curve2 {
+    let n = ring.len();
+    let at = |i: usize| ring[i % n];
+    let tangent = |i: usize| {
+        let (a, b) = (at(i + n - 1), at(i + 1));
+        [(b[0] - a[0]) / 2.0, (b[1] - a[1]) / 2.0]
+    };
+    let mut knots = vec![0.0; 4];
+    let mut points = vec![at(0)];
+    for i in 0..n {
+        let (p, q, tp, tq) = (at(i), at(i + 1), tangent(i), tangent(i + 1));
+        points.push([p[0] + tp[0] / 3.0, p[1] + tp[1] / 3.0]);
+        points.push([q[0] - tq[0] / 3.0, q[1] - tq[1] / 3.0]);
+        points.push(q);
+        knots.extend(std::iter::repeat_n((i + 1) as f64, if i + 1 == n { 4 } else { 3 }));
+    }
+    solidcraft_kernel::api::record::brep::Curve2::Spline { knots, points }
+}
+
+/// `ring` with its corners kept: a straight piece between each two points.
+fn cornered_loop(ring: &[[f64; 2]]) -> Vec<solidcraft_kernel::api::record::brep::Curve2> {
+    (0..ring.len())
+        .map(|i| solidcraft_kernel::api::record::brep::Curve2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![ring[i], ring[(i + 1) % ring.len()]],
+        })
+        .collect()
+}
+
+/// The fitted `surface` trimmed to the scan's `triangles` in the surface's own (u, v): the
+/// region's edge loops (its outline and the holes in it), each point carried to its foot on the
+/// surface, thinned there within `tolerance` (measured in mm: u and v scaled by how far the
+/// surface runs along each), and given to the kernel as the face's own trim loops
+/// (`solidcraft_kernel::sheet_from_trimmed_surface`), which refuses a loop that crosses itself or
+/// another. No sketch, no plane the outline is seen square to, no cut of the sheet. A hole
+/// smaller than [`LEAST_HOLE`] of the outline's area is the scan's and left filled, as the
+/// outline route leaves it; `keep` keeps a sheet in the design (a try it cannot keep is refused
+/// like any other); a loop the outline makes over itself holding no more than that
+/// is cut off ([`solidcraft_scan::uv_ring::untangled`]). Tried as [`UV_TRIES`] says; each try refused comes back with the
+/// kernel's own words, a try that worked with those before it.
+pub(super) fn trimmed_in_uv(
+    mesh: &Mesh,
+    triangles: &[usize],
+    surface: &solidcraft_geom::bspline::NurbsSurface,
+    tolerance: f64,
+    mut keep: impl FnMut(&solidcraft_kernel::Body) -> std::result::Result<(), String>,
+) -> (Option<UvTrim>, Vec<(usize, f64, bool, String)>) {
+    let mut refusals = Vec::new();
+    let refuse_all = |why: String| (None, vec![(1usize, 1.0, true, why)]);
+    let Ok(surface) = surface.clamped() else { return refuse_all("the surface's knots could not be clamped".into()) };
+    let [[u0, u1], [v0, v1]] = surface.domain();
+    // How far the surface runs for a unit of u and of v, on average: (u, v) scaled by these is in mm.
+    let (mut su, mut sv, mut count) = (0.0, 0.0, 0usize);
+    for i in 0..5 {
+        for j in 0..5 {
+            let uv = [u0 + (u1 - u0) * (i as f64 + 0.5) / 5.0, v0 + (v1 - v0) * (j as f64 + 0.5) / 5.0];
+            if let Some((_, du, dv)) = surface.derivs(uv) {
+                su += du.len();
+                sv += dv.len();
+                count += 1;
+            }
+        }
+    }
+    if count == 0 || !(su > 0.0 && sv > 0.0) {
+        return refuse_all("the surface has no size along u or v".into());
+    }
+    let scale = [su / count as f64, sv / count as f64];
+    // Each loop of the region's edge at its points' feet, in mm-scaled (u, v), largest first.
+    let mut rings: Vec<Vec<[f64; 2]>> = Vec::new();
+    for ring in boundary_loops(mesh, triangles) {
+        let feet: Option<Vec<[f64; 2]>> = ring
+            .iter()
+            .map(|&v| {
+                let p = mesh.positions.get(v as usize)?;
+                let f = solidcraft_scan::surface_edit::foot(&surface, *p)?;
+                Some([f.u * scale[0], f.v * scale[1]])
+            })
+            .collect();
+        let Some(feet) = feet else { return refuse_all("a point of the area's edge has no foot on the surface".into()) };
+        // The surface spans the area's bounding rectangle, so where the outline reaches the
+        // surface's own edge the feet are held to it: a run of them along one edge steps back and
+        // forth over itself (the scan's edge is jagged). There the outline is the surface's edge:
+        // only the run's two ends are kept.
+        let slack = 1e-9 * ((u1 - u0) * scale[0] + (v1 - v0) * scale[1]);
+        let edges = |p: &[f64; 2]| {
+            [
+                (p[0] - u0 * scale[0]).abs() <= slack,
+                (p[0] - u1 * scale[0]).abs() <= slack,
+                (p[1] - v0 * scale[1]).abs() <= slack,
+                (p[1] - v1 * scale[1]).abs() <= slack,
+            ]
+        };
+        let n = feet.len();
+        let kept: Vec<[f64; 2]> = (0..n)
+            .filter(|&i| {
+                let (a, b, c) = (edges(&feet[(i + n - 1) % n]), edges(&feet[i]), edges(&feet[(i + 1) % n]));
+                !(0..4).any(|e| a[e] && b[e] && c[e])
+            })
+            .map(|i| feet[i])
+            .collect();
+        rings.push(kept);
+    }
+    rings.sort_by(|a, b| area(b).abs().total_cmp(&area(a).abs()));
+    let Some(whole) = rings.first().map(|r| area(r).abs()).filter(|a| *a > 0.0) else {
+        return refuse_all("the area has no outline to trim to".into());
+    };
+    let holes_filled = rings.iter().skip(1).filter(|r| area(r).abs() <= LEAST_HOLE * whole).count();
+    let (mut loops_cut, mut largest_cut) = (0, 0.0f64);
+    let kept: Vec<Vec<[f64; 2]>> = rings
+        .into_iter()
+        .enumerate()
+        .filter(|(k, r)| *k == 0 || area(r).abs() > LEAST_HOLE * whole)
+        .map(|(_, r)| {
+            let (r, cut, largest) = solidcraft_scan::uv_ring::untangled(r, LEAST_HOLE * whole);
+            loops_cut += cut;
+            largest_cut = largest_cut.max(largest);
+            r
+        })
+        .collect();
+    let record = surface_record(&surface);
+    for (k, (thinned, smooth)) in UV_TRIES.into_iter().enumerate() {
+        let mut refuse = |why: String| refusals.push((k + 1, thinned, smooth, why));
+        let loops: Vec<Vec<[f64; 2]>> =
+            kept.iter()
+                .map(|r| {
+                    if thinned > 0.0 {
+                        solidcraft_scan::uv_ring::untangled(thin_ring(r, thinned * tolerance), LEAST_HOLE * whole).0
+                    } else {
+                        r.clone()
+                    }
+                })
+                .map(|r| r.iter().map(|p| [(p[0] / scale[0]).clamp(u0, u1), (p[1] / scale[1]).clamp(v0, v1)]).collect())
+                .collect();
+        if loops.iter().any(|r: &Vec<[f64; 2]>| r.len() < 3) {
+            refuse("a loop of the outline thins to fewer than three corners".into());
+            continue;
+        }
+        let corners: usize = loops.iter().map(Vec::len).sum();
+        if corners > UV_MOST {
+            refuse(format!("the outline has {corners} corners, more than the {UV_MOST} a trim takes"));
+            continue;
+        }
+        let curves: Vec<Vec<solidcraft_kernel::api::record::brep::Curve2>> =
+            loops.iter().map(|r| if smooth { vec![smooth_loop(r)] } else { cornered_loop(r) }).collect();
+        let body = match solidcraft_kernel::sheet_from_trimmed_surface(&record, &curves, tolerance) {
+            Ok(b) => b,
+            Err(e) => {
+                refuse(e.to_string());
+                continue;
+            }
+        };
+        // The sheet must be a valid body that draws and measures, as the rig asks of any.
+        let validity = solidcraft_kernel::validity(&body);
+        if let Err(e) = &validity.record {
+            refuse(format!("the trimmed sheet fails the record's check: {e}"));
+            continue;
+        }
+        if let Some(solidcraft_kernel::SmlibCheck::Invalid(e)) = &validity.smlib {
+            refuse(format!("the trimmed sheet fails the kernel's check: {e}"));
+            continue;
+        }
+        if let Err(e) = body.mesh(&solidcraft_kernel::MeshTolerance::chord(tolerance.max(0.01))) {
+            refuse(format!("the trimmed sheet cannot be drawn: {e}"));
+            continue;
+        }
+        let area = match solidcraft_kernel::measure(&body) {
+            Ok(m) => m.area,
+            Err(e) => {
+                refuse(format!("the trimmed sheet cannot be measured: {e}"));
+                continue;
+            }
+        };
+        // Kept in the design, and read back from it: a sheet the design cannot keep is no trim.
+        if let Err(e) = keep(&body) {
+            refuse(format!("the trimmed sheet could not be kept: {e}"));
+            continue;
+        }
+        let gap = solidcraft_kernel::brep_record(&body).map(|r| r.tolerance).unwrap_or(f64::NAN);
+        let made = UvTrim { attempt: k + 1, thinned, smooth, corners, holes: loops.len() - 1, holes_filled, loops_cut, largest_cut, gap, area };
+        return (Some(made), refusals);
+    }
+    (None, refusals)
 }

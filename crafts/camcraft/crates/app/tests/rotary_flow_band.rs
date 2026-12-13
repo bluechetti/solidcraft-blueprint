@@ -88,6 +88,7 @@ fn flow(stated_axis: Option<[f64; 3]>, clearance: f64) -> OpParams {
         plunge_feed: 100.0,
         climb: true,
         link_style: camcraft_app::multiaxis::RotaryLinkStyle::Lift,
+        lateral_shift: 0.0,
         lead_deg: 0.0,
         lag_deg: 0.0,
         max_tilt_deg: 60.0,
@@ -125,8 +126,15 @@ fn band_picks(world: &World, axis: usize, stations: &[f64]) -> SrcRef {
 /// faces). The WCS origin stays at the default, so the stated line
 /// through it is the bar's own axis. No generation runs here.
 fn build_at(axis: usize, params: OpParams, machine: Option<&str>, stations: &[f64]) -> World {
+    build_stocked(axis, params, machine, stations, 12.0)
+}
+
+/// [`build_at`] with the stock's own diameter (a part whose lobes
+/// stand proud of a d12 cylinder).
+fn build_stocked(axis: usize, params: OpParams, machine: Option<&str>, stations: &[f64], dia: f64) -> World {
     build_with(
         axis,
+        bar(axis),
         params,
         |world, h| {
             if let Some(m) = machine {
@@ -134,22 +142,25 @@ fn build_at(axis: usize, params: OpParams, machine: Option<&str>, stations: &[f6
             }
         },
         stations,
+        dia,
     )
 }
 
 /// [`build_at`] on a hand-built bench machine instead of a registry
 /// name: the standing bar on the bench's spindle C line.
 fn build_on(params: OpParams, machine: Machine) -> World {
-    build_with(2, params, |world, h| {
+    build_with(2, bar(2), params, |world, h| {
         h.execute(world, LoadMachine::new(world, "millturn.mch".into(), Some(machine)).expect("bench"));
-    }, &[2.0, 8.0])
+    }, &[2.0, 8.0], 12.0)
 }
 
 fn build_with(
     axis: usize,
+    mesh: Vec<Triangle>,
     params: OpParams,
     load: impl FnOnce(&World, &mut History),
     stations: &[f64],
+    stock_dia: f64,
 ) -> World {
     let world = camcraft_app::world::new_world();
     let mut h = History::default();
@@ -163,9 +174,9 @@ fn build_with(
     };
     h.execute(
         &world,
-        SetStock::new(&world, StockShape::Cylinder { diameter: 12.0, height: 32.0 }, loc).expect("stock"),
+        SetStock::new(&world, StockShape::Cylinder { diameter: stock_dia, height: 32.0 }, loc).expect("stock"),
     );
-    h.execute(&world, ImportModel::from_mesh("bar", Mesh::from_facets(bar(axis))));
+    h.execute(&world, ImportModel::from_mesh("bar", Mesh::from_facets(mesh)));
     h.execute(
         &world,
         CreateOperation::new(&world, "OP", "BN-0600", band_picks(&world, axis, stations), params).expect("create"),
@@ -464,4 +475,224 @@ fn three_ring_chains_cut_two_bands_and_the_boundary_once() {
         notes.iter().any(|n| n.contains("boundary chain shared with band 1")),
         "the notes do not state the shared boundary: {notes:?}"
     );
+}
+
+/// The miter-cut cylinder (#5273): the turned wall with a square end
+/// rim at -16, an interior ring at 0, a ring at 8, and the 45-degree
+/// end face from there up to the tip at 22. The wall and the square
+/// end agree with the stated X; the angled face is the minority the
+/// scoped judge sets aside.
+fn miter_bar() -> Vec<Triangle> {
+    let meridian: [(f64, f64); 5] = [(0.0, -16.0), (6.0, -16.0), (6.0, 0.0), (6.0, 8.0), (0.0, 22.0)];
+    let pt = |rho: f64, s: f64, j: usize| {
+        let th = TAU * j as f64 / 48.0;
+        Point3::new(s, rho * th.cos(), rho * th.sin())
+    };
+    let mut f = Vec::new();
+    for w in meridian.windows(2) {
+        let ((ra, za), (rb, zb)) = (w[0], w[1]);
+        for j in 0..48 {
+            let k = (j + 1) % 48;
+            let (a1, a2, b1, b2) = (pt(ra, za, j), pt(ra, za, k), pt(rb, zb, j), pt(rb, zb, k));
+            if ra <= 1e-12 {
+                f.push(Triangle::new(a1, b2, b1));
+            } else if rb <= 1e-12 {
+                f.push(Triangle::new(a1, a2, b2));
+            } else {
+                f.push(Triangle::new(a1, a2, b2));
+                f.push(Triangle::new(a1, b2, b1));
+            }
+        }
+    }
+    f
+}
+
+/// The reporter's kind of part, coarser for the operation layer: a
+/// 4-lobe helical sweep about world X, closed with flat ends - the
+/// screw rotor whose normals share no rotation axis.
+fn screw_rotor() -> Vec<Triangle> {
+    let (nth, nx) = (48usize, 16usize);
+    let rate = TAU / 32.0;
+    let rho = |th: f64| 5.0 + 1.5 * (4.0 * th).cos();
+    let pt = |th_i: usize, x: f64| {
+        let th = TAU * th_i as f64 / nth as f64;
+        let (s, c) = (rate * x).sin_cos();
+        let r = rho(th);
+        let (bs, bc) = th.sin_cos();
+        Point3::new(x, r * (bc * c - bs * s), r * (bs * c + bc * s))
+    };
+    let mut f = Vec::new();
+    for thi in 0..nth {
+        let tk = (thi + 1) % nth;
+        for st in 0..nx {
+            let (x0, x1) = (-16.0 + 32.0 * st as f64 / nx as f64, -16.0 + 32.0 * (st + 1) as f64 / nx as f64);
+            let (a1, a2, b1, b2) = (pt(thi, x0), pt(tk, x0), pt(thi, x1), pt(tk, x1));
+            f.push(Triangle::new(a1, a2, b2));
+            f.push(Triangle::new(a1, b2, b1));
+        }
+    }
+    let cap = |f: &mut Vec<Triangle>, x: f64, outward: bool| {
+        let c = Point3::new(x, 0.0, 0.0);
+        for thi in 0..nth {
+            let tk = (thi + 1) % nth;
+            let (a, b) = (pt(thi, x), pt(tk, x));
+            f.push(if outward { Triangle::new(c, a, b) } else { Triangle::new(c, b, a) });
+        }
+    };
+    cap(&mut f, -16.0, false);
+    cap(&mut f, 16.0, true);
+    f
+}
+
+/// The miter's two crease rings (#5273): the wall's end rim at -16 and
+/// the wall/miter corner at 12 - the only closed constant-radius chains
+/// the smooth wall leaves (the interior rings cut no crease, so they
+/// are no feature edges). Band order: along the axis.
+fn miter_picks(world: &World) -> SrcRef {
+    let e = model::find_by_name(world, "bar").expect("bar");
+    let f = model::features_of(world, &e).expect("features");
+    let mut items: Vec<(f64, GeoSel)> = feature::chains(&f)
+        .into_iter()
+        .filter_map(|c| {
+            let pts = feature::chain_points(&f, &c);
+            let ring = c.closed
+                && pts.len() >= 40
+                && pts.iter().all(|p| ((p[1] * p[1] + p[2] * p[2]).sqrt() - 6.0).abs() < 1e-6)
+                && pts.iter().all(|p| (p[0] - pts[0][0]).abs() < 1e-6);
+            ring.then(|| (pts[0][0], GeoSel { entity: "bar".into(), feature: FeatureSel::Chain(c.id) }))
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(items.len(), 2, "the miter's two crease rings must exist");
+    SrcRef::Selection(items.into_iter().map(|(_, g)| g).collect())
+}
+
+/// The screw rotor's two lobe-phase helices: the open constant-radius
+/// chains that run the part's whole length (the lobes' own
+/// isoparametric lines). The pair rides nearest azimuths 0 and a
+/// quarter turn, so the band spans a real width of developed ground.
+fn screw_picks(world: &World) -> SrcRef {
+    let e = model::find_by_name(world, "bar").expect("bar");
+    let f = model::features_of(world, &e).expect("features");
+    let helixes: Vec<(f64, GeoSel)> = feature::chains(&f)
+        .into_iter()
+        .filter_map(|c| {
+            let pts = feature::chain_points(&f, &c);
+            let (mut r0, mut r1) = (f64::INFINITY, f64::NEG_INFINITY);
+            for p in &pts {
+                let rr = (p[1] * p[1] + p[2] * p[2]).sqrt();
+                r0 = r0.min(rr);
+                r1 = r1.max(rr);
+            }
+            let helix = !c.closed
+                && pts.len() >= 15
+                && pts.len() <= 40
+                && pts.iter().any(|p| p[0] < -15.0)
+                && pts.iter().any(|p| p[0] > 15.0)
+                && r1 - r0 < 1e-3;
+            let a0 = pts[0][1].atan2(pts[0][2]);
+            helix.then(|| (a0, GeoSel { entity: "bar".into(), feature: FeatureSel::Chain(c.id) }))
+        })
+        .collect();
+    assert!(helixes.len() >= 2, "the screw's lobe helices must exist");
+    let near = |target: f64| {
+        helixes
+            .iter()
+            .min_by(|a, b| (a.0 - target).abs().total_cmp(&(b.0 - target).abs()))
+            .expect("a helix")
+            .1
+            .clone()
+    };
+    SrcRef::Selection(vec![near(0.0), near(std::f64::consts::FRAC_PI_4)])
+}
+
+/// A world with the ball, a round stock along X, the hand-built mesh
+/// "bar" and the flow op over `picks` - read from the imported mesh
+/// itself - on the given machine.
+fn build_flow(
+    mesh: Vec<Triangle>,
+    picks: impl FnOnce(&World) -> SrcRef,
+    params: OpParams,
+    machine: Option<&str>,
+) -> World {
+    let world = camcraft_app::world::new_world();
+    let mut h = History::default();
+    let tool = catalog().into_iter().find(|(n, _)| *n == "BN-0600").map(|(_, t)| t).expect("catalog ball");
+    h.execute(&world, AddTool::new(&world, "BN-0600", tool).expect("tool"));
+    if let Some(m) = machine {
+        h.execute(&world, LoadMachine::builtin(&world, m).expect("machine"));
+    }
+    h.execute(
+        &world,
+        SetStock::new(
+            &world,
+            StockShape::Cylinder { diameter: 14.0, height: 32.0 },
+            Location {
+                pos: Point3::new(-16.0, 0.0, 0.0),
+                rot: camcraft_app::geometry::quat_from_axis_angle(1, std::f64::consts::FRAC_PI_2),
+            },
+        )
+        .expect("stock"),
+    );
+    h.execute(&world, ImportModel::from_mesh("bar", Mesh::from_facets(mesh)));
+    let src = picks(&world);
+    h.execute(&world, CreateOperation::new(&world, "OP", "BN-0600", src, params).expect("create"));
+    world
+}
+
+#[test]
+fn the_miter_cylinders_band_generates_on_the_stated_axis() {
+    // #5273: the whole-model gate refused this part both ways the axis
+    // could be stated. The scoped conflict detector sets the angled
+    // end face aside the way the lathe fit learned - the wall's own
+    // axis is the stated X - and the band generates on the op's own
+    // statement.
+    let world = build_flow(miter_bar(), miter_picks, flow(Some([1.0, 0.0, 0.0]), 25.0), None);
+    h_generate(&world);
+    assert!(is_ok(&world), "the miter cylinder's band generates on the stated axis");
+    assert!(!moves(&world).is_empty(), "a path is cached");
+}
+
+#[test]
+fn the_miter_cylinders_band_generates_on_the_machines_stated_line() {
+    // The machine's own stated A line judged the same way: the microARC
+    // states an A about X, the wall turns about X, the angled end is
+    // the minority - the band generates.
+    let world = build_flow(miter_bar(), miter_picks, flow(None, 25.0), Some(MICROARC));
+    h_generate(&world);
+    assert!(is_ok(&world), "the miter cylinder's band generates on the machine's stated A");
+}
+
+#[test]
+fn a_freeform_rotors_band_generates_on_the_stated_axis() {
+    // The reporter's part: helical lobes between flat ends, clamped ON
+    // the stated A line. The whole-model judge refuses it with the
+    // 4-axis wording; the scoped judge reads it as the freeform it is
+    // and the kernel machines the band - the radial drop reads the
+    // lobes, and the swept-ball guard proves every move.
+    let world = build_flow(screw_rotor(), screw_picks, flow(Some([1.0, 0.0, 0.0]), 30.0), Some(MICROARC));
+    h_generate(&world);
+    assert!(is_ok(&world), "the screw rotor's band generates on the stated axis");
+    assert!(!moves(&world).is_empty(), "a path is cached");
+    // The verify frame reads the same stated line (the scoped
+    // resolver), never none.
+    let e = model::find_by_name(&world, "OP").expect("op");
+    let op = model::operation_of(&world, &e).expect("operation");
+    let read = fixture::rotary_axis_of(&world, &op).expect("the stated axis answers the verify");
+    assert_eq!(read.dir, [1.0, 0.0, 0.0], "the scoped verify frame reads the stated A");
+}
+
+#[test]
+fn a_stated_line_the_revolve_does_not_turn_about_refuses_the_flow_band() {
+    // The conflict detector's own refusal, through the operation: the
+    // laid bar is a revolve the fit trusts, and the op's stated Z is a
+    // genuinely different axis - refused by name with the align words,
+    // never a silent override.
+    let world = build_at(0, flow(Some([0.0, 0.0, 1.0]), 25.0), None, &[2.0, 8.0]);
+    let err = generate_err_text(&world, "OP");
+    assert!(err.contains("disagree with the stated rotary line"), "{err}");
+    assert!(err.contains("they turn about their own axis"), "{err}");
+    assert!(err.contains("Align the part on the stated line"), "{err}");
+    let e = model::find_by_name(&world, "OP").expect("op");
+    assert!(model::toolpath_of(&world, &e).is_none(), "a refused band leaves no path");
 }

@@ -3,9 +3,9 @@
 use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::Mesh;
-use solidcraft_geom::tess::TessPlan;
+use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::{self as kernel, Body};
 
 use super::ModelBody;
@@ -100,19 +100,37 @@ impl PlacedMesh {
         Arc::as_ptr(&self.mesh) as usize
     }
 
+    /// The definition's display cells, whose address is [`PlacedMesh::definition_id`].
+    pub(super) fn definition_cell(&self) -> Arc<OnceLock<Arc<Mesh>>> {
+        self.mesh.clone()
+    }
+
+    /// The definition's body, in the definition's place.
+    pub(super) fn body(&self) -> &Body {
+        &self.body
+    }
+
     /// Where this placement puts the definition.
     pub(super) fn transform(&self) -> &crate::Mat {
         &self.transform
     }
 
     pub(super) fn mesh(&self) -> Arc<Mesh> {
-        Arc::new(self.moved(&reference_mesh(&self.body, &self.mesh, self.tolerance)))
+        Arc::new(self.moved(&reference_mesh(&self.body, &self.mesh, &self.plans, self.tolerance)))
     }
 
     /// The definition's display plan at quality `q` (made once, in its own cell), moved here.
     pub(super) fn plan(&self, q: crate::display_quality::DisplayQuality, name: &str) -> Option<Arc<TessPlan>> {
         let source = definition_plan(&self.body, self.plans.get(q.index())?, q, name)?;
-        Some(Arc::new(source.transformed(&self.transform)))
+        Some(Arc::new(kernel::transformed_plan(&source, &self.transform)))
+    }
+
+    /// The definition's display plan at quality `q`, made once in its own cell
+    /// ([`ModelBody::warm_plan_in_place`]).
+    pub(super) fn warm_plan(&self, q: crate::display_quality::DisplayQuality, name: &str) {
+        if let Some(cell) = self.plans.get(q.index()) {
+            let _ = definition_plan(&self.body, cell, q, name);
+        }
     }
 
     /// The definition's display plan mesh at quality `q`, moved here.
@@ -123,7 +141,7 @@ impl PlacedMesh {
 
     /// The definition's reference mesh (shared by every placement of it) and this placement.
     pub(super) fn source_mesh(&self) -> (Arc<Mesh>, crate::Mat) {
-        (reference_mesh(&self.body, &self.mesh, self.tolerance), self.transform)
+        (reference_mesh(&self.body, &self.mesh, &self.plans, self.tolerance), self.transform)
     }
 
     /// The definition's display plan mesh at quality `q` (shared by every placement of it) and
@@ -145,7 +163,7 @@ impl PlacedMesh {
     }
 
     /// `source` (in the definition's place) moved by this placement.
-    fn moved(&self, source: &Mesh) -> Mesh {
+    pub(super) fn moved(&self, source: &Mesh) -> Mesh {
         Mesh {
             positions: source.positions.iter().map(|p| crate::apply_point(&self.transform, *p)).collect(),
             normals: source.normals.iter().map(|n| crate::apply_vector(&self.transform, *n)).collect(),
@@ -191,8 +209,8 @@ impl ModelBody {
         if same_triangles(&self.body, &old.body) {
             self.mesh = old.mesh.clone();
             self.plan = old.plan.clone();
-            self.gpu_plan = old.gpu_plan.clone();
             self.plan_mesh = old.plan_mesh.clone();
+            self.held_plan = old.held_plan.clone();
             self.opposite_hand = old.opposite_hand.clone();
         }
     }
@@ -230,15 +248,93 @@ pub(super) fn definition_plan(
     .clone()
 }
 
-pub(super) fn reference_mesh(body: &Body, mesh: &OnceLock<Arc<Mesh>>, tolerance: f64) -> Arc<Mesh> {
+/// The reference mesh of a definition `body`, made once in `mesh`. Where its display plan is made
+/// already (in `plans`) at this very tolerance, as Normal quality's is, the mesh is that plan's,
+/// to the bit the one planning the body again gives.
+pub(super) fn reference_mesh(body: &Body, mesh: &OnceLock<Arc<Mesh>>, plans: &[OnceLock<Option<Arc<TessPlan>>>; 4], tolerance: f64) -> Arc<Mesh> {
     mesh.get_or_init(|| {
         // A mesh body's own triangles and outlines, shared with the kernel: a scan is not copied.
         if let Some(own) = body.display_mesh() {
             return own;
         }
-        Arc::new(body.mesh(&solidcraft_kernel::MeshTolerance { chord: tolerance, angle: Some(kernel::DISPLAY_ANGLE) }).unwrap_or_default())
+        let t = solidcraft_kernel::MeshTolerance { chord: tolerance, angle: Some(kernel::DISPLAY_ANGLE) };
+        let q = crate::display_quality::DisplayQuality::Normal;
+        let planned_at = || solidcraft_kernel::MeshTolerance { chord: q.chord(body.size()), angle: Some(q.angle()) };
+        let plan = plans.get(q.index()).and_then(OnceLock::get).and_then(Option::as_ref).filter(|_| planned_at().key() == t.key());
+        let made = match plan {
+            Some(plan) => {
+                #[cfg(test)]
+                super::cost_tests::count_planned_mesh();
+                body.mesh_with_plan(&t, plan)
+            }
+            None => body.mesh(&t),
+        };
+        Arc::new(made.unwrap_or_default())
     })
     .clone()
+}
+
+/// A placement's measure from the measure of the body it places (#27247). A proper rigid
+/// motion keeps the volume, the area and the topology counts, and moves the centre of mass; the
+/// box is the placement's own exact box. So a part placed 1,936 times is integrated once, not
+/// once per placement, and a placement measures the same whether its definition was evaluated
+/// or opened from a saved model: the definition's measure is.
+#[derive(Debug)]
+pub(super) struct PlacedMeasure {
+    /// The definition's body and its own measure cell (shared with the definition).
+    source: Body,
+    measured: Arc<OnceLock<(Body, kernel::BodyMeasure)>>,
+    /// The placed body this was made for, to tell a holder whose body was replaced.
+    placed: Body,
+    transform: crate::Mat,
+}
+
+impl PlacedMeasure {
+    /// `None` (the placement measures itself) for a motion that is not a proper rigid one, a
+    /// definition that is itself measured from another's, or a mesh body: a mesh's measure is
+    /// not carried by a motion (an open mesh's centre is its box's, and its box keeps positions
+    /// no triangle uses, which its measure leaves out).
+    pub(super) fn new(source: &ModelBody, placed: &Body, transform: &crate::Mat) -> Option<Self> {
+        if !proper_rigid(transform) || source.measure_placement.is_some() || source.body.is_mesh() {
+            return None;
+        }
+        Some(Self { source: source.body.clone(), measured: source.measured.clone(), placed: placed.clone(), transform: *transform })
+    }
+
+    /// The measure of `body` (the placement) from its definition's, or `None` when `body` is not
+    /// the body this placement was made for.
+    pub(super) fn measure(&self, body: &Body) -> Option<kernel::Result<kernel::BodyMeasure>> {
+        if !self.placed.same(body) {
+            return None;
+        }
+        let definition = match self.measured.get() {
+            Some((measured, m)) if measured.same(&self.source) => m.clone(),
+            _ => {
+                #[cfg(test)]
+                super::cost_tests::count(|c| c.measures += 1);
+                // Measured for its placements only: a kernel form the definition did not hold
+                // before is let go again (the measure stays on its record), so placing a body
+                // keeps no form of the definition that measuring the placement itself would not
+                // have kept. The definition's body can be shared with another session opened from
+                // the same records, which must not find a form there (#27248).
+                let before = self.source.kernel_forms_snapshot();
+                let measured = kernel::measure(&self.source);
+                self.source.release_kernel_forms_since(before);
+                match measured {
+                    Ok(m) => {
+                        let _ = self.measured.set((self.source.clone(), m.clone()));
+                        m
+                    }
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        };
+        let bbox = match body.exact_bounds() {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(kernel::BodyMeasure { centroid: crate::apply_point(&self.transform, definition.centroid), bbox, ..definition }))
+    }
 }
 
 /// Only proper rotations and translations preserve triangle winding, normal lengths and the
@@ -256,16 +352,16 @@ fn proper_rigid(m: &crate::Mat) -> bool {
 }
 #[cfg(test)]
 mod tests {
-    use solidcore_record::{Plane, Vec2};
+    use cad_values::{Plane, Vec2};
 
     use super::*;
-    use solidcraft_geom::tess::EvaluateMesh as _;
+    use solidcraft_kernel::services::tess::EvaluateMesh as _;
 
     /// A kernel holding a box in its own form: its box, counts and triangles given as made
     /// when it was set up, its record (a solidcore box's) only if asked.
     #[derive(Debug)]
     struct HeldBox {
-        record: solidcore_record::brep::Brep,
+        record: solidcraft_kernel::api::record::brep::Brep,
         mesh: kernel::api::HeldMesh,
         bounds: [[f64; 3]; 2],
         counts: (usize, usize),

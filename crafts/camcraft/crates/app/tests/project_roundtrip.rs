@@ -1,19 +1,39 @@
 //! M1.1 acceptance: save/load round-trips are byte-identical; a wrong
 //! version or corrupt file is a clean error.
 //!
-//! Gate map (M4.4): covers app::commands, motion::drilling, motion::finishing3d, app::geometry, app::machine, post::machine, motion::machining2d, motion::machining3d, app::model, app::model_group, app::operation, app::posting, app::project, app::schema, app::setup, geometry::geometry::stock, tools::tools, app::units, app::world.
+//! Gate map (M4.4): covers app::commands, motion::drilling, motion::finishing3d, app::geometry, app::machine, post::machine, motion::machining2d, motion::machining3d, app::model, app::model_group, app::shared_geometry, app::operation, app::posting, app::project, app::schema, app::setup, geometry::geometry::stock, tools::tools, app::units, app::world.
 //! #4779 (`project_roundtrip/`): a corrupt row is refused on open, by
 //! name, before any world write (`row_checks`); covers app::project
 //! (apply, row_checks, validate).
 
 #[path = "project_roundtrip/model_groups.rs"]
 mod model_groups;
-
+// #5985: shared geometry rows and their version step.
+#[path = "project_roundtrip/shared_geometry.rs"]
+mod shared_geometry;
+#[path = "project_roundtrip/model_duplicates.rs"]
+mod model_duplicates;
+#[path = "project_roundtrip/floor_stock.rs"] mod floor_stock;
 #[path = "project_roundtrip/row_checks.rs"]
 mod row_checks;
 // #4303: the 2D Contour finish records and their conditional version step.
 #[path = "project_roundtrip/contour_finish.rs"]
 mod contour_finish;
+// #4480: the stored record of a failed generation.
+#[path = "project_roundtrip/gen_failure.rs"]
+mod gen_failure;
+// #4719: the 2D Pocket vertical retract feed and its conditional version step.
+#[path = "project_roundtrip/pocket_retract_feed.rs"]
+mod pocket_retract_feed;
+// #5790: the session's post and the opened file's post are one program.
+#[path = "project_roundtrip/post_lattice_tie.rs"]
+mod post_lattice_tie;
+// #5574: compact JSON + gzip-compressed toolpath cache round trip and error pins.
+#[path = "project_roundtrip/cache_compression.rs"]
+mod cache_compression;
+// #6462: the Rotary Guided arm's file grammar.
+#[path = "project_roundtrip/rotary_guided.rs"]
+mod rotary_guided;
 
 use std::path::PathBuf;
 
@@ -384,7 +404,7 @@ fn tools_and_generated_operations_round_trip() {
             "Face1",
             "EM-0400-2FL",
             SrcRef::Stock,
-            OpParams::Face { holes: Default::default(), tilt: None, blend_turns: false, blend_radius: None,
+            OpParams::Face { floor_stock: 0.0, holes: Default::default(), tilt: None, blend_turns: false, blend_radius: None,
                 stepover: 3.0,
                 clearance_z: Height::fixed(25.0),
                 cut_z: Height::fixed(19.5),
@@ -482,7 +502,7 @@ fn arc_move_round_trips() {
             "Skin1",
             "EM-0400-2FL",
             SrcRef::Stock,
-            OpParams::Contour { tilt: None,
+            OpParams::Contour { floor_stock: 0.0, tilt: None,
                 stock_to_leave: 0.0,
                 clearance_z: Height::fixed(20.0),
                 retract_z: Height::fixed(15.0),
@@ -537,10 +557,9 @@ fn a_stated_pose_round_trips_verbatim() {
     // Pose (M5.1 A) in the file: `axis` is an optional key of a move.
     // A prismatic document never writes it (its saves stay byte-shape
     // identical to v21's - the arc-v5 precedent again), and a tilted
-    // one snaps the components ONCE at the write (lattice law) and
-    // attaches them VERBATIM at the read - no re-normalization, or the
-    // file would drift by bits under repeated reopening.
-    use camcraft_app::cl::lattice;
+    // one writes the components exact (#5790) and attaches them
+    // VERBATIM at the read - no re-normalization, or the file would
+    // drift by bits under repeated reopening.
     let path = tmp_path("pose");
     let world = new_world();
     let mut history = History::default();
@@ -564,7 +583,7 @@ fn a_stated_pose_round_trips_verbatim() {
             "Face1",
             "EM-0400-2FL",
             SrcRef::Stock,
-            OpParams::Face { holes: Default::default(), tilt: None, blend_turns: false, blend_radius: None,
+            OpParams::Face { floor_stock: 0.0, holes: Default::default(), tilt: None, blend_turns: false, blend_radius: None,
                 stepover: 5.0,
                 clearance_z: Height::fixed(15.0),
                 cut_z: Height::fixed(9.0),
@@ -586,7 +605,7 @@ fn a_stated_pose_round_trips_verbatim() {
     assert!(!clean.contains("\"axis\""), "a prismatic cache writes no pose key");
 
     // Lean one move 45 degrees about - the raw 45° pair has off-lattice
-    // tails on purpose, so the write-time snap is the observable.
+    // tails on purpose, so a snap or a re-normalization would show.
     let r45 = 45f64.to_radians();
     let raw = [r45.sin(), 0.0, r45.cos()];
     let e = model::find_by_name(&world, "Face1").expect("op");
@@ -608,8 +627,8 @@ fn a_stated_pose_round_trips_verbatim() {
     let after = model::toolpath_of(&world2, &dst).expect("cache").path;
     assert_eq!(
         after.moves[1].axis,
-        Some([lattice(raw[0]), 0.0, lattice(raw[2])]),
-        "the file's numbers are the law, snapped once at the write"
+        Some(raw),
+        "the file's numbers are the law, and they are the session's bits"
     );
     assert!(after.moves[0].axis.is_none(), "the unleaned moves stay unleaned");
 }
@@ -981,7 +1000,7 @@ fn v5_roundtrips_retract_and_auto() {
             "Pocket1",
             "EM-0400-2FL",
             SrcRef::Stock,
-            OpParams::Pocket { pass_start: Default::default(), rest: None, blend_radius: None, tilt: None,
+            OpParams::Pocket { floor_stock: 0.0, pass_start: Default::default(), rest: None, blend_radius: None, tilt: None,
                 links: camcraft_app::links::Links::PLANAR,
                 stepover: 1.0,
                 stock_to_leave: 0.0,
@@ -1091,7 +1110,7 @@ fn patch_selection_round_trips() {
                 entity: "boss".into(),
                 feature: FeatureSel::Patch(pid),
             }]),
-            OpParams::Face { holes: Default::default(), tilt: None, blend_turns: false, blend_radius: None,
+            OpParams::Face { floor_stock: 0.0, holes: Default::default(), tilt: None, blend_turns: false, blend_radius: None,
                 stepover: 3.0,
                 clearance_z: Height::fixed(25.0),
                 cut_z: Height::fixed(4.5),
@@ -1167,7 +1186,7 @@ fn a_selection_round_trips_and_stays_ok() {
         })
         .map(|c| c.id)
         .expect("a horizontal rim edge");
-    let params = OpParams::Contour { tilt: None,
+    let params = OpParams::Contour { floor_stock: 0.0, tilt: None,
         stock_to_leave: 0.0,
         clearance_z: Height::fixed(10.0),
         retract_z: Height::fixed(8.0),
@@ -2682,7 +2701,7 @@ fn level_link_choice_round_trips_and_the_default_writes_no_key() {
             &world,
             ImportModel::from_mesh("part", cube(Point3::ZERO, Point3::new(10.0, 10.0, 5.0))),
         );
-        let params = OpParams::Contour {
+        let params = OpParams::Contour { floor_stock: 0.0,
             tilt: None,
             stock_to_leave: 0.0,
             clearance_z: Height::fixed(10.0),
@@ -2775,7 +2794,7 @@ fn side_choice_round_trips_and_a_hand_edited_inside_refuses_at_generate() {
             "C1",
             "EM-0600-4FL",
             SrcRef::Entity("part".into()),
-            OpParams::Contour { tilt: None,
+            OpParams::Contour { floor_stock: 0.0, tilt: None,
                 stock_to_leave: 0.0,
                 clearance_z: Height::fixed(10.0),
                 retract_z: Height::fixed(8.0),
@@ -2853,7 +2872,7 @@ fn side_choice_round_trips_and_a_hand_edited_inside_refuses_at_generate() {
             "C2",
             "EM-0600-4FL",
             SrcRef::Selection(items),
-            OpParams::Contour { tilt: None,
+            OpParams::Contour { floor_stock: 0.0, tilt: None,
                 stock_to_leave: 0.0,
                 clearance_z: Height::fixed(10.0),
                 retract_z: Height::fixed(8.0),
@@ -5833,6 +5852,68 @@ fn the_link_style_rides_the_file_only_for_spiral() {
     let saved = project::save_text(&world).expect("save");
     assert!(saved.contains("\"link_style\": \"spiral\""), "{saved}");
     assert_eq!(style_of(&saved), camcraft_app::multiaxis::RotaryLinkStyle::Spiral);
+
+    // Spiral lap (#5584): the lap+link ramp kept selectable rides the
+    // file the same way.
+    let lap = doc(",\n                 \"link_style\": \"spiral_lap\"");
+    assert_eq!(style_of(&lap), camcraft_app::multiaxis::RotaryLinkStyle::SpiralLap);
+    let world = new_world();
+    project::open(&world, &lap).expect("spiral_lap");
+    let saved = project::save_text(&world).expect("save");
+    assert!(saved.contains("\"link_style\": \"spiral_lap\""), "{saved}");
+    assert_eq!(style_of(&saved), camcraft_app::multiaxis::RotaryLinkStyle::SpiralLap);
+}
+
+/// #6037: `lateral_shift` is additive - an older file (no key) reads 0
+/// and saves no key, so it opens unchanged in an older build; a set
+/// shift rides the file and reads back.
+#[test]
+fn the_lateral_shift_rides_the_file_only_when_set() {
+    let doc = |extra: &str| {
+        format!(
+            r#"{{
+            "version": {},
+            "entities": [
+                {{"name": "T1", "translation": [0.0, 0.0, 0.0], "kind": "tool",
+                  "tool": {{ "kind": "ball_nose", "diameter": 6.0, "corner_r": 3.0,
+                    "flute_len": 15.0, "shank_d": 6.0, "shank_len": 40.0,
+                    "holder_d": 44.0, "holder_len": 35.0,
+                    "material_group": "general", "rpm": 9000.0, "feed": 1500.0}}}},
+                {{"name": "RF1", "translation": [0.0, 0.0, 0.0], "kind": "operation",
+                 "operation": {{"tool": "T1", "src": "stock", "params": {{"rotary_flow": {{
+                     "tolerance": 0.05,
+                     "clearance_z": {{"reference": "fixed", "offset": 25.0}},
+                     "feed": 500.0, "plunge_feed": 120.0, "climb": true,
+                     "lead_deg": 0.0, "lag_deg": 0.0, "max_tilt_deg": 60.0{extra}}}}}}}}}
+            ]
+        }}"#,
+            project::PROJECT_VERSION
+        )
+    };
+    let shift_of = |text: &str| {
+        let world = new_world();
+        project::open(&world, text).expect("the flow grammar must read");
+        let e = model::find_by_name(&world, "RF1").expect("op");
+        let o = model::operation_of(&world, &e).expect("operation");
+        let OpParams::RotaryFlow { lateral_shift, .. } = &o.params else {
+            panic!("rotary_flow params expected, got {:?}", o.params);
+        };
+        *lateral_shift
+    };
+    let resave = |text: &str| {
+        let world = new_world();
+        project::open(&world, text).expect("open");
+        project::save_text(&world).expect("save")
+    };
+    let old = doc("");
+    assert_eq!(shift_of(&old), 0.0);
+    let saved = resave(&old);
+    assert!(!saved.contains("\"lateral_shift\""), "0 writes no key: {saved}");
+    let set = doc(",\n                 \"lateral_shift\": -1.25");
+    assert_eq!(shift_of(&set), -1.25);
+    let saved = resave(&set);
+    assert!(saved.contains("\"lateral_shift\": -1.25"), "{saved}");
+    assert_eq!(shift_of(&saved), -1.25);
 }
 
 /// #3368: a flat or ball taper tip rides the project file, and only such a

@@ -25,10 +25,10 @@ use egui_wgpu::wgpu;
 
 const SHADER: &str = include_str!("composite.wgsl");
 
-/// `struct C` in composite.wgsl: a mat4 and eleven vec4s (five of frame
+/// `struct C` in composite.wgsl: a mat4 and twelve vec4s (five of frame
 /// geometry, four of verdict palette - M13.4, two of the work turn -
-/// #5221).
-const UNIFORM_SIZE: u64 = 64 + 11 * 16;
+/// #5221, one of the view's place in the target - #5354).
+const UNIFORM_SIZE: u64 = 64 + 12 * 16;
 
 /// The viewport depth format - `viewport::DEPTH_FORMAT`'s twin.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -46,6 +46,11 @@ pub struct FrameGeom {
     pub ortho_half_height: f32,
     /// Viewport extent in pixels.
     pub view: (u32, u32),
+    /// #5354: the viewport's top-left pixel in the 3D target. The target
+    /// covers the workspace ground under the cards; the trace is the
+    /// visible view's alone and draws only there. (0, 0) when the target
+    /// is the view.
+    pub origin: (u32, u32),
     /// Viewport pixels per trace pixel (>= 1).
     pub k: u32,
     /// Trace frame extent in pixels.
@@ -260,6 +265,7 @@ pub fn uniform_bytes(mvp: &[[f32; 4]; 4], g: &FrameGeom) -> Vec<u8> {
             v4([0.0; 3], 0.0);
         }
     }
+    v4([g.origin.0 as f32, g.origin.1 as f32, 0.0], 0.0);
     b
 }
 
@@ -277,6 +283,7 @@ mod tests {
             tan_half_fov: 0.5,
             ortho_half_height: 7.5,
             view: (640, 480),
+            origin: (30, 40),
             k: 2,
             trace: (320, 240),
             verdict: [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6], [0.7, 0.8, 0.9], [1.0, 0.0, 0.5]],
@@ -292,9 +299,12 @@ mod tests {
         assert_eq!(f(128 + 8), 7.5); // frame.z = ortho half height (#609)
         assert_eq!(f(144 + 16 * 2 + 4), 0.8); // gouge.g
         assert_eq!(f(144 + 16 * 3 + 12), 1.0); // unjudged.w
-        // #5221: the turn rows close the struct, off by default.
+        // #5221: the turn rows, off by default.
         assert_eq!(f(144 + 16 * 4), 0.0); // turn0.x
         assert_eq!(f(144 + 16 * 4 + 12), 0.0); // turn0.w, the angle
         assert_eq!(f(144 + 16 * 5 + 12), 0.0); // turn1.w, the flag
+        // #5354: the view's place in the target closes the struct.
+        assert_eq!(f(144 + 16 * 6), 30.0); // at.x
+        assert_eq!(f(144 + 16 * 6 + 4), 40.0); // at.y
     }
 }

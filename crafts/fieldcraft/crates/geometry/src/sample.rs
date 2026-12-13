@@ -63,6 +63,9 @@ fn extrude(sketch: u64, distance: &str, operation: Operation) -> FeatureKind {
             from: None,
             through_all2: false,
             to2: None,
+            // BluePrint port (SolidCraft v0.62): the second side's To reference and To next.
+            to2_ref: None,
+            to_next: false,
             to_offset2: None,
             from_level: false,
             pick_clamped: false,

@@ -92,7 +92,7 @@ fn model_top(state: &State) -> String {
 fn unchanged_viewport_and_height_rows_do_not_resolve_geometry_again() {
     let state = fixture();
     let draw = || {
-        let labels = crate::interact::overlay_labels(&state, 4.0 / 3.0);
+        let labels = crate::interact::height_plane_labels(&state, 4.0 / 3.0);
         let lines = crate::interact::height_plane_lines(&state);
         let rows = [R::TopOfStock, R::TopOfModel, R::BottomOfModel]
             .map(|r| echo(&state, Some(&SrcRef::Stock), Height::of(r, 0.0)));

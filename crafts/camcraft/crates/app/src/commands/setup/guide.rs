@@ -9,7 +9,7 @@ use crate::commands::{
 use crate::geometry::Point3;
 use crate::machine::library::{MachineSource, read_for_assign};
 use crate::model;
-use crate::schema::{Location, MachineDef, STOCK_NAME};
+use crate::schema::{Location, MachineDef, PostRef, STOCK_NAME};
 use crate::setup;
 
 #[derive(Clone, Debug)]
@@ -26,6 +26,8 @@ pub struct SetupGuideDraft {
     pub name: Option<String>,
     /// `None` follows the document's machine; a choice mounts it on this setup only.
     pub machine: Option<MachineSource>,
+    /// `None` follows the document's post; a choice posts this setup only (#5393).
+    pub post: Option<PostRef>,
     /// `None` keeps legacy stock on the first setup and leaves later stock empty.
     pub block: Option<SetupGuideBlock>,
     /// XYZ in millimetres. `None` leaves the origin alone; an edit keeps orientation.
@@ -77,9 +79,30 @@ impl SetupGuideDraft {
             });
         }
 
+        if let Some(post) = &self.post {
+            let post = crate::posting::aliases::current_ref(post.clone());
+            crate::commands::post::validate(&post)?;
+            // The post must serve the machine this setup will mount: its own
+            // choice, else the document's (the same rule as the picker, #5393).
+            if let crate::schema::PostRef::Named(post_name) = &post {
+                let machine = match &create.def.machine {
+                    Some(def) => def.machine.clone(),
+                    None => crate::setup_mount::document_machine(world).1,
+                };
+                let kind = crate::machine::kind(machine.as_ref());
+                if !crate::posting::post_serves(post_name, kind) {
+                    return Err(CommandError::Invalid(format!(
+                        "post {post_name} does not serve a {} machine",
+                        kind.word()
+                    )));
+                }
+            }
+            create.def.post = Some(post);
+        }
+
         let needs_confirmation = first
             && !self.confirm_unassigned_operations
-            && (self.machine.is_some() || stock.is_some() || origin.is_some());
+            && (self.machine.is_some() || self.post.is_some() || stock.is_some() || origin.is_some());
         for (key, entity) in setup::operation_order(world) {
             let Some(operation) = model::operation_of(world, &entity) else {
                 continue;

@@ -36,6 +36,10 @@ mod g10_frame;
 #[path = "nc_hole_kinds.rs"]
 mod hole_kinds;
 
+// #4784: the stated D reading of a G41 program.
+#[path = "nc_comp_reading.rs"]
+mod comp_reading;
+
 const TOOL: &str = "EM-0400-2FL";
 
 fn tool(name: &str) -> camcraft_app::tools::Tool {
@@ -231,6 +235,33 @@ fn nc_machine_travel_feed_and_spindle_findings_have_lines() {
     assert!(machine.iter().any(|f| f.line == 6 && f.message.contains("stroke")), "X-34 is past -20: {machine:?}");
     assert!(machine.iter().any(|f| f.line == 7 && f.message.contains("600 mm/min")), "{machine:?}");
     assert!(machine.iter().all(|f| f.message.starts_with(&format!("line {}:", f.line))), "{machine:?}");
+}
+
+#[test]
+fn nc_span_past_the_slide_is_a_finding_on_the_first_line_of_the_set_up() {
+    // #5767: both ends are inside X -500..500, the program spans 600 mm of a 500 mm slide.
+    let world = world();
+    let slide = |stroke| {
+        let axis = |name: &str, stroke| AxisLimits {
+            name: name.into(),
+            travel: Some((-500.0, 500.0)),
+            stroke,
+            ..Default::default()
+        };
+        Machine { model: "NC span mill".into(), axes: vec![axis("X", stroke), axis("Y", None), axis("Z", None)], ..Default::default() }
+    };
+    let text = "G21 G90 G54\nT1 M6\nS3000 M3\nG0 X-300 Y0 Z40\nG1 X300 F300\nM30";
+    let findings = |m: Machine| {
+        let opts = NcSimOptions { machine: Some(m), ..Default::default() };
+        let r = run(&world, text, &opts).expect("simulates");
+        r.findings.into_iter().filter(|f| f.kind == NcFindingKind::Machine).collect::<Vec<_>>()
+    };
+    let machine = findings(slide(Some(500.0)));
+    assert!(
+        machine.iter().any(|f| f.message.contains("spans 600.000 mm in X") && f.message.starts_with(&format!("line {}:", f.line))),
+        "{machine:?}"
+    );
+    assert!(findings(slide(None)).is_empty(), "a file that states no stroke judges no span");
 }
 
 #[test]

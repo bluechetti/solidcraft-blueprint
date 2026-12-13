@@ -113,7 +113,7 @@ fn machine(word: &str) -> Machine {
 
 /// A document the blade kinds live in: bar in bar-sized stock, the
 /// lathe mounted, both catalog blades on the rack.
-fn blade_world() -> (World, History) {
+pub(super) fn blade_world() -> (World, History) {
     let world = new_world();
     let mut history = History::default();
     history.execute(
@@ -151,7 +151,7 @@ fn groove_finish_params() -> OpParams {
     }
 }
 
-fn part_params(plane_z: f64) -> OpParams {
+pub(super) fn part_params(plane_z: f64) -> OpParams {
     OpParams::Part {
         tolerance: 0.05,
         clearance_z: Height::fixed(20.0),

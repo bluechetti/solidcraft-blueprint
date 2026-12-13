@@ -44,7 +44,7 @@ impl View3D {
             // fills are a pure translucent overlay; their outline already
             // rides the overlay lines, so they add no wire.
             if !part.fill {
-                edges.extend(feature_edges(&part.verts).into_iter().map(|i| i + vertex_count));
+                edges.extend(feature_edges(&part.verts, part.source.as_ref()).into_iter().map(|i| i + vertex_count));
                 stock_end = idx.len() as u32;
                 if !part.stock {
                     model_indices = idx.len() as u32;
@@ -119,6 +119,58 @@ impl View3D {
         self.overlay_count = u32::try_from(lines.len() / 2).unwrap_or(u32::MAX);
     }
 
+    /// Replace the toolpaths' direction arrows (#2261): pairs of `[x, y,
+    /// z, r, g, b]` vertices, the anchor on the path and a point behind it,
+    /// each drawn as one filled triangle after the overlay lines.
+    pub fn set_arrows(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, arrows: &[[f32; 6]]) {
+        let data = segment_bytes(arrows);
+        if data.is_empty() {
+            self.arrow_count = 0;
+            return;
+        }
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewport3d-abuf"),
+            size: data.len() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&buf, 0, &data);
+        self.arrow_buf = buf;
+        self.arrow_count = u32::try_from(arrows.len() / 2).unwrap_or(u32::MAX);
+    }
+
+    /// The arrow count of the last upload.
+    #[must_use]
+    pub const fn arrow_count(&self) -> u32 {
+        self.arrow_count
+    }
+
+    /// Replace the toolpaths' warning marks (#261): line pairs as in
+    /// [`View3D::set_overlay`], drawn after the arrows, so a direction
+    /// arrow never covers a warning cross (#2261).
+    pub fn set_marks(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, marks: &[[f32; 6]]) {
+        let data = segment_bytes(marks);
+        if data.is_empty() {
+            self.mark_count = 0;
+            return;
+        }
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewport3d-mbuf"),
+            size: data.len() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&buf, 0, &data);
+        self.mark_buf = buf;
+        self.mark_count = u32::try_from(marks.len() / 2).unwrap_or(u32::MAX);
+    }
+
+    /// The warning mark segment count of the last upload.
+    #[must_use]
+    pub const fn mark_segments(&self) -> u32 {
+        self.mark_count
+    }
+
     /// The cached index partition that the draw list reads (#2818).
     #[must_use]
     pub const fn counts(&self) -> crate::draw_list::Counts {
@@ -185,17 +237,24 @@ impl View3D {
 }
 
 /// Wireframe of a triangle soup: boundary edges and creases only, facet
-/// seams inside a flat or smoothly-bent run stay hidden. The rule itself
-/// lives in the app layer (`geometry::feature`, shared with M1.5 face and
-/// chain topology); this is the adapter into the GPU index list. Welding
-/// is per part, as the caller splits the soup that way.
-fn feature_edges(verts: &[[f32; 3]]) -> Vec<u32> {
+/// seams inside a flat or smoothly-bent run stay hidden - unless the seam
+/// joins two source faces of the import (#6582: a fillet meeting its
+/// wall), when `source` tiles the soup's facets. The rule itself lives in
+/// the app layer (`geometry::feature`, shared with M1.5 face and chain
+/// topology); this is the adapter into the GPU index list. Welding is per
+/// part, as the caller splits the soup that way.
+pub(crate) fn feature_edges(verts: &[[f32; 3]], source: Option<&camcraft_app::pick::SourcePartition>) -> Vec<u32> {
     let pts: Vec<[f64; 3]> = verts
         .iter()
         .map(|v| [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])])
         .collect();
-    camcraft_app::geometry::feature::feature_edges(&pts)
+    let source = source.filter(|s| verts.len().is_multiple_of(3) && s.tiles(verts.len() / 3));
+    camcraft_app::geometry::feature::feature_edges_split(&pts, |a, b| source.is_some_and(|s| s.splits(a, b)))
         .into_iter()
         .flat_map(|e| [e.i, e.j])
         .collect()
 }
+
+#[cfg(test)]
+#[path = "upload_tests.rs"]
+mod tests;

@@ -73,6 +73,7 @@ fn cp(side: Side, climb: bool, lead: Lead, comp: Compensation) -> ContourParams 
         blend_turns: false, blend_radius: None,
         links: Links { approach: Approach { compensation: comp, ..Approach::DEFAULT }, ..Links::PLANAR },
         picks: Default::default(),
+        stock_footprint: None,
     }
 }
 

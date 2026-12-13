@@ -7,8 +7,8 @@
 
 use std::cell::RefCell;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 
 use crate::SolveApp;
 

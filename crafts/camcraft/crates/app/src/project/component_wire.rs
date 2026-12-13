@@ -1,7 +1,6 @@
 //! #3645: the wire form of a document tool component - one row of the
 //! `components` table of a `.camproj` (v84) and of a user component
-//! library (`camcraft-components/1`) - and the content hash that a
-//! library link compares. Our own JSON over the public ISO 13399
+//! library (`camcraft-components/1`). Our own JSON over the public ISO 13399
 //! component roles (the #3642 and #3643 records); no vendor library
 //! format was read or consulted.
 //!
@@ -74,28 +73,36 @@ pub struct MillingDto {
     pub center_cutting: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ramp_angle_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_material: Option<camcraft_tools::milling_cutter::BodyMaterial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engaged_edges_per_insert: Option<u32>,
 }
 
-/// #3646: what an insert gives each tool that cuts with it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct RunningDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_material: Option<ToolMaterialDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_grade: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cutting: Vec<CuttingRowDto>,
 }
 
-fn milling_dto(m: &MillingBody) -> MillingDto {
-    MillingDto { dc: m.dc, kapr_deg: m.kapr_deg, apmx: m.apmx, center_cutting: m.center_cutting, seat_count: m.seat_count }
+pub(super) fn milling_dto(m: &MillingBody) -> MillingDto {
+    MillingDto { dc: m.dc, kapr_deg: m.kapr_deg, apmx: m.apmx, center_cutting: m.center_cutting, seat_count: m.seat_count, max_ramp_angle_deg: m.max_ramp_angle_deg, body_material: m.body_material, engaged_edges_per_insert: m.engaged_edges_per_insert }
 }
 
-fn running_dto(r: &InsertRunning) -> RunningDto {
+pub(super) fn running_dto(r: &InsertRunning) -> RunningDto {
     RunningDto {
         tool_material: r.tool_material.map(|m| match m {
             camcraft_tools::cutting::ToolMaterial::Hss => ToolMaterialDto::Hss,
             camcraft_tools::cutting::ToolMaterial::Carbide => ToolMaterialDto::Carbide,
         }),
+        insert_grade: r.insert_grade.clone(),
         cutting: r.cutting.iter().map(CuttingRowDto::from_row).collect(),
     }
 }
@@ -106,6 +113,7 @@ fn running(r: &RunningDto) -> InsertRunning {
             ToolMaterialDto::Hss => camcraft_tools::cutting::ToolMaterial::Hss,
             ToolMaterialDto::Carbide => camcraft_tools::cutting::ToolMaterial::Carbide,
         }),
+        insert_grade: r.insert_grade.clone(),
         cutting: r.cutting.iter().map(|c| c.to_row()).collect(),
     }
 }
@@ -215,7 +223,7 @@ fn seat_dto(s: &InsertSeat) -> SeatDto {
     }
 }
 
-fn item_dto(kind: &ComponentKind) -> ItemDto {
+pub(super) fn item_dto(kind: &ComponentKind) -> ItemDto {
     match kind {
         ComponentKind::CuttingItem(CuttingItem::Insert(spec)) => ItemDto::Insert { code: spec.to_string() },
         ComponentKind::CuttingItem(CuttingItem::Solid { tool, mcs }) => {
@@ -228,7 +236,7 @@ fn item_dto(kind: &ComponentKind) -> ItemDto {
     }
 }
 
-fn geometry_dto(g: &ComponentGeometry) -> GeometryDto {
+pub(super) fn geometry_dto(g: &ComponentGeometry) -> GeometryDto {
     GeometryDto {
         ports: g.ports().iter().map(|(name, f)| PortDto { name: name.clone(), frame: frame_dto(f) }).collect(),
         body: g.body().map(|b| BodyDto {
@@ -261,28 +269,6 @@ pub fn component_to_dto(row: &DocumentComponent) -> ComponentDto {
         lathe_body: row.lathe_body.as_ref().map(lathe::lathe_body_dto),
         mesh: row.mesh.as_ref().map(mesh::mesh_dto),
     }
-}
-
-/// The content hash of a component and its geometry: FNV-1a 64 over
-/// the compact wire JSON of its name, item and geometry, so the same
-/// content gives the same hash in each build and on each machine. The
-/// id and the library link are not content: a document row and its
-/// library copy can have different ids. The #3646 cutter facts and
-/// running data and the #3643 lathe body are not in the hash either: a
-/// library copy does not hold them, and a sync keeps the document row's
-/// own.
-#[must_use]
-pub fn content_hash(component: &ToolComponent, geometry: &ComponentGeometry) -> String {
-    let content = (component.name(), item_dto(component.kind()), geometry_dto(geometry));
-    // The write cannot fail, so the default is never taken: the value is
-    // our own DTOs and a `Value`, every map key is a string, and
-    // serde_json writes a non-finite number as null, not as an error.
-    let bytes = serde_json::to_vec(&content).unwrap_or_default();
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in bytes {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("fnv1a64:{h:016x}")
 }
 
 fn code(text: &str, side: &str) -> Result<ConnectionCode, String> {
@@ -382,11 +368,9 @@ pub fn component_from_dto(dto: &ComponentDto) -> Result<DocumentComponent, Strin
         geometry,
         library_ref,
         milling: dto.milling.as_ref().map(|m| MillingBody {
-            dc: m.dc,
-            kapr_deg: m.kapr_deg,
-            apmx: m.apmx,
-            center_cutting: m.center_cutting,
-            seat_count: m.seat_count,
+            dc: m.dc, kapr_deg: m.kapr_deg, apmx: m.apmx, center_cutting: m.center_cutting,
+            seat_count: m.seat_count, max_ramp_angle_deg: m.max_ramp_angle_deg,
+            body_material: m.body_material, engaged_edges_per_insert: m.engaged_edges_per_insert,
         }),
         running: dto.running.as_ref().map(running),
         lathe_body: dto.lathe_body.as_ref().map(lathe::lathe_body).transpose().map_err(named)?,

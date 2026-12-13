@@ -89,7 +89,7 @@ class Release028Guide(unittest.TestCase):
     # Laser machine kind (#4270).
     def test_laser_kind(self):
         self.facts("check-and-post/machines.md", "Laser",
-                   "`laser`", "laser head", "no laser operation")
+                   "`laser`", "laser head", "Laser Profile", "Grbl 1.1 Laser")
 
     # Wire offset on the LN2W post (#4139, #4246, #4070).
     def test_wire_offsets(self):

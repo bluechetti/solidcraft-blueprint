@@ -1,11 +1,16 @@
 //! M1.1 acceptance: everything is a command, undo/redo is exact, and
 //! malformed input never enters the history.
 //!
-//! Gate map (M4.4): covers app::commands, app::geometry, app::model, app::model_group, app::operation, app::schema, geometry::geometry::stock, tools::tools, app::units, app::world,
+//! Gate map (M4.4): covers app::commands, app::geometry, app::model, app::model_group, app::shared_geometry, app::operation, app::schema, geometry::geometry::stock, tools::tools, app::units, app::world,
 //! app::pick::model_plane, app::commands::align_model (#4565).
 
 #[path = "commands_undo/model_groups.rs"]
 mod model_groups;
+// #5985: shared geometries (named pick lists).
+#[path = "commands_undo/shared_geometry.rs"]
+mod shared_geometry;
+#[path = "commands_undo/model_duplicate.rs"]
+mod model_duplicate;
 
 // #4565: one model's picked face onto the setup Z plane - the solve.
 #[path = "commands_undo/model_z_solve.rs"]
@@ -371,7 +376,7 @@ fn cat_tool(name: &str) -> camcraft_app::tools::Tool {
 }
 
 fn face_params() -> OpParams {
-    OpParams::Face { holes: Default::default(), tilt: None, blend_turns: false, blend_radius: None,
+    OpParams::Face { floor_stock: 0.0, holes: Default::default(), tilt: None, blend_turns: false, blend_radius: None,
         stepover: 3.0,
         clearance_z: Height::fixed(25.0),
         cut_z: Height::fixed(4.5),

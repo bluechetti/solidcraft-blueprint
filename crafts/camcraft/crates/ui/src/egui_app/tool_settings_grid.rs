@@ -17,7 +17,7 @@ use crate::state::State;
 use crate::state::guided_tool::KindChoices;
 
 use super::fields::{check_row, combo_with_missing, int_range_row, num_feed, num_plain_row, num_row};
-use super::layout::{CTRL_W, group_open, prop_row, prop_row_hint, text_row};
+use super::layout::{CTRL_W, group_open, hint, prop_row, prop_row_hint, text_row};
 
 /// Tool kind labels, same order as `ToolKind` (mirrors `ToolUi::from_tool`).
 const TOOL_KINDS: [(tools::ToolKind, &str); 26] = [
@@ -259,7 +259,12 @@ pub(super) fn kind_rows(ui: &mut Ui, state: &mut State) {
             num_row(ui, u, &mut state.tool_ui.pitch)
         });
         let mut left = state.tool_ui.thread_hand == camcraft_app::tools::ThreadHand::Left;
-        check_row(ui, "Left-hand tap (posting unavailable)", &mut left);
+        // #5366: the label is true for every post. The hint names the refusal.
+        check_row(ui, "Left-hand tap", &mut left);
+        hint(
+            ui,
+            "a post that does not declare leftHandTapping refuses this tap at posting",
+        );
         state.tool_ui.thread_hand = if left {
             camcraft_app::tools::ThreadHand::Left
         } else {

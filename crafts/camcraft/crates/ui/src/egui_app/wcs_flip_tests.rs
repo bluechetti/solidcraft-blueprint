@@ -255,3 +255,36 @@ fn the_status_line_names_a_flip_that_the_post_refuses() {
     assert!(state.status.contains("a flipped Z is not carried"), "{}", state.status);
     assert!(!state.status.contains("mirrored"), "{}", state.status);
 }
+
+/// True when a filled or stroked rect shape sits on the widget `label`.
+fn framed(h: &Harness<'static, State>, label: &str) -> bool {
+    fn walk(shape: &egui::Shape, r: egui::Rect, out: &mut bool) {
+        match shape {
+            egui::Shape::Rect(rs) => {
+                let on = rs.rect.expand(1.0).contains_rect(r.shrink(1.0)) && r.expand(1.0).contains_rect(rs.rect);
+                if on && (rs.fill.a() > 0 || rs.stroke.width > 0.0) {
+                    *out = true;
+                }
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, r, out)),
+            _ => {}
+        }
+    }
+    let r = h.get_by_label(label).rect();
+    let mut out = false;
+    for s in &h.output().shapes {
+        walk(&s.shape, r, &mut out);
+    }
+    out
+}
+
+#[test]
+fn the_flip_rows_draw_as_buttons_unlit_as_well_as_lit() {
+    // #5494: an unlit flip draws a frame like "Level", not bare text.
+    let h = page(State::new());
+    for label in FLIPS {
+        assert!(!lit(&h, label), "{label} starts unlit");
+        assert!(framed(&h, label), "{label} draws a button frame while unlit");
+    }
+    assert!(framed(&h, "Level"), "the probe finds the plain button's frame");
+}

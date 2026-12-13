@@ -48,7 +48,8 @@ pub struct TabOverride {
 /// Tabs left as uncut gaps: how wide (mm, along the part edge), one
 /// position per manual tab near a closed contour (world XY, `count` of
 /// them), the automatic tabs of every outer contour, and the contours
-/// that take their own.
+/// that take their own. `suppress` (#5169) names automatic tabs to leave
+/// out, each by a world XY near the tab's middle.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SheetTabs {
     pub count: u32,
@@ -56,6 +57,7 @@ pub struct SheetTabs {
     pub at: Vec<Point2>,
     pub auto: Option<AutoTabs>,
     pub overrides: Vec<TabOverride>,
+    pub suppress: Vec<Point2>,
 }
 
 impl SheetTabs {
@@ -89,6 +91,17 @@ impl SheetTabs {
         }
         if self.overrides.iter().any(|o| !(o.near.x.is_finite() && o.near.y.is_finite())) {
             return Err(v.invalid("a tab override's position is not a finite point".into()));
+        }
+        if self.suppress.iter().any(|p| !(p.x.is_finite() && p.y.is_finite())) {
+            return Err(v.invalid("a suppressed tab's position is not a finite point".into()));
+        }
+        if self.suppress.len() > MAX_TABS as usize {
+            return Err(v.invalid(format!("{} tabs are suppressed, more than {MAX_TABS}", self.suppress.len())));
+        }
+        if !self.suppress.is_empty() && !self.automatic() {
+            return Err(v.invalid(
+                "a tab is suppressed but no contour asks for automatic tabs - only an automatic tab can be suppressed".into(),
+            ));
         }
         for a in self.auto.iter().chain(self.overrides.iter().filter_map(|o| o.auto.as_ref())) {
             match *a {
@@ -203,6 +216,9 @@ pub fn lay(
         let laid = tabs_auto::place(*ask, ring, &c.pts, &out[k], (h, r), &label(k), v)?;
         out[k].extend(laid);
     }
+    // The automatic tabs the user left out (#5169); the others keep the
+    // places they were laid at.
+    super::tabs_suppress::apply(&mut out, &t.suppress, reach, v)?;
     let all: usize = out.iter().map(Vec::len).sum();
     if all > MAX_TABS as usize {
         return Err(v.invalid(format!(

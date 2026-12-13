@@ -76,8 +76,13 @@ pub enum Fit {
 /// The buttons a panel shows: its ready entries (at most [`MAX_BUTTONS`]), or its first entry
 /// when none is ready yet.
 pub fn buttons(entries: &'static [Capability]) -> Vec<&'static Capability> {
-    let ready: Vec<_> = entries.iter().filter(|c| c.command().is_some()).take(MAX_BUTTONS).collect();
-    if ready.is_empty() { entries.first().into_iter().collect() } else { ready }
+    buttons_of(entries, |_| true)
+}
+
+/// [`buttons`] among the entries `listed` accepts.
+fn buttons_of(entries: &'static [Capability], listed: impl Fn(&str) -> bool) -> Vec<&'static Capability> {
+    let ready: Vec<_> = entries.iter().filter(|c| listed(c.id) && c.command().is_some()).take(MAX_BUTTONS).collect();
+    if ready.is_empty() { entries.iter().find(|c| listed(c.id)).into_iter().collect() } else { ready }
 }
 
 /// The key of a panel's drop-down in [`crate::UiState::menu`]: `<tab>/<panel>`.
@@ -205,7 +210,15 @@ pub fn toolbar(app: &mut ModelApp, ui: &mut egui::Ui) {
         let r = cards.ribbon;
         // Tabs: the kit's tab row, in the main accent, with the command search at its end.
         let search_key = crate::appbar::shortcut("K");
-        let tabs = app.ui.workspace.tabs();
+        // A tab none of whose entries applies to the shown step is left out; the active tab moves
+        // to the first one left.
+        let tabs: Vec<Tab> =
+            app.ui.workspace.tabs().iter().copied().filter(|t| catalogue::tab_entries(*t).iter().any(|c| app.listed(c.id))).collect();
+        if !tabs.contains(&app.ui.tab)
+            && let Some(&first) = tabs.first()
+        {
+            app.ui.tab = first;
+        }
         let accent = TabAccent::current(ui.ctx());
         let row = ribbon::Tabs {
             tabs: tabs.iter().map(|tab| ribbon::Tab { id: tab.id(), label: tab.label(), accent, contextual: false, aliases: &[] }).collect(),
@@ -239,8 +252,9 @@ pub fn toolbar(app: &mut ModelApp, ui: &mut egui::Ui) {
         // Panels: the kit's ribbon row, one group per panel.
         let tab = app.ui.tab;
         let top = r.top() + TABS_HEIGHT;
-        let panels: Vec<&'static [Capability]> = catalogue::panels(tab).collect();
-        let shown: Vec<Vec<&'static Capability>> = panels.iter().map(|p| buttons(p)).collect();
+        // A panel none of whose entries applies to the shown step is left out.
+        let panels: Vec<&'static [Capability]> = catalogue::panels(tab).filter(|p| p.iter().any(|c| app.listed(c.id))).collect();
+        let shown: Vec<Vec<&'static Capability>> = panels.iter().map(|p| buttons_of(p, |id| app.listed(id))).collect();
         let keys: Vec<String> = panels.iter().map(|p| panel_key(tab, p.first().map_or("", |c| c.panel))).collect();
         let states: Vec<Vec<State>> = panels.iter().map(|p| p.iter().map(|c| state(app, c)).collect()).collect();
         let painter = ui.painter().clone();
@@ -285,7 +299,7 @@ pub fn toolbar(app: &mut ModelApp, ui: &mut egui::Ui) {
                         })
                         .collect(),
                     cells: Vec::new(),
-                    commands: entries.iter().map(|c| c.id).collect(),
+                    commands: entries.iter().map(|c| c.id).filter(|id| app.listed(id)).collect(),
                     icon: shown.first().map(|c| c.id),
                     enabled: true,
                     open: app.ui.menu.as_deref() == Some(key.as_str()),
@@ -293,12 +307,22 @@ pub fn toolbar(app: &mut ModelApp, ui: &mut egui::Ui) {
                     more: entries
                         .iter()
                         .zip(states)
+                        .filter(|(c, _)| app.listed(c.id))
                         .map(|(c, s)| kit::Item { tip: Some(s.tip.clone()), ..kit::Item::action(c.id, c.label, c.id).on(s.enabled) })
                         .collect(),
                 }
             })
             .collect();
-        let row = ribbon::Row { groups, labels: true, accent, exit: false, reveal: None, more_tip: "More toolbar panels", handles: HANDLES };
+        let row = ribbon::Row {
+            groups,
+            labels: true,
+            small_icons: false,
+            accent,
+            exit: false,
+            reveal: None,
+            more_tip: "More toolbar panels",
+            handles: HANDLES,
+        };
         let out = ribbon::show(ui, &row, Rect::from_min_max(pos2(r.left(), top), r.max), &mut |_| None);
         // FieldCraft's part of each button: its hover text and milestone badge.
         for d in &out.buttons {
@@ -331,7 +355,10 @@ pub fn toolbar(app: &mut ModelApp, ui: &mut egui::Ui) {
         let mut opened = None;
         for action in &out.actions {
             match action {
-                ribbon::Action::Run { id, .. } => start = panels.iter().flat_map(|p| p.iter()).find(|c| c.id == id).map(|c| c.id),
+                // A disabled button's click starts nothing: its tooltip already says why.
+                ribbon::Action::Run { id, .. } => {
+                    start = panels.iter().flat_map(|p| p.iter()).find(|c| c.id == id && state(app, c).enabled).map(|c| c.id)
+                }
                 ribbon::Action::Section { group } | ribbon::Action::Open { group } => {
                     if let Some(key) = keys.get(*group) {
                         app.toggle_menu(key);
@@ -359,8 +386,8 @@ pub fn toolbar(app: &mut ModelApp, ui: &mut egui::Ui) {
 }
 
 /// The command search's closed field (the kit's) at `rect`, opening the command palette when
-/// clicked. While the search is open its own field is drawn over it (`palette::popup`): the kit's
-/// one search editor, drawn once.
+/// clicked, from the next frame. While the search is open its own field is drawn over it
+/// (`palette::popup`): the kit's one search editor, drawn once per frame.
 fn search_field(app: &mut ModelApp, ui: &mut egui::Ui, rect: Rect, key: &str) {
     if app.ui.palette || !rect.is_positive() {
         return;
@@ -371,9 +398,10 @@ fn search_field(app: &mut ModelApp, ui: &mut egui::Ui, rect: Rect, key: &str) {
     kit::CommandSearch::field(&mut field, &mut empty, false, false, false, geometry, Some(key), 0);
     let resp = ui.interact(rect, ui.scope_id().with("fc_ribbon_search_open"), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Search commands"));
+    // Opened next frame (`ModelApp::logic`): this frame has drawn the field here already.
     if resp.backing_on_hover_text(format!("Search commands (S or {key})")).clicked() {
-        app.ui.palette = !app.ui.palette;
-        app.ui.menu = None;
+        app.search_opening = true;
+        ui.ctx().request_repaint();
     }
 }
 
@@ -480,7 +508,7 @@ struct Row {
 /// it without an icon, coming-soon entries greyed with their milestone.
 fn rows(app: &ModelApp, entries: &'static [Capability]) -> Vec<Row> {
     let mut rows = Vec::new();
-    for c in entries {
+    for c in entries.iter().filter(|c| app.listed(c.id)) {
         let missing = app.unavailable(c.id);
         rows.push(Row {
             id: c.id,
@@ -491,7 +519,7 @@ fn rows(app: &ModelApp, entries: &'static [Capability]) -> Vec<Row> {
             tip: Unavailable::tip(&c.tooltip(), missing.as_ref()),
             entry: true,
         });
-        for id in c.more {
+        for id in c.more.iter().filter(|id| app.listed(id)) {
             let missing = app.unavailable(id);
             rows.push(Row {
                 id,
@@ -585,6 +613,24 @@ pub fn describe(app: &ModelApp) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Results ribbon lists the commands of the shown step's kind: a flow step's, without the solid ones; a linear
+    /// static step's, without the flow ones.
+    #[test]
+    fn the_results_ribbon_lists_the_shown_steps_commands() {
+        let mut app = ModelApp::new(crate::results::tests::solved_fv_channel([8, 4, 1]));
+        app.ui.select_workspace(Workspace::Results);
+        for id in ["results.deformed", "results.modes", "results.reactions", "results.linearize", "results.openfoam"] {
+            assert!(!app.listed(id), "{id}");
+        }
+        for id in ["results.contour", "results.streamlines", "results.fluid.forces"] {
+            assert!(app.listed(id), "{id}");
+        }
+        let mut app = ModelApp::new(crate::results::tests::solved_cantilever());
+        app.run("results.deformed", serde_json::json!({"step": "Load"})).unwrap();
+        app.ui.select_workspace(Workspace::Results);
+        assert!(app.listed("results.deformed") && app.listed("results.reactions") && !app.listed("results.streamlines"));
+    }
 
     #[test]
     fn panels_show_their_ready_entries_or_their_first_one() {

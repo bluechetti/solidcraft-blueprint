@@ -68,8 +68,8 @@ the turning operation groups. The built-in machine is `millturn.mch`
 (Multitasking 5-axis). The same word is sometimes used for turning on a
 mill, which is a different setup: see that entry. See [Setups](@/guide/set-up/setups.md#machines).
 
-**Model.** An imported 3D mesh or STEP file (STL, OBJ or STEP) that
-describes the part. Import it with **Model** on the File group. See [First run](@/guide/getting-started/first-run.md#a-first-toolpath).
+**Model.** An imported 3D mesh, STEP file or SolidCraft design (STL, OBJ,
+STEP, `.sc` or `.solidcraft`) that describes the part. Import it with **Model** on the File group. See [First run](@/guide/getting-started/first-run.md#a-first-toolpath).
 
 **Native file.** A CAD program's own file (`.f3d`, `.sldprt`), with its
 editable feature history. CamCraft does not open it: export STEP, or convert
@@ -148,8 +148,10 @@ operation. **Paths** shows every cached toolpath at once. See [Operations](@/gui
 **Turning on a mill.** A mill used as a lathe: the part turns in the
 mill spindle, the lathe tools stand on the table, and each tool has its
 own work offset. Some shops call this "mill-turn" too, but it is not
-CamCraft's Mill-turn kind (live tooling on a lathe). CamCraft does not
-support turning on a mill yet (#2580).
+CamCraft's Mill-turn kind (live tooling on a lathe). CamCraft has a
+part-in-spindle mode for it on a mill setup, set over MCP only. The collet
+nose and the neighbouring table tools are not checked for collisions yet:
+check those clearances yourself.
 
 **Verify.** The check on the whole program before it is written: the
 simulated stock has no gouge, no move strikes a fixture, and no move

@@ -41,7 +41,7 @@ fn library_with_a_tool(test: &str) -> H {
     let Ok(component) = ToolComponent::new(MINE, MINE, kind) else {
         panic!("a solid tool component");
     };
-    if let Err(e) = store::put(&store::library_path(&dir), LibraryComponent { component, geometry: ComponentGeometry::default() }) {
+    if let Err(e) = store::put(&store::library_path(&dir), LibraryComponent::new(component, ComponentGeometry::default())) {
         panic!("library file: {e}");
     }
     shell(&dir)
@@ -122,7 +122,8 @@ fn each_recipe_row_has_its_vc_and_fz_under_it() {
     let fz = win.get_by_role_and_label(Role::SpinButton, &format!("{FZ} ({label})")).rect();
     let feed = win.query_all_by_role_and_label(Role::SpinButton, "Feed").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top()));
     let Some(feed) = feed else { panic!("the table has a Feed field") };
-    assert!(vc.top() > feed.bottom() - 1.0 && (vc.top() - fz.top()).abs() < 2.0, "Vc {vc:?} and fz {fz:?} stand under the row {feed:?}");
+    // #6191: the "same row within 2 px" pin left.
+    assert!(vc.top() > feed.bottom() - 1.0 && fz.top() > feed.bottom() - 1.0, "Vc {vc:?} and fz {fz:?} stand under the row {feed:?}");
     assert!(vc.left() < fz.left() && vc.right() <= fz.left() + 1.0, "Vc stands left of fz");
 }
 

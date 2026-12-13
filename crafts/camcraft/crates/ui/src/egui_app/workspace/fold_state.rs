@@ -2,15 +2,15 @@
 //! pane still says, as text with a glyph, what the user must act on. The
 //! Browser chip counts the operations that need work; the Properties chip
 //! names the state of the open operation in the words decided on #4245
-//! ("Up to date", "Needs regenerate"). Both read the same live sources as
+//! ("Up to date", "Stale"); the reasons are rows of the Issues card (#6185). Both read the same live sources as
 //! the tree and the operation page (`status_of`, `tool_problem_of`).
 //! Provenance: our own code; no HSMWorks material involved.
 
 use camcraft_app::model;
-use camcraft_app::operation::{self, OpStatus};
 use camcraft_ui_kit::fold::{ChipState, ChipTone};
 
 use crate::egui_app::shell::Tab;
+use crate::operation_state::{OperationState, Word};
 use crate::state::{State, UiTarget};
 
 fn chip(tone: ChipTone, text: impl Into<String>, detail: impl Into<String>) -> ChipState {
@@ -24,30 +24,36 @@ fn chip(tone: ChipTone, text: impl Into<String>, detail: impl Into<String>) -> C
 /// document.
 pub(crate) fn browser_state(state: &State) -> Option<ChipState> {
     let w = &state.world;
-    let (mut blocked, mut stale, mut never) = (0_usize, 0_usize, 0_usize);
+    let (mut blocked, mut refused, mut stale, mut never, mut review) = (0_usize, 0_usize, 0_usize, 0_usize, 0_usize);
+    let (mut failed, mut incomplete) = (0_usize, 0_usize);
     let (mut warned, mut total) = (0_usize, 0_usize);
     for (_, e) in model::named_entities(w) {
         if !model::is_operation(w, &e) {
             continue;
         }
         total += 1;
-        // The tree row's own count: the warnings of the cached toolpath.
-        warned += model::with_toolpath(w, &e, |tp| tp.warnings.len()).unwrap_or(0);
-        if operation::tool_gate::tool_problem_of(w, &e).is_some() {
-            blocked += 1;
-            continue;
-        }
-        match operation::status_of(w, &e) {
-            OpStatus::Stale => stale += 1,
-            OpStatus::Never => never += 1,
-            OpStatus::Ok => {}
+        // The one operation state (#5488): the tree row and the band count
+        // the same warnings.
+        let st = OperationState::of(w, &e);
+        warned += st.warnings;
+        match st.word {
+            Word::Blocked => blocked += 1,
+            Word::Failed => failed += 1,
+            Word::PostRefused => refused += 1,
+            Word::Stale => stale += 1,
+            Word::Never => never += 1,
+            Word::Incomplete => incomplete += 1,
+            // A "Review" word with no warning is an entry note only: the
+            // row says Review, so the folded chip does too (same word).
+            Word::Review if st.warnings == 0 => review += 1,
+            Word::Review | Word::UpToDate => {}
         }
     }
     if total == 0 {
         return None;
     }
     let warn_word = if warned == 1 { "warning" } else { "warnings" };
-    let parts: Vec<String> = [(blocked, "blocked"), (stale, "stale"), (never, "not generated"), (warned, warn_word)]
+    let parts: Vec<String> = [(blocked, "blocked"), (failed, "failed"), (refused, "post refused"), (incomplete, "incomplete"), (stale, "stale"), (never, "not generated"), (review, "to review"), (warned, warn_word)]
         .iter()
         .filter(|(n, _)| *n > 0)
         .map(|(n, word)| format!("{n} {word}"))
@@ -65,21 +71,35 @@ pub(crate) fn properties_state(state: &State) -> Option<ChipState> {
     let UiTarget::Operation(name) = &state.ui_target else { return None };
     let w = &state.world;
     let e = model::find_by_name(w, name)?;
-    if let Some(why) = operation::tool_gate::tool_problem_of(w, &e) {
-        return Some(chip(ChipTone::Attention, "Blocked", why));
-    }
-    Some(match operation::status_of(w, &e) {
-        OpStatus::Ok => chip(ChipTone::Ok, "Up to date", ""),
-        OpStatus::Stale => chip(
+    let st = OperationState::of(w, &e);
+    let count = st.warning_count_text();
+    Some(match st.word {
+        // #6185: the chip is the word; every reason is a row of the Issues card.
+        Word::Blocked => chip(ChipTone::Attention, "Blocked", ""),
+        Word::Failed => chip(ChipTone::Attention, "Failed", ""),
+        Word::UpToDate => chip(ChipTone::Ok, "Up to date", ""),
+        Word::PostRefused => chip(ChipTone::Attention, format!("Post refused \u{b7} {count}"), ""),
+        Word::Incomplete => chip(ChipTone::Attention, "Incomplete", ""),
+        Word::Review => chip(
             ChipTone::Attention,
-            "Needs regenerate",
-            operation::stale_reason(w, &e).unwrap_or_default(),
+            if count.is_empty() { "Review".to_owned() } else { format!("Review \u{b7} {count}") },
+            "",
         ),
-        OpStatus::Never => chip(ChipTone::Attention, "Not generated", ""),
+        Word::Stale => chip(ChipTone::Attention, "Stale", ""),
+        Word::Never => chip(ChipTone::Attention, "Not generated", ""),
     })
 }
 
-/// The state line for the chip of a folded pane that shows `tab`.
+/// What the header strip of a folded pane that shows `tab` names besides
+/// its title (#5230, #5888): the open operation of Properties.
+pub(crate) fn subject(state: &State, tab: &Tab) -> Option<String> {
+    match (tab, &state.ui_target) {
+        (Tab::Properties, UiTarget::Operation(name)) => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// The state line on the header strip of a folded pane that shows `tab`.
 pub(crate) fn of(state: &State, tab: &Tab) -> Option<ChipState> {
     match tab {
         Tab::Browser => browser_state(state),

@@ -6,7 +6,7 @@ use egui::{Id, Rect, RectAlign, Response, Tooltip, Ui, pos2};
 use solidcraft_ui_kit::nav_bar_layout;
 pub use solidcraft_ui_kit::nav_bar_layout::BarLayout;
 use solidcraft_ui_kit::navigation_bar::{self, Catalogue, NavigationBar, Slot};
-use solidcraft_ui_kit::{Container, NAV_POPUP_GAP, NAV_TOOLTIP_DELAY, NavigationButton, NavigationEdge, MenuItem, NavigationKind, Surface};
+use solidcraft_ui_kit::{Container, MenuItem, NAV_POPUP_GAP, NAV_TOOLTIP_DELAY, NavigationButton, NavigationEdge, NavigationKind, Surface};
 
 /// What a click on the bar asks the canvas to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +33,7 @@ macro_rules! slot {
     };
 }
 
+// BluePrint: the rule and Grid menu slots, and `bar(grid)`.
 /// The bar's buttons, left to right; then, embedded in BluePrint Edition, a rule and the Grid menu.
 const SLOTS: &[Slot] = &[
     slot!("zoom_out", "zoom_out"),
@@ -108,6 +109,7 @@ fn tooltip(response: &Response, along: Rect, edge: NavigationEdge, label: &str, 
 /// when not even More fits. The bar is moved onto whole points, since a split or a card can
 /// leave `content` with a fractional edge.
 pub fn layout(content: Rect, zoom_to_selection: bool) -> BarLayout {
+    // BluePrint: the Grid-menu variant does the work.
     layout_with_grid(content, zoom_to_selection, false)
 }
 
@@ -136,6 +138,7 @@ pub fn layout_with_grid(content: Rect, zoom_to_selection: bool, grid: bool) -> B
 /// bar or in More, is drawn faded, reports itself as disabled and explains the missing selection on hover.
 /// A disabled `ui` blocks the whole bar and closes an open More.
 pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selection: bool, sheet: bool) -> Option<Command> {
+    // BluePrint: the Grid-menu variant does the work.
     show_with_grid(ui, id, scope, bar, canvas, selection, sheet, None)
 }
 
@@ -179,11 +182,12 @@ pub fn show_with_grid(
             // The toolkit's `nav_bar::paint_slots` only fades a disabled slot, which still hovers,
             // clicks and reads as enabled, so each button is drawn in its own enabled scope.
             for (slot, rect) in &bar.slots {
-                // Separators share one id: painted, never a button (two would clash).
+                // BluePrint: separators share one id: painted, never a button (two would clash).
                 if slot.kind == NavigationKind::Separator {
                     solidcraft_ui_kit::navigation_separator(ui, *rect);
                     continue;
                 }
+                // BluePrint: the Grid menu, its contents drawn by the host's `grid`.
                 if slot.id == "grid" {
                     let popup = ui.make_persistent_id(("nav_slot", "grid")).with("popup");
                     let open = egui::Popup::is_id_open(ui.ctx(), popup);
@@ -244,12 +248,13 @@ pub fn show_with_grid(
                     .show(|ui| {
                         ui.set_width(solidcraft_ui_kit::NAV_MORE_WIDTH - inset);
                         ui.spacing_mut().item_spacing.y = 0.0;
+                        // BluePrint: only actions go in More; the rule and the Grid menu stay on the bar.
                         for slot in bar.overflow.iter().filter(|slot| slot.kind == NavigationKind::Action) {
                             let (command, label, key) = describe(slot.id, sheet);
                             // The row's own disabled flag only stops clicks; the scope also fades it.
                             let response = ui
                                 .add_enabled_ui(enabled(slot), |ui| {
-                                    // The label is PCBcraft's own, not a SolidCraft command's.
+                                    // BluePrint: the label is PCBcraft's own, not a SolidCraft command's.
                                     let mut row = MenuItem::new(slot.id, label, slot.icon);
                                     row.command_label = false;
                                     row.show(ui)

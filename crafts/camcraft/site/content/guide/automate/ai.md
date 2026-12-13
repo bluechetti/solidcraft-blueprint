@@ -206,6 +206,46 @@ in this version. Use a compatible external MCP agent if it supports your
 runtime. Configure that connection in the external agent. The **--jinja**
 flag belongs to llama-server, not to CamCraft.
 
+### What a Native chat turn sends
+
+In Native mode each turn sends the tool list and a short system prompt of
+three parts: the shared MCP rules (the text that `camcraft-cli mcp prompt`
+prints), the rules of the chat, and one line about the open document. The
+chat rules say that `params` is one flat object that is never wrapped in the
+kind name, that `source` is `"stock"` or a model or profile name from the
+document, to use `edit_operation` instead of delete and add, and to ask you
+before a delete. The document line names the units, models, profiles, tools
+and operations (the operations with their kinds), at most twenty names in each list and then
+"and N more (see get_job)". The prompt is capped at 4,000 characters because
+it rides on every request. With these names a model guesses fewer names and
+parameter shapes. The Prompt-JSON and Read-Only modes are not changed.
+
+On **Offline local (Ollama)** the mode of a turn follows the model. Before
+it builds the tools payload, and while the preset does not pin a mode,
+the worker asks Ollama about the model once for each turn: a model with
+tools gets Native, and a chat model without tools gets Prompt-JSON. A probe error stops the turn, and a model that
+cannot chat is refused by name. **Local Prompt-JSON** and **Local Q&A
+(Read-Only)** keep their own mode, and the probe never selects read-only.
+The provider list has one OpenAI row, **OpenAI (ChatGPT models)**.
+
+### External MCP servers in the preferences
+
+The preferences file can list external MCP servers in `externalMcpServers`.
+Each entry has an `id` (the namespace of its tools, which then read
+`<id>__<tool>`), a `command` that is started directly with no shell, its
+`args`, and `enabled`, which is off by default; CamCraft starts only an
+entry with `enabled: true`. CamCraft has a stdio client for them, but there
+is no settings page for them and the chat panel does not use them yet. The
+child gets a cleared environment: only a short list of names passes (PATH,
+HOME, USER, LANG, the temporary folder and the display, with their Windows
+equivalents), plus the names that the entry lists in `passEnv`. `passEnv`
+holds variable names only, never values. A command line that seems to carry a
+secret is refused. An entry may also hold `trustedHash`, `allowCloudData` and
+`allowReadOnlyAuto`; CamCraft stores them and does not act on them yet. An
+entry that CamCraft refuses is left out of the list that CamCraft uses, with
+a note when the preferences load. The file keeps the entry's text, unchanged,
+until you edit the list yourself.
+
 ## Connect an external agent
 
 Follow [Setting up an MCP client](@/guide/automate/mcp.md#setting-up-an-mcp-client)
@@ -456,8 +496,8 @@ transport, not other programs or their network activity.
 | A tool is refused | Read its named reason and inspect the current document. A failed tool call is not a successful edit. |
 | A live agent cannot open a project | Open it yourself with File > Open. Live sessions refuse replacing the document through `open_project`. |
 
-Compact read modes and context budgets remain coming work in #1944.
-Single-source agent skills remain coming work in #1947.
+Some read tools, such as `list_features`, take `compact` to keep replies
+small, and local models get a smaller core tool set.
 This guide describes the controls, flags and tools that have shipped.
 
 ## First check

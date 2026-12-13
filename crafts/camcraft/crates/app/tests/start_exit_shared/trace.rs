@@ -102,9 +102,6 @@ fn the_trace_takes_a_start_and_an_exit_pick() {
     let cap = KindInfo::ALL.iter().find(|k| k.ty == OpType::Trace).map(KindInfo::pick).expect("the Trace");
     assert_eq!(cap, PickCapability::Chain, "a trace pick is a point on one of its loops");
     assert!(cap.takes(PickRole::Start) && cap.takes(PickRole::Exit));
-    // The Engrave's slice has not shipped: it still says so by name.
-    let engrave = KindInfo::ALL.iter().find(|k| k.ty == OpType::Engrave).map(KindInfo::pick);
-    assert!(matches!(engrave, Some(PickCapability::NotTaken(_))), "{engrave:?}");
 }
 
 #[test]

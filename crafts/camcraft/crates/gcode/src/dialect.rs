@@ -5,6 +5,7 @@ use camcraft_cl::cl::ArcPlane;
 use camcraft_geometry::geometry::Point3;
 use camcraft_geometry::geometry::units::Unit;
 
+use crate::comp::CutterRadii;
 use crate::types::{
     ArcCenterMode, CoolantState, CycleReturnMode, DistanceMode, FeedMode, MotionMode,
     PathControlMode, SpindleDir, WorkOffset,
@@ -241,6 +242,8 @@ pub struct ParseOptions {
     pub passive_m: Vec<u16>,
     pub dialect: Dialect,
     pub references: ReferencePositions,
+    /// The `D` register and tool radii that `G41`/`G42` read (#2223).
+    pub cutter_radii: CutterRadii,
 }
 
 /// Snapshot of modal groups tracked during parsing.

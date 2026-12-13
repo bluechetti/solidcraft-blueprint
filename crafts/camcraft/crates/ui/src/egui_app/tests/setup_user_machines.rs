@@ -94,6 +94,25 @@ fn the_library_lists_the_user_machines_first() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #5392: the machine picker filters as the user types and Enter picks.
+#[test]
+fn machine_picker_type_to_search_filters_and_enter_mounts_the_match() {
+    let dir = user_dir("search", &[("my-mill.mch", &mill("MY MILL"))]);
+    let mut h = machine_page_on(&dir);
+    open_library(&mut h);
+    assert!(h.query_by_label("Lathe").is_some(), "an empty filter lists every machine");
+    h.event(egui::Event::Text("my m".into()));
+    h.run_steps(3);
+    let mine = entry(&dir, "my-mill.mch");
+    assert!(h.query_by_label(&library_label(&mine)).is_some(), "the match stays listed");
+    assert!(h.query_by_label("Lathe").is_none(), "the others are filtered out");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let st = &h.state().state;
+    assert_eq!(camcraft_app::machine::of(&st.world).0, mine.source.mount_path(), "status: {}", st.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn picking_a_user_machine_mounts_it_and_undo_restores_the_last() {
     let dir = user_dir("pick", &[("my-mill.mch", &mill("MY MILL"))]);
@@ -121,7 +140,12 @@ fn a_refused_user_machine_is_listed_with_its_reason_and_cannot_be_picked() {
     open_library(&mut h);
     let bad = entry(&dir, "backwards.mch");
     let label = library_label(&bad);
-    assert!(label.contains("refused: X travel: min 10 must be below max 5"), "{label}");
+    // #6185: the row says only the word. Viewing a refused file is not an
+    // issue (UI owner), so the card has no row for it; the machine in use is
+    // reported by `machine_reasons::rows` (#6300).
+    assert!(label.ends_with(" - refused") && !label.contains("X travel"), "{label}");
+    let rows = crate::egui_app::issues_card::rows::collect(&h.state().state);
+    assert!(rows.iter().all(|r| !r.cause.contains("backwards.mch")), "a listed file raises no issue: {rows:?}");
     let node = h.get_by_label(&label);
     assert!(node.accesskit_node().is_disabled(), "a refused machine cannot be picked");
     node.click();

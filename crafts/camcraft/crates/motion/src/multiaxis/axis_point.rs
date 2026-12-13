@@ -145,7 +145,7 @@ pub(super) fn borne_out(data: &[Datum], ax: Axis, tol: f64) -> bool {
     }
     let mut biased = 0.0;
     for _ in 0..MAX_PENCILS {
-        let Some(c) = pencil_point(&rest) else {
+        let Some(c) = pencil_point(&rest, tol) else {
             break; // the lines fix no point: no pencil left to fear
         };
         let (near, far): (Vec<&Datum>, Vec<&Datum>) = rest.iter().partition(|d| miss(d, c) <= tol);
@@ -337,7 +337,7 @@ fn folded(ds: &[&Datum], u: Point3) -> f64 {
 /// point of nearest approach, refitted on the area half that misses it
 /// least until that half settles. `None` when the lines fix no point
 /// (all parallel) or the solve fails.
-fn pencil_point(inl: &[&Datum]) -> Option<Point3> {
+fn pencil_point(inl: &[&Datum], tol: f64) -> Option<Point3> {
     let mut c = point_of(inl.iter().copied())?;
     let total: f64 = inl.iter().map(|d| d.a).sum();
     for _ in 0..ROUNDS {
@@ -359,6 +359,15 @@ fn pencil_point(inl: &[&Datum]) -> Option<Point3> {
         if step.dot(step).sqrt() <= 1e-12 * (1.0 + c.dot(c).sqrt()) {
             break;
         }
+    }
+    // The trimmed half can cut through a ring and pull the point off centre.
+    // Refit on the lines within tolerance so the full ring can join its pencil.
+    // Keep the original point if the refit would lose any of those lines.
+    let near: Vec<_> = inl.iter().copied().filter(|d| miss(d, c) <= tol).collect();
+    if let Some(refit) = point_of(near.iter().copied())
+        && near.iter().all(|d| miss(d, refit) <= tol)
+    {
+        return Some(refit);
     }
     c.is_finite().then_some(c)
 }

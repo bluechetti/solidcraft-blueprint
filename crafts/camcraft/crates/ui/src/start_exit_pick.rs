@@ -55,7 +55,7 @@ pub(crate) fn act_id() -> egui::Id {
 pub fn arm(state: &mut State, role: StartExitRole) {
     crate::pick_collectors::activate(state, crate::pick_collectors::Collector::StartExit);
     state.op_ui.start_exit_pick = Some(role);
-    state.status = format!("Picking {}: click on the part or stock in the viewport", role.label());
+    *state.status = format!("Picking {}: click on the part or stock in the viewport", role.label());
 }
 
 /// Disarm viewport picking.
@@ -67,9 +67,27 @@ pub fn disarm(state: &mut State) {
 pub fn toggle(state: &mut State, role: StartExitRole) {
     if state.op_ui.start_exit_pick == Some(role) {
         disarm(state);
-        state.status = format!("Stopped picking {}", role.label());
+        *state.status = format!("Stopped picking {}", role.label());
     } else {
         arm(state, role);
+    }
+}
+
+/// The tab whose Start point / Exit point groups take the viewport pick of
+/// `params`, or `None` for a kind that has no viewport pick (#4674): the
+/// Lead in / Lead out tab for the contour, the slots and Bore; Geometry
+/// for the Face (#3998), Drill and Thread (#3960).
+#[must_use]
+pub(crate) fn pick_tab(params: &OpParams) -> Option<usize> {
+    use crate::egui_app::op_tabs::{SEC_GEO, SEC_LEADS, has_section};
+    match params {
+        OpParams::Contour { .. } | OpParams::Slot { .. } | OpParams::TrochoidalSlot { .. } | OpParams::Bore { .. } | OpParams::Offset2D { .. } => {
+            Some(SEC_LEADS)
+        }
+        OpParams::Face { .. } | OpParams::Drill { .. } | OpParams::Thread { .. } => {
+            Some(if has_section(params.kind(), SEC_LEADS) { SEC_LEADS } else { SEC_GEO })
+        }
+        _ => None,
     }
 }
 
@@ -80,8 +98,7 @@ pub fn collecting(state: &State) -> bool {
         && !state.op_ui.name.is_empty()
         && state.panels_open.properties
         && state.properties_shown
-        && state.op_tab == crate::egui_app::op_tabs::SEC_LEADS
-        && matches!(state.op_ui.params, OpParams::Contour { .. } | OpParams::Slot { .. } | OpParams::TrochoidalSlot { .. })
+        && pick_tab(&state.op_ui.params).is_some_and(|t| state.section_shown(t))
         && state.pane_target() == UiTarget::Operation(state.op_ui.name.clone())
 }
 
@@ -94,7 +111,7 @@ pub fn take(state: &mut State, found: &FeaturePick) {
     if model::find_by_name(&state.world, &found.entity)
         .is_some_and(|e| model::is_fixture(&state.world, &e))
     {
-        state.status = format!(
+        *state.status = format!(
             "'{}' is a fixture - click on the part or stock for the {}",
             found.entity,
             role.label()
@@ -103,21 +120,35 @@ pub fn take(state: &mut State, found: &FeaturePick) {
     }
     let [x, y, z] = found.at;
     if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-        state.status = format!("that pick on '{}' has no finite position", found.entity);
+        *state.status = format!("that pick on '{}' has no finite position", found.entity);
         return;
     }
     // #3325: both slot kinds take the same viewport pick as the 2D Contour.
     let kind = state.op_ui.params.kind().info().label;
     let tilted = state.op_ui.params.tilt().is_some();
-    let (OpParams::Contour { picks, .. } | OpParams::Slot { picks, .. } | OpParams::TrochoidalSlot { picks, .. }) = &mut state.op_ui.params else {
+    if pick_tab(&state.op_ui.params).is_none() {
+        state.op_ui.start_exit_pick = None;
+        return;
+    }
+    // #3960: a hole kind takes the centre of the hole that the click is on.
+    let mut at = Point2::new(x, y);
+    if let OpParams::Drill { holes, .. } | OpParams::Bore { holes, .. } | OpParams::Thread { holes, .. } = &state.op_ui.params {
+        let Some(centre) = hole_under_click(holes, at) else {
+            *state.status = format!("{kind}: that click is on no hole of this operation - click on one of its holes for the {}", role.label());
+            return;
+        };
+        at = centre;
+    }
+    let (x, y) = (at.x, at.y);
+    let Some(picks) = state.op_ui.params.path_picks_mut() else {
         state.op_ui.start_exit_pick = None;
         return;
     };
     if tilted {
-        state.status = format!("{kind}: clear tilt before picking the {}", role.label());
+        *state.status = format!("{kind}: clear tilt before picking the {}", role.label());
         return;
     }
-    let pick = camcraft_app::path_picks::PathPick::xy(Point2::new(x, y));
+    let pick = camcraft_app::path_picks::PathPick::xy(at);
     let list = match role {
         StartExitRole::Start => &mut picks.start,
         StartExitRole::Exit => &mut picks.exit,
@@ -128,7 +159,7 @@ pub fn take(state: &mut State, found: &FeaturePick) {
         list.push(pick);
     }
     let u = state.units();
-    state.status = format!(
+    *state.status = format!(
         "{kind} {}: ({} {}, {} {}) on '{}' - Apply or Generate to commit",
         role.label(),
         units::len(x, u, 3),
@@ -137,6 +168,22 @@ pub fn take(state: &mut State, found: &FeaturePick) {
         u.as_str(),
         found.entity,
     );
+}
+
+/// How far outside a hole's circle a click still snaps to that hole, mm:
+/// the click of an edge pick rides the rim, and a pick of the bore wall
+/// lands a few pixels off.
+const HOLE_SNAP: f64 = 0.5;
+
+/// The centre of the hole that `at` is on (inside its circle plus
+/// [`HOLE_SNAP`]); the nearest centre wins. `None` when `at` is on no hole.
+fn hole_under_click(holes: &[camcraft_app::drilling::Hole], at: Point2) -> Option<Point2> {
+    holes
+        .iter()
+        .map(|h| (h.xy, (at.x - h.xy.x).hypot(at.y - h.xy.y), h.radius))
+        .filter(|(_, d, r)| d.is_finite() && r.is_finite() && *d <= r + HOLE_SNAP)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(c, _, _)| c)
 }
 
 /// Screen-space viewport uv segment `([u0, v0], [u1, v1])`.
@@ -151,15 +198,22 @@ pub(crate) fn marks(state: &State, aspect: f64) -> (Vec<Seg>, Vec<Seg>) {
     if !state.panels_open.properties
         || !state.properties_shown
         || state.op_ui.name.is_empty()
-        || state.op_tab != crate::egui_app::op_tabs::SEC_LEADS
+        || !pick_tab(&state.op_ui.params).is_some_and(|t| state.section_shown(t))
         || state.pane_target() != UiTarget::Operation(state.op_ui.name.clone())
     {
         return (start_segs, exit_segs);
     }
-    let (OpParams::Contour { picks, top_z, tilt: None, .. }
-    | OpParams::Slot { picks, top_z, tilt: None, .. }
-    | OpParams::TrochoidalSlot { picks, top_z, .. }) = &state.op_ui.params else {
-        return (start_segs, exit_segs);
+    let (picks, top_z) = match &state.op_ui.params {
+        OpParams::Contour { picks, top_z, tilt: None, .. }
+        | OpParams::Offset2D { picks, top_z, tilt: None, .. }
+        | OpParams::Slot { picks, top_z, tilt: None, .. }
+        | OpParams::TrochoidalSlot { picks, top_z, .. }
+        | OpParams::Bore { picks, top_z, .. }
+        | OpParams::Drill { picks, top_z, .. }
+        | OpParams::Thread { picks, top_z, .. } => (picks, top_z),
+        // #3998: the Face's rows are cut at `cut_z`.
+        OpParams::Face { picks, cut_z, tilt: None, .. } => (picks, cut_z),
+        _ => return (start_segs, exit_segs),
     };
     let Some(op) = model::find_by_name(&state.world, &state.op_ui.name)
         .and_then(|e| model::operation_of(&state.world, &e))
@@ -210,6 +264,7 @@ mod tests {
         st.ui_target = UiTarget::Operation("Contour1".into());
         st.sync_ops_ui();
         st.op_tab = crate::egui_app::op_tabs::SEC_LEADS;
+        st.op_groups.show_only(st.op_ui.params.kind(), st.op_tab); // #5502
         st.properties_shown = true;
         st
     }
@@ -235,9 +290,11 @@ mod tests {
         assert_eq!(exit.len(), 2, "exit point renders a 2-segment X-cross");
 
         st.op_tab = crate::egui_app::op_tabs::SEC_GEO;
+        st.op_groups.show_only(st.op_ui.params.kind(), st.op_tab);
         assert_eq!(marks(&st, 1.5), (Vec::new(), Vec::new()), "marks hide off the Lead tab");
 
         st.op_tab = crate::egui_app::op_tabs::SEC_LEADS;
+        st.op_groups.show_only(st.op_ui.params.kind(), st.op_tab);
         st.properties_shown = false;
         assert_eq!(marks(&st, 1.5), (Vec::new(), Vec::new()), "marks hide when properties are hidden");
     }

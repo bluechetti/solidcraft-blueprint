@@ -163,13 +163,15 @@ fn open_sample(s: &mut Session, p: &Value) -> Result<Value> {
     let sample = crate::sample::find(name).ok_or_else(|| EngineError::Params(format!("no sample `{name}` (samples: {})", names())))?;
     let mut opened = Session::default();
     if let Some(recipe) = sample.design {
-        opened.design = Some(Arc::new(open_design(&fieldcraft_geometry::script_design(recipe)?)?));
+        let design = open_design(&fieldcraft_geometry::script_design(recipe)?)?;
+        super::instances::sync_model_instances(&mut opened.model, &design, false)?;
+        opened.design = Some(Arc::new(design));
     }
     if let Some(prepare) = sample.prepare {
         opened.run_script(&prepare())?;
     }
     let bodies = opened.design.as_ref().map_or(&[][..], |d| d.bodies.as_slice());
-    let script = (sample.script)(bodies);
+    let script = (sample.script)(bodies)?;
     opened.run_script(&script)?;
     // A sample just opened has nothing to save: it opens again the same way.
     opened.saved_revision = Some(opened.revision);
@@ -422,6 +424,12 @@ impl Session {
                 }
             });
             if let Some(d) = &design {
+                let stored = model.instances().to_vec();
+                if let Err(e) = super::instances::sync_model_instances(&mut model, d, false) {
+                    let _ = model.set_instances(Vec::new());
+                    warnings.push(format!("the design's instances could not be synced ({e})"));
+                }
+                names.instances_changed = stored != model.instances();
                 warnings.extend(
                     d.errors
                         .iter()
@@ -471,8 +479,8 @@ impl Session {
             external: file.external.map(Arc::new),
             design,
             surfaces,
-            sources,
-            journal: file.journal,
+            sources: sources.clone(),
+            journal: file.journal.clone(),
             journal_header: file.journal_header,
             revision: next_revision(),
             saved_view: file.view.clone(),
@@ -484,6 +492,7 @@ impl Session {
             run: file.run,
             ..Session::default()
         };
+        session.populate_embedded_paths(&sources, &file.journal);
         let (_, failed) = super::stitch::restitch_surfaces(&mut session.surfaces, &framed);
         warnings.extend(failed.into_iter().map(|(n, why)| format!("stitch `{n}`: {why}")));
         // The results come back current when the model is still the one they were solved from.
@@ -508,6 +517,7 @@ impl Session {
         opened.crash_journal = self.crash_journal;
         opened.solver_diagnostics = self.solver_diagnostics.take();
         opened.origin = self.origin;
+        opened.usage = self.usage.clone();
         opened.default_units = self.default_units.clone();
         opened.spacemouse = self.spacemouse;
         // The hosts count camera requests across documents.
@@ -1814,6 +1824,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The cantilever with a harmonic step `Shake` (#881): its tip load swept over 0.8 to 1.2 times
+    /// the first natural frequency `f1` in 5 frequencies (the middle one is `f1`), with 2 %
+    /// structural damping.
+    pub(crate) fn shaken_cantilever(s: &mut Session) -> f64 {
+        crate::cmd::solve::tests::cantilever(s);
+        let modes = s.execute("solve.frequency", &json!({"step": "Modes"})).unwrap();
+        let f1 = modes["modes"][0]["frequency"].as_f64().unwrap();
+        s.execute(
+            "model.step.create",
+            &json!({"name": "Shake", "procedure": {"type": "harmonic", "start_hz": 0.8 * f1, "stop_hz": 1.2 * f1, "points": 5,
+                "damping": {"structural": 0.02}}, "boundary_conditions": ["clamp"], "loads": ["push"]}),
+        )
+        .unwrap();
+        f1
+    }
+
+    /// A harmonic step (#881) solves with solve.run, plots its tip's frequency response (peaking
+    /// at the natural frequency, a quarter cycle behind the load there), and reopens from a file
+    /// bit for bit, frames, plot and probe alike.
+    #[test]
+    fn harmonic_results_plot_against_frequency_and_reopen() {
+        use crate::results::Kind;
+        let d = dir("harmonic");
+        let mut s = Session::default();
+        let f1 = shaken_cantilever(&mut s);
+        let run = s.execute("solve.run", &json!({})).unwrap();
+        let procedures: Vec<(&str, &str)> =
+            run["steps"].as_array().unwrap().iter().map(|x| (x["step"].as_str().unwrap(), x["procedure"].as_str().unwrap())).collect();
+        assert_eq!(procedures, [("Bend", "static"), ("Modes", "frequency"), ("Shake", "harmonic")], "{run}");
+        assert_eq!(run["steps"][2]["summary"]["frequencies"].as_array().map(Vec::len), Some(5), "{run}");
+        let solved = s.execute("solve.harmonic", &json!({"step": "Shake"})).unwrap();
+        let frequencies: Vec<f64> = solved["frequencies"].as_array().unwrap().iter().map(|f| f.as_f64().unwrap()).collect();
+        assert_eq!(frequencies.len(), 5, "{solved}");
+        assert!((frequencies[2] / f1 - 1.0).abs() < 1e-12 && (frequencies[4] / (1.2 * f1) - 1.0).abs() < 1e-12, "{solved}");
+        assert!((solved["peak"]["frequency"].as_f64().unwrap() / f1 - 1.0).abs() < 1e-12, "the peak is at f1: {solved}");
+        assert!(matches!(s.latest_result("Shake").map(|(r, _)| r.kind()), Some(Kind::Harmonic(_))));
+
+        // The tip's amplitude against frequency: one point per frequency, peaking at f1.
+        let xy_params = json!({"step": "Shake", "y": {"field": "amplitude", "node": 11}});
+        let xy = s.execute("results.xy", &xy_params).unwrap();
+        assert_eq!(xy["x"]["axis"], "frequency", "{xy}");
+        let x: Vec<f64> = xy["x"]["values"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        let y: Vec<f64> = xy["y"]["values"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        assert_eq!(x, frequencies, "{xy}");
+        let peak = (0..y.len()).max_by(|&a, &b| y[a].total_cmp(&y[b]));
+        assert_eq!(peak, Some(2), "{xy}");
+        assert!(y[2] > 5.0 * y[0] && y[2] > 5.0 * y[4], "a resonance, not a slope: {xy}");
+
+        // At f1 the bending mode lags the load by a quarter cycle: the load pushes along −z, so the
+        // tip's z motion leads −z by −π/2, a phase of +π/2 (the other modes add a little in phase).
+        let probe = s.execute("solve.probe", &json!({"step": "Shake", "nodes": [11], "frame": 2})).unwrap();
+        let node = &probe["nodes"][0];
+        let phase_z = node["phase"][2].as_f64().unwrap();
+        assert!((phase_z - std::f64::consts::FRAC_PI_2).abs() < 0.05, "{probe}");
+        let amplitude: f64 = node["amplitude"].as_array().unwrap().iter().map(|a| a.as_f64().unwrap().powi(2)).sum::<f64>().sqrt();
+        assert!((amplitude / y[2] - 1.0).abs() < 1e-12, "the plot's amplitude is the probe's: {probe}");
+        assert!((probe["frequency"].as_f64().unwrap() / f1 - 1.0).abs() < 1e-12, "{probe}");
+        let frame = s.execute("results.frame", &json!({"step": "Shake", "frame": 2})).unwrap();
+        assert!(s.execute("results.frame", &json!({"step": "Shake", "time": 0.5})).is_err(), "a harmonic frame is picked by `frame`");
+        assert!(s.execute("results.frame", &json!({"step": "Shake", "frame": 5})).is_err());
+
+        let path = d.join("shaken.fieldcraft");
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        let mut t = Session::default();
+        let r = t.execute("file.open", &json!({"path": path})).unwrap();
+        assert_eq!(r["warnings"], json!([]), "{r}");
+        assert!(r["results"].as_array().unwrap().contains(&json!({"step": "Shake", "stale": false})), "{r}");
+        assert!(matches!(t.latest_result("Shake").map(|(r, _)| r.kind()), Some(Kind::Harmonic(_))));
+        assert_eq!(bits(&t, "Shake"), bits(&s, "Shake"));
+        assert_eq!(t.execute("results.xy", &xy_params).unwrap(), xy);
+        assert_eq!(t.execute("solve.probe", &json!({"step": "Shake", "nodes": [11], "frame": 2})).unwrap(), probe);
+        assert_eq!(t.execute("results.frame", &json!({"step": "Shake", "frame": 2})).unwrap(), frame);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// The results fixtures: files whose results.bin this version's encoding wrote, one per kind
     /// of result (crates/engine/tests/results/).
     fn results_fixtures() -> std::path::PathBuf {
@@ -1840,8 +1925,53 @@ mod tests {
         let mut contact = Session::default();
         crate::cmd::solve::tests::pressed_blocks(&mut contact);
         contact.execute("solve.nonlinear", &json!({"step": "Squeeze"})).unwrap();
-        for (s, name) in [(&mut implicit, "cantilever"), (&mut fluid, "couette"), (&mut explicit, "impact"), (&mut contact, "blocks")] {
+        // A harmonic step (since MCRSLT10), with the frequency step its sweep is centred on.
+        let mut harmonic = Session::default();
+        shaken_cantilever(&mut harmonic);
+        harmonic.execute("solve.harmonic", &json!({"step": "Shake"})).unwrap();
+        // A magnetostatic step (since MCRSLT11).
+        let mut magnetic = Session::default();
+        crate::cmd::solve::tests::magnetostatic_plate(&mut magnetic);
+        magnetic.execute("solve.magnetostatic", &json!({"step": "Motor"})).unwrap();
+        // A finite-volume step (since MCRSLT15).
+        let mut finite_volume = crate::fv::case::tests::channel([8, 4, 1]);
+        finite_volume.execute("solve.fluid", &json!({"step": "Flow", "backend": "cpu"})).unwrap();
+        // A driven step (since MCRSLT16): a copper guide's two ports.
+        let mut driven = Session::default();
+        crate::cmd::solve::tests::copper_guide(&mut driven);
+        driven.execute("solve.driven", &json!({"step": "Sweep"})).unwrap();
+        for (s, name) in [
+            (&mut implicit, "cantilever"),
+            (&mut fluid, "couette"),
+            (&mut explicit, "impact"),
+            (&mut contact, "blocks"),
+            (&mut harmonic, "harmonic"),
+            (&mut magnetic, "magnetostatic"),
+            (&mut finite_volume, "finite-volume"),
+            (&mut driven, "driven"),
+        ] {
             s.execute("file.save_as", &json!({"path": d.join(format!("{name}.fieldcraft"))})).unwrap();
+        }
+    }
+
+    /// Files the previous encoding (MCRSLT15) wrote open with their results and no note: this encoding only adds a kind.
+    #[test]
+    fn results_of_the_previous_encoding_open() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/results/MCRSLT15");
+        for (name, steps) in [
+            ("cantilever", &["Bend", "Modes"][..]),
+            ("couette", &["Shear"]),
+            ("impact", &["Impact"]),
+            ("blocks", &["Squeeze"]),
+            ("harmonic", &["Modes", "Shake"]),
+            ("magnetostatic", &["Motor"]),
+            ("finite-volume", &["Flow"]),
+        ] {
+            let bytes = std::fs::read(d.join(format!("{name}.fieldcraft"))).unwrap();
+            let file = fieldcraft_io::read(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(file.results_note.is_none(), "{name}: {:?}", file.results_note);
+            let read: Vec<&str> = file.results.iter().map(|r| r.result.step()).collect();
+            assert_eq!(read, steps, "{name}");
         }
     }
 
@@ -1850,7 +1980,16 @@ mod tests {
     #[test]
     fn results_of_this_encoding_read_back() {
         let d = results_fixtures();
-        for (name, steps) in [("cantilever", &["Bend", "Modes"][..]), ("couette", &["Shear"]), ("impact", &["Impact"]), ("blocks", &["Squeeze"])] {
+        for (name, steps) in [
+            ("cantilever", &["Bend", "Modes"][..]),
+            ("couette", &["Shear"]),
+            ("impact", &["Impact"]),
+            ("blocks", &["Squeeze"]),
+            ("harmonic", &["Modes", "Shake"]),
+            ("magnetostatic", &["Motor"]),
+            ("finite-volume", &["Flow"]),
+            ("driven", &["Sweep"]),
+        ] {
             let bytes = std::fs::read(d.join(format!("{name}.fieldcraft"))).unwrap();
             let file = fieldcraft_io::read(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(file.results_note.is_none(), "{name}: {:?}", file.results_note);
@@ -1868,6 +2007,108 @@ mod tests {
             s.execute("file.open", &json!({"path": d.join(format!("{name}.fieldcraft"))})).unwrap();
             assert_eq!(s.result_steps().count(), steps.len(), "{name}");
         }
+    }
+
+    /// A finite-volume result is saved with its model (kind 8) and opens as the step's current result.
+    #[test]
+    fn a_finite_volume_result_survives_save_and_open() {
+        use fieldcraft_fv::result::{ForceGroup, FvFrame, FvHistory, FvResult, FvStats, Reference, StopReason};
+        let mut s = crate::fv::case::tests::channel([2, 2, 2]);
+        let result = FvResult {
+            step: "Flow".into(),
+            cells: vec![0, 1, 2],
+            nodes: vec![1, 2, 3],
+            frames: vec![FvFrame { time: 0.0, velocity: vec![[1.0, 0.0, 0.0]; 3], pressure: vec![0.0, 0.5, -0.5], vorticity: vec![0.0; 3] }],
+            history: FvHistory {
+                times: vec![0.0],
+                groups: vec![ForceGroup { name: "Wall".into(), about: [0.0; 3], forces: vec![[1.0, 0.0, 0.0]], moments: vec![[0.0; 3]] }],
+                probes: vec![],
+            },
+            reference: Some(Reference { density: 1.2, speed: 1.0, length: 1.0, depth: 1.0, drag: [1.0, 0.0, 0.0], lift: [0.0, 0.0, 1.0] }),
+            stats: FvStats { cells: 3, steps: 1, dt: 1e-3, sound_speed: 340.0, mach: 0.003, line_bound: 1.0, sweeps: 1, backend: "cpu".into() },
+            monitors: vec![],
+            warnings: vec![],
+            stop: StopReason::Completed {},
+            normal: None,
+            wall_cells: Vec::new(),
+        };
+        s.store_result(crate::StepResult::FluidFv(Box::new(result.clone())));
+        let d = dir("fv-result");
+        s.execute("file.save_as", &json!({"path": d.join("flow.fieldcraft")})).unwrap();
+        let mut opened = Session::default();
+        opened.execute("file.open", &json!({"path": d.join("flow.fieldcraft")})).unwrap();
+        let Some((r, current)) = opened.latest_result("Flow") else { panic!("the finite-volume result opens") };
+        assert!(current, "the result is the one solved for this model");
+        assert_eq!(r.as_ref(), &crate::StepResult::FluidFv(Box::new(result)));
+    }
+
+    /// A driven result is saved with its model (kind 9), far field and all, and opens as the
+    /// step's current result; one whose S-matrix does not fit its ports is refused on read.
+    #[test]
+    fn a_driven_result_survives_save_and_open() {
+        use fieldcraft_io::results::{Solved, check};
+        let mut s = Session::default();
+        crate::cmd::solve::tests::copper_guide(&mut s);
+        s.execute("solve.driven", &json!({"step": "Sweep"})).unwrap();
+        let Some(crate::StepResult::Implicit(fieldcraft_solver::StepResult::Driven(solved))) =
+            s.latest_result("Sweep").map(|(r, _)| r.as_ref().clone())
+        else {
+            panic!("solve.driven keeps its result")
+        };
+        // A far field beside the S-matrix, as a step its sources drive would hold.
+        let mut result = solved.clone();
+        result.points[0].far_field = Some(fieldcraft_solver::FarFieldPoint {
+            power: 1e-3,
+            pattern: vec![fieldcraft_solver::PatternPoint {
+                theta: std::f64::consts::FRAC_PI_2,
+                phi: 0.0,
+                e_theta: [1.0, -0.5],
+                e_phi: [0.0, 0.0],
+                directivity: Some(1.5),
+                cross_section: None,
+            }],
+        });
+        s.store_result(crate::StepResult::Implicit(fieldcraft_solver::StepResult::Driven(result.clone())));
+        let d = dir("driven-result");
+        s.execute("file.save_as", &json!({"path": d.join("guide.fieldcraft")})).unwrap();
+        let mut opened = Session::default();
+        opened.execute("file.open", &json!({"path": d.join("guide.fieldcraft")})).unwrap();
+        let Some((r, current)) = opened.latest_result("Sweep") else { panic!("the driven result opens") };
+        assert!(current, "the result is the one solved for this model");
+        assert_eq!(r.as_ref(), &crate::StepResult::Implicit(fieldcraft_solver::StepResult::Driven(result.clone())));
+
+        let refused = |f: &dyn Fn(&mut fieldcraft_solver::DrivenResult)| {
+            let mut bad = result.clone();
+            f(&mut bad);
+            check(&Solved::Implicit(fieldcraft_solver::StepResult::Driven(bad))).is_err()
+        };
+        assert!(check(&Solved::Implicit(fieldcraft_solver::StepResult::Driven(result.clone()))).is_ok());
+        assert!(
+            refused(&|r| {
+                r.points[0].s.pop();
+            }),
+            "an S-matrix a row short"
+        );
+        assert!(refused(&|r| r.points[0].s[0].push([0.0; 2])), "an S-matrix row too long");
+        assert!(refused(&|r| r.points[0].beta.clear()), "no β");
+        assert!(refused(&|r| r.points[0].frequency = f64::NAN), "a frequency that is not a number");
+        assert!(refused(&|r| r.points[0].frequency = -1.0), "a negative frequency");
+        assert!(refused(&|r| r.ports.swap(0, 1)), "ports out of order");
+        assert!(refused(&|r| r.ports[0].width = f64::NAN), "a port width that is not a number");
+        assert!(refused(&|r| r.ports[1].next_cutoff = f64::INFINITY), "an infinite next cutoff");
+        assert!(refused(&|r| r.points[0].s[0][0] = [f64::NAN, 0.0]), "an S-parameter that is not a number");
+        assert!(refused(&|r| r.points[0].beta[0][1] = f64::INFINITY), "an infinite β");
+        let direction = |f: fn(&mut fieldcraft_solver::PatternPoint)| {
+            move |r: &mut fieldcraft_solver::DrivenResult| {
+                if let Some(p) = r.points[0].far_field.as_mut() {
+                    f(&mut p.pattern[0]);
+                }
+            }
+        };
+        assert!(refused(&direction(|p| p.theta = f64::NAN)), "a far-field θ that is not a number");
+        assert!(refused(&direction(|p| p.phi = f64::INFINITY)), "an infinite far-field φ");
+        assert!(refused(&direction(|p| p.e_theta = [0.0, f64::NAN])), "a far-field E_θ that is not a number");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A fluid frame's density is checked where a file is read: one value per cell, and positive
@@ -1911,7 +2152,10 @@ mod tests {
     #[test]
     fn older_result_encodings_open_without_their_results() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/results");
-        for encoding in ["MCRSLT01", "MCRSLT02", "MCRSLT03", "MCRSLT04", "MCRSLT05", "MCRSLT06", "MCRSLT07"] {
+        for encoding in [
+            "MCRSLT01", "MCRSLT02", "MCRSLT03", "MCRSLT04", "MCRSLT05", "MCRSLT06", "MCRSLT07", "MCRSLT08", "MCRSLT09", "MCRSLT10", "MCRSLT11",
+            "MCRSLT12", "MCRSLT13",
+        ] {
             for (name, step) in [("cantilever", "Bend"), ("couette", "Shear"), ("impact", "Impact")] {
                 let bytes = std::fs::read(fixtures.join(encoding).join(format!("{name}.fieldcraft"))).unwrap();
                 let file = fieldcraft_io::read(&bytes).unwrap();

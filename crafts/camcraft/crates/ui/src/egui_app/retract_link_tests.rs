@@ -30,11 +30,13 @@ fn assert_link_planes(ty: OpType, hop: bool) {
     heights.run();
     assert!(heights.query_by_label("Clearance Z").is_some());
     assert_eq!(heights.query_by_label("Retract Z").is_some(), hop);
-    let labels: Vec<_> = crate::interact::overlay_labels(heights.state(), 4.0 / 3.0)
-        .into_iter().map(|(_, _, label)| label).collect();
-    assert!(labels.iter().any(|label| label.contains("Clearance 30.00")), "{labels:?}");
-    assert_eq!(labels.iter().any(|label| label.contains("Retract 25.00")), hop, "{labels:?}");
-    assert_eq!(labels.iter().any(|label| label.contains("Retract")), hop, "{labels:?}");
+    let rows = super::super::heights_key::rows(heights.state());
+    assert!(rows.iter().any(|row| row.name == "Clearance" && row.value == "30.00 mm"), "{rows:?}");
+    assert_eq!(rows.iter().find(|row| row.name == "Retract").map(|row| row.value.as_str()), hop.then_some("25.00 mm"));
+
+    let labels = crate::interact::height_plane_labels(heights.state(), 4.0 / 3.0);
+    assert!(labels.iter().any(|(_, _, name)| *name == "Clearance"), "{labels:?}");
+    assert_eq!(labels.iter().any(|(_, _, name)| *name == "Retract"), hop, "{labels:?}");
 
     let mut leads = Harness::builder()
         .with_size(Vec2::new(600.0, 1200.0))

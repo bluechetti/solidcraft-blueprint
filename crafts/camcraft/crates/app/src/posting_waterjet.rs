@@ -15,10 +15,8 @@ pub(super) fn problems(world: &World) -> Vec<String> {
                 Family::Waterjet => Some(format!(
                     "{name}: waterjet posting is unavailable: standoff height, jet on/off records, pierce dwell records, and waterjet laws are not implemented"
                 )),
-                // #4081: the laser post is the next slice.
-                Family::Laser => Some(format!(
-                    "{name}: laser posting is unavailable: beam on/off records, power records and pierce dwell records are not implemented"
-                )),
+                // #4081: laser work posts through a laser post (`LASER_POSTS`);
+                // the post-serves door refuses each other post by name.
                 _ => None,
             }
         })

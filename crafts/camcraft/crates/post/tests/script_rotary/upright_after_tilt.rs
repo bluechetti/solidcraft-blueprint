@@ -13,9 +13,8 @@
 //! no such program. The engine refuses it by name, because no law makes
 //! a user's own script state the return.
 //!
-//! Gate map: covers assets/posts/fanuc.cps, assets/posts/doosan-dnm.cps,
-//! assets/posts/tormach.cps, assets/posts/mach4.cps (the section opening
-//! after a tilted section), post::dump, post::upright_after_tilt.
+//! Gate map: covers assets/posts/*.cps (including fanuc.cps, doosan-dnm.cps,
+//! grblhal.cps, haas.cps, mach4.cps, tormach.cps), post::dump, post::upright_after_tilt.
 
 use crate::ac_trunnion_support;
 #[path = "upright_after_tilt/program_end.rs"]
@@ -26,8 +25,10 @@ mod tool_change_retract; // #4341: TCPM off before the tool-change retract
 mod setup_change_stop; // #4511: TCPM off before the setup-change lift
 #[path = "upright_after_tilt/doosan_lone_a.rs"]
 mod doosan_lone_a; // #3541: lone A-axis Doosan return order (M11, G00 A0., M10)
+#[path = "upright_after_tilt/probe_and_posts.rs"]
+mod probe_and_posts; // #3580: dynamic shipped post scan and probe openings
 
-use camcraft_post::cl::{CycleKind, Move, MoveKind, Toolpath};
+use camcraft_post::cl::{Move, MoveKind, Toolpath};
 use camcraft_post::geometry::Point3;
 use camcraft_post::post::{self, cnc, engine, Dump};
 use serde_json::json;
@@ -240,9 +241,29 @@ fn tormach_states_upright_after_an_indexed_section() {
     );
     for tool in [1, 2] {
         let mut r = dump_of(&tilted, "Lean1", 1);
-        r.extend(dump_of(&upright_path(), "Flat2", tool));
+        let mut flat = dump_of(&upright_path(), "Flat2", tool);
+        post::set_section_mode(&mut flat, post::SectionMode::ThreeAxis);
+        r.extend(flat);
         let out = engine::run(&read("assets/posts/tormach.cps"), &m, &cnc::serialize(&r)).expect("tormach posts");
         assert_returns("tormach", &out, 'A', &format!("tool {tool}"));
+    }
+}
+
+/// #1984: Haas indexes an A about X (3+1) the same way: `G53 G0 Z`, then
+/// `G0 A0` at the next upright section.
+#[test]
+fn haas_states_upright_after_an_indexed_section() {
+    let (s, c) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
+    let lean = [0.0, -s, c];
+    let tilted = Toolpath::new(upright_path().moves.iter().map(|m| m.with_axis(lean)).collect());
+    let m = post::machine::mirror(
+        &camcraft_post::machine::parse_mch(&read("assets/machines/haas-vf2-hrt210.mch")).expect("VF-2 + HRT210"),
+    );
+    for tool in [1, 2] {
+        let mut r = dump_of(&tilted, "Lean1", 1);
+        r.extend(dump_of(&upright_path(), "Flat2", tool));
+        let out = engine::run(&read("assets/posts/haas.cps"), &m, &cnc::serialize(&r)).expect("haas posts");
+        assert_returns("haas", &out, 'A', &format!("tool {tool}"));
     }
 }
 
@@ -275,16 +296,10 @@ fn mach4_states_upright_after_an_indexed_section() {
     }
 }
 
-/// Each shipped post that writes tilted moves declares the return.
+/// Each shipped post that accepts a tilted record declares `uprightReturn = true`.
 #[test]
 fn each_shipped_rotary_post_declares_upright_after_tilt() {
-    for stem in ["fanuc", "doosan-dnm", "mach4", "tormach"] {
-        let cps = read(&format!("assets/posts/{stem}.cps"));
-        assert!(
-            cps.lines().any(|l| l.trim_start().starts_with("uprightReturn = true;")),
-            "{stem}.cps declares uprightReturn = true"
-        );
-    }
+    probe_and_posts::assert_each_shipped_rotary_post_declares_upright_after_tilt();
 }
 
 /// A user's copy of a shipped post without the declaration.
@@ -331,68 +346,5 @@ fn a_script_without_upright_after_tilt_posts_a_program_with_no_return_to_state()
     ] {
         let out = run_undeclared("fanuc", &r);
         assert!(!out.warnings.iter().any(|w| w.contains("uprightReturn")), "{case}: {:?}", out.warnings);
-    }
-}
-
-/// The upright section of `dump_of(&upright_path(), ..)` with its moves
-/// replaced by a drill cycle (it states no rotary angle) and then `rest`.
-/// `at` is the stream-global move index the cycle anchors at (the
-/// engine seats each cycle in the section that owns that index).
-fn cycle_section(op: &str, at: usize, rest: Vec<cnc::Record>) -> Vec<cnc::Record> {
-    let cycle = cnc::Record::Cycle(cnc::CycleRec {
-        kind: CycleKind::Drill,
-        x: 10.0,
-        y: 10.0,
-        r_z: 2.0,
-        bottom_z: -5.0,
-        entry_z: 0.0,
-        peck: 0.0,
-        dwell: 0.0,
-        first_move: at,
-        feed: Some(100.0),
-    });
-    let mut out = Vec::new();
-    let mut placed = false;
-    for r in dump_of(&upright_path(), op, 1) {
-        if matches!(r, cnc::Record::Move(_)) {
-            if !placed {
-                out.push(cycle.clone());
-                out.extend(rest.iter().cloned());
-                placed = true;
-            }
-            continue;
-        }
-        out.push(r);
-    }
-    assert!(placed, "the upright section has moves to replace");
-    out
-}
-
-/// #3501 review: a canned cycle is motion. A cycle-only section after a
-/// tilt, and a cycle before a later move that states zero angles, both
-/// open at the old lean.
-#[test]
-fn a_cycle_that_opens_an_upright_section_after_a_tilt_is_refused_by_name() {
-    let zero = cnc::Record::Move(cnc::MoveRec {
-        kind: MoveKind::Rapid,
-        x: 10.0,
-        y: 10.0,
-        z: 20.0,
-        feed: None,
-        center: None,
-        ccw: false,
-        plane: Default::default(),
-        abc: Some([0.0; 3]),
-    });
-    for (case, rest) in [("cycle only", vec![]), ("cycle, then a stated zero", vec![zero])] {
-        let lean = dump_of(&tilted_path(), "Lean1", 1);
-        let at = lean.iter().filter(|r| matches!(r, cnc::Record::Move(_))).count();
-        let r = [lean, cycle_section("FlatDrill", at, rest)].concat();
-        let out = run_undeclared("fanuc", &r);
-        assert!(
-            out.warnings.iter().any(|w| w.contains("uprightReturn") && w.contains("\"FlatDrill\"") && w.contains("\"Lean1\"")),
-            "{case}: the engine refuses the cycle section by name: {:?}",
-            out.warnings
-        );
     }
 }

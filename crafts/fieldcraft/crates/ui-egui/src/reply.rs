@@ -23,10 +23,15 @@ pub struct Reply {
     pub label: String,
     pub params: Value,
     pub value: Value,
+    pub can_rerun: bool,
 }
 
 /// The solvers whose reply is a step's summary ([`solve_summary`]).
-const SOLVES: [&str; 6] = ["solve.static", "solve.nonlinear", "solve.heat", "solve.frequency", "solve.buckle", "solve.explicit"];
+const SOLVES: [&str; 7] =
+    ["solve.static", "solve.nonlinear", "solve.heat", "solve.frequency", "solve.buckle", "solve.explicit", "solve.implicit_dynamic"];
+
+/// Commands whose reply never offers "Run again": clearing meshes fails on the bodies it just cleared.
+pub const NO_RERUN: [&str; 1] = ["mesh.clear"];
 
 /// Replies that only read the model, refreshed when it changes; any other reply closes then.
 pub const LIVE: [&str; 3] = ["model.check", "model.activity", "geometry.defeature.propose"];
@@ -123,10 +128,26 @@ pub fn sentence(command: &str, v: &Value) -> Option<String> {
             let units = v["units"].as_str().map(|u| format!(", {u}")).unwrap_or_default();
             Some(format!("Wrote {} ({name}{units})", file()?))
         }
+        "results.fluid.forces" => forces_sentence(v),
         "edit.undo" => v["undone"].as_str().map(|c| format!("Undid {}", crate::command_label(c))),
         "edit.redo" => v["redone"].as_str().map(|c| format!("Redid {}", crate::command_label(c))),
+        "edit.journal.step" => v["command"].as_str().map(|c| format!("Updated {}", crate::command_label(c))),
         _ => None,
     }
+}
+
+/// `results.fluid.forces`' sentence: the start time of the average in the reply's time unit, the rule it came from and
+/// the walls averaged.
+fn forces_sentence(v: &Value) -> Option<String> {
+    let from = v.get("from").and_then(Value::as_f64)?;
+    let unit = v.pointer("/units/time").and_then(Value::as_str);
+    let rule = match v.get("from_rule").and_then(Value::as_str) {
+        Some("start-up ramp") => " (after the start-up ramp)",
+        _ => "",
+    };
+    let walls = v["walls"].as_array().map_or(0, Vec::len);
+    let plural = if walls == 1 { "" } else { "s" };
+    Some(format!("Forces averaged from t = {}{rule} on {walls} wall{plural}", with_unit(number(from), unit)))
 }
 
 /// The status line after `command` changed the model or the display, written for the person
@@ -174,6 +195,14 @@ pub fn done(command: &str, label: &str, params: &Value, v: &Value) -> String {
             Some(n) => format!("Traced {}", plural(n, "streamline")),
             None => "Streamlines off".to_string(),
         }),
+        "results.view.save" => match (v["vorticity_range"].as_f64(), v["bound"].as_f64()) {
+            (Some(multiple), Some(bound)) => {
+                let unit = v.pointer("/units/strain_rate").and_then(Value::as_str).unwrap_or("1/s");
+                let q = crate::describe::quantity;
+                Some(format!("Saved ±{} U/D = ±{} {unit} into {}", q(multiple), q(bound), v["step"].as_str().unwrap_or(step)))
+            }
+            _ => None,
+        },
         "results.clear" => Some("Back to the model".to_string()),
         "results.xy" => {
             let points = v.get("points").and_then(Value::as_u64).unwrap_or(0);
@@ -185,7 +214,7 @@ pub fn done(command: &str, label: &str, params: &Value, v: &Value) -> String {
             label.map(|l| format!("Opened the {l} sample"))
         }
         "solve.run" => v.get("steps").and_then(Value::as_array).map(|s| format!("Solved {}", plural(s.len() as u64, "step"))),
-        "edit.undo" | "edit.redo" => sentence(command, v),
+        "edit.undo" | "edit.redo" | "edit.journal.step" => sentence(command, v),
         c if c.starts_with("solve.") => Some(format!("Solved {step}", step = params["step"].as_str().unwrap_or("the step"))),
         _ => None,
     };
@@ -286,6 +315,8 @@ enum Act {
         name: String,
         features: Vec<u64>,
     },
+    /// Switch a linear static step to a small-sliding, one-increment nonlinear static step.
+    MakeStepNonlinear(String),
 }
 
 /// The reply's section of the context panel.
@@ -296,7 +327,7 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
     // longest key.
     kit::scope(ui, |ui| {
         ui.add_space(4.0);
-        if reply.command != "mesh.clear"
+        if reply.can_rerun
             && kit::button(ui, "Run again", kit::Button::Normal)
                 .backing_on_hover_text(format!("{} again, with the same parameters", reply.label))
                 .clicked()
@@ -317,6 +348,7 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
             "model.activity" => activity(ui, t, &reply.value),
             "geometry.bodies" => bodies(ui, t, &reply.value, app.session.units(), &mut acts),
             "mesh.quality" => quality(ui, t, &reply.value, app.session.units(), &mut acts),
+            "model.fluid_region.check" => fluid_check(ui, t, &reply.value),
             "geometry.defeature.propose" => defeature_list(ui, t, &reply.value, app.session.units(), &mut acts),
             "geometry.features" => {
                 let hovered = feature_graph(ui, t, &reply.value, &app.features_open, &mut acts);
@@ -368,6 +400,9 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                     }
                 }
                 let _ = set_defeature(app, &name, all);
+            }
+            Act::MakeStepNonlinear(step) => {
+                let _ = app.make_step_nonlinear(&step);
             }
         }
     }
@@ -578,6 +613,11 @@ fn model_fix(message: &str) -> Option<(&'static str, Act)> {
     }
 }
 
+/// Whether a `model.check` diagnostic is about contact in a linear static step.
+fn is_contact_linear_step_diagnostic(message: &str) -> bool {
+    message.contains(fieldcraft_model::check::CONTACT_LINEAR_STEP_HINT)
+}
+
 /// Check Model: each diagnostic with its severity, the item it is about and its message, and a
 /// button to where it is fixed.
 fn diagnostics(app: &ModelApp, ui: &mut egui::Ui, v: &Value, acts: &mut Vec<Act>) {
@@ -592,9 +632,10 @@ fn diagnostics(app: &ModelApp, ui: &mut egui::Ui, v: &Value, acts: &mut Vec<Act>
         let message = d["message"].as_str().unwrap_or_default();
         let (status, tip) = if error { (kit::CheckStatus::Error, "Error: blocks solving") } else { (kit::CheckStatus::Warning, "Warning") };
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            if let Some((kind, name)) = subject_definition(app, subject) {
+            let def = subject_definition(app, subject);
+            if let Some((kind, name)) = &def {
                 if kit::button(ui, "Show", kit::Button::Small).backing_on_hover_text(format!("Select {subject} to see and edit it")).clicked() {
-                    acts.push(Act::Select(kind, name));
+                    acts.push(Act::Select(*kind, name.clone()));
                 }
             } else if subject == "model"
                 && let Some((text, act)) = model_fix(message)
@@ -605,6 +646,18 @@ fn diagnostics(app: &ModelApp, ui: &mut egui::Ui, v: &Value, acts: &mut Vec<Act>
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 kit::check_status_line(ui, &format!("fc_check:{i}"), subject, status).backing_on_hover_text(tip);
                 kit::text(ui, message, kit::Text::Report("fc_check:message", false));
+                if let Some((Def::Step, step_name)) = &def
+                    && is_contact_linear_step_diagnostic(message)
+                    && app.session.model.step(step_name).is_some_and(|s| matches!(s.procedure, fieldcraft_model::Procedure::Static {}))
+                {
+                    ui.add_space(4.0);
+                    if kit::button(ui, format!("Switch `{step_name}` to nonlinear static"), kit::Button::Normal)
+                        .backing_on_hover_text("Change this step's procedure to nonlinear static (small sliding, one increment)")
+                        .clicked()
+                    {
+                        acts.push(Act::MakeStepNonlinear(step_name.clone()));
+                    }
+                }
             });
         });
         if i + 1 < list.len() {
@@ -716,6 +769,88 @@ fn quality(ui: &mut egui::Ui, t: &Tokens, v: &Value, units: &DisplaySystem, acts
         let text: Vec<String> =
             skipped.iter().map(|(k, n)| format!("{k}: {}", n.as_u64().map_or_else(|| crate::context::value_text(n), count))).collect();
         kit::status_line(ui, &format!("Not measured: {}", text.join(", ")), kit::StatusTone::Dim);
+    }
+}
+
+/// A check row's tone, from its status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Ok,
+    Warn,
+    Error,
+}
+
+/// One check row as shown: its label, its value with the unit of its quantity, its tone and its note.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckLine {
+    pub label: String,
+    pub value: String,
+    pub tone: Tone,
+    pub note: String,
+}
+
+/// The quantity a check's dimensional value (its key in `values`) is shown in.
+fn check_quantity(key: &str) -> Option<&'static str> {
+    use fieldcraft_model::units::Quantity as Q;
+    Some(match key {
+        "cell_volume_min" | "cell_volume_max" => Q::Volume.name(),
+        "depth" => Q::Length.name(),
+        "max_non_orthogonality" => Q::Angle.name(),
+        "sound_speed" => Q::Velocity.name(),
+        "time_step" | "ramp" | "end_time" => Q::Time.name(),
+        _ => return None,
+    })
+}
+
+/// `model.fluid_region.check`'s rows as shown: errors first, then warnings, then the rest, each group in the reply's order.
+pub fn check_lines(v: &Value) -> Vec<CheckLine> {
+    let mut lines: Vec<CheckLine> = v
+        .get("rows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let label = r.get("label")?.as_str()?.to_string();
+            let tone = match r.get("status")?.as_str()? {
+                "ok" => Tone::Ok,
+                "warn" => Tone::Warn,
+                _ => Tone::Error,
+            };
+            let value = match (r.get("value").and_then(Value::as_f64), r.get("of").and_then(Value::as_str)) {
+                (Some(x), _) => number(x),
+                (None, Some(key)) => {
+                    let unit = check_quantity(key).and_then(|q| v.pointer(&format!("/units/{q}"))).and_then(Value::as_str);
+                    v.pointer(&format!("/values/{key}")).and_then(Value::as_f64).map_or_else(String::new, |x| with_unit(number(x), unit))
+                }
+                _ => String::new(),
+            };
+            let note = r.get("note").and_then(Value::as_str).unwrap_or_default().to_string();
+            Some(CheckLine { label, value, tone, note })
+        })
+        .collect();
+    lines.sort_by_key(|l| match l.tone {
+        Tone::Error => 0,
+        Tone::Warn => 1,
+        Tone::Ok => 2,
+    });
+    lines
+}
+
+fn tone_color(t: &Tokens, tone: Tone) -> egui::Color32 {
+    match tone {
+        Tone::Ok => t.ok,
+        Tone::Warn => t.warm,
+        Tone::Error => t.error,
+    }
+}
+
+/// `model.fluid_region.check`'s reply: a row per check, its value in its tone, its note on hover; errors first.
+fn fluid_check(ui: &mut egui::Ui, t: &Tokens, v: &Value) {
+    for line in check_lines(v) {
+        kit::row(ui, &line.label, |ui| {
+            let response = ui.add(egui::Label::new(RichText::new(&line.value).color(tone_color(t, line.tone))));
+            if line.note.is_empty() { response } else { response.on_hover_text(&line.note) }
+        });
     }
 }
 
@@ -1108,6 +1243,31 @@ mod tests {
 
     use super::*;
 
+    /// A check's rows list the errors first, each with its tone, and a dimensional value in the reply's unit.
+    /// The forces toast says from when the average runs and on how many walls, in the reply's time unit.
+    #[test]
+    fn the_forces_toast_says_from_when_and_on_which_walls() {
+        let v = json!({"from": 1.435, "from_rule": "start-up ramp", "units": {"time": "s"}, "walls": [{"wall": "cylinder"}]});
+        assert_eq!(sentence("results.fluid.forces", &v).as_deref(), Some("Forces averaged from t = 1.435 s (after the start-up ramp) on 1 wall"));
+        let given = json!({"from": 0.0, "from_rule": "given", "units": {"time": "s"}, "walls": [{"wall": "a"}, {"wall": "b"}]});
+        assert_eq!(sentence("results.fluid.forces", &given).as_deref(), Some("Forces averaged from t = 0 s on 2 walls"));
+    }
+
+    #[test]
+    fn the_check_lists_errors_first_with_tones_and_units() {
+        let v = json!({"ok": false, "rows": [
+            {"id": "cells", "label": "Cells", "value": 8, "status": "ok", "note": ""},
+            {"id": "convective_number", "label": "Convective number", "value": 0.7, "status": "warn", "note": "above a half"},
+            {"id": "viscous_number", "label": "Viscous number", "value": 2.5, "status": "error", "note": "refused"},
+            {"id": "time_step", "label": "Time step", "of": "time_step", "status": "ok", "note": "viscous limit"}],
+            "values": {"time_step": 0.0018}, "units": {"time": "ms"}});
+        let lines = check_lines(&v);
+        assert_eq!(lines.iter().map(|l| l.tone).collect::<Vec<_>>(), [Tone::Error, Tone::Warn, Tone::Ok, Tone::Ok]);
+        assert_eq!(lines[0].label, "Viscous number");
+        assert_eq!(lines[1].note, "above a half");
+        assert_eq!(lines[3].value, format!("{} ms", number(0.0018)));
+    }
+
     /// Saving, writing a deck, undo and redo say what they did in one sentence, never the
     /// reply's raw fields (A4-6).
     #[test]
@@ -1120,6 +1280,15 @@ mod tests {
         assert_eq!(sentence("deck.write", &deck).as_deref(), Some("Wrote box.k (LS-DYNA, mm-t-s-N-MPa)"));
         assert_eq!(sentence("edit.undo", &json!({"undone": "mesh.hex.octree", "undo": 0, "redo": 1})).as_deref(), Some("Undid Octree Hex Mesh"));
         assert_eq!(sentence("edit.redo", &json!({"redone": "mesh.hex.octree", "undo": 1, "redo": 0})).as_deref(), Some("Redid Octree Hex Mesh"));
+        assert_eq!(
+            done(
+                "results.view.save",
+                "Save View",
+                &json!({}),
+                &json!({"step": "Flow", "vorticity_range": 3.0, "bound": 45.2, "units": {"strain_rate": "1/s"}})
+            ),
+            "Saved ±3 U/D = ±45.2 1/s into Flow"
+        );
         assert_eq!(done("edit.undo", "Undo", &json!({}), &json!({"undone": "mesh.hex.octree"})), "Undid Octree Hex Mesh");
         assert_eq!(sentence("model.info", &json!({})), None);
     }
@@ -1229,7 +1398,7 @@ mod tests {
     fn reply_rows_share_one_value_column() {
         let mut app = ModelApp::new(fieldcraft_engine::Session::default());
         let value = json!({"nodes": 12, "elements": 4, "boundary conditions": 2, "steps": 1});
-        app.reply = Some(Reply { command: "model.info".into(), label: "Model Info".into(), params: json!({}), value });
+        app.reply = Some(Reply { command: "model.info".into(), label: "Model Info".into(), params: json!({}), value, can_rerun: true });
         let t = Tokens::get(false);
         let ctx = egui::Context::default();
         for _ in 0..2 {
@@ -1250,7 +1419,8 @@ mod tests {
     #[test]
     fn run_again_is_the_kits_ordinary_button() {
         let mut app = ModelApp::new(fieldcraft_engine::Session::default());
-        app.reply = Some(Reply { command: "model.info".into(), label: "Model Info".into(), params: json!({}), value: json!({"nodes": 1}) });
+        app.reply =
+            Some(Reply { command: "model.info".into(), label: "Model Info".into(), params: json!({}), value: json!({"nodes": 1}), can_rerun: true });
         let t = Tokens::get(false);
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| show(&mut app, ui, &t));

@@ -18,9 +18,11 @@ mod unit;
 
 pub use dimension::Dimension;
 pub use display::{DisplaySystem, Preset};
-pub use geometry::{MIN_GEOMETRY_LENGTH, geometry_amount, geometry_frame, min_geometry_length};
+pub use geometry::{
+    MIN_GEOMETRY_LENGTH, geometry_amount, geometry_frame, geometry_length, geometry_point, min_geometry_length, to_geometry_length, to_geometry_point,
+};
 pub use quantity::{Quantity, Typed, ValueInput, WithUnit, format_number};
-pub use unit::{CELSIUS_ZERO, Unit};
+pub use unit::{CELSIUS_ZERO, STANDARD_GRAVITY, Unit};
 
 /// Why a unit or a value with a unit was refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -66,6 +68,12 @@ pub fn kelvin_to_celsius(kelvin: f64) -> f64 {
 /// An absolute temperature in degrees Celsius as kelvin.
 pub fn celsius_to_kelvin(celsius: f64) -> f64 {
     decimal::add(celsius, unit::CELSIUS_ZERO)
+}
+
+/// An angle in radians as degrees, for a reply or a file whose format fixes degrees (an
+/// S-parameter's phase, a Touchstone file's angles, a far field's directions).
+pub fn radians_to_degrees(radians: f64) -> f64 {
+    radians / unit::DEGREE
 }
 
 /// A warning when `si`, a value of quantity `q` called `what`, lies outside `lo..=hi` (SI): a

@@ -1,4 +1,5 @@
-//! #1805: exact carry refuses work that exceeds its explicit budgets.
+//! #1805: exact carry past its explicit budgets takes the column hull, never the raw
+//! block; an invalid sweep is refused and leaves the stock as it was.
 //! Provenance: our own stock and outside-cut fixtures at the budget limits.
 //! Gate map (#1805): covers camcraft_sim::stock_sim (carry_exact, carry_history).
 
@@ -26,45 +27,50 @@ fn cut(stock: &mut CarriedStock, moves: &[Move]) {
         .expect("valid cuts outside stock");
 }
 
-#[test]
-fn exact_side_carry_refuses_an_excessive_read_before_building_the_lattice() {
-    // Four million columns, with three retained cuts, need sixteen million
-    // reads. Each axis itself remains below the 4096-cell lattice limit.
+/// A `size` cube on the floor, cut `n` times well clear of it along the
+/// new tool axis, across every turned column (the cuts are retained and
+/// read on every column, the stock is untouched), carried side-on.
+fn outside_cuts_then_side(size: f64, n: usize) -> Body {
     let mut stock = CarriedStock::Column(Body::on_floor(
-        Dexel::block(0.0, 0.0, 2000.0, 2000.0, 2000.0, 1.0).expect("large sparse block"),
+        Dexel::block(0.0, 0.0, size, size, size, 1.0).expect("block"),
         0.0,
     ));
     let outside = Move::new(
         MoveKind::Feed,
-        Point3::new(2100.0, 2100.0, 0.0),
-        Point3::new(2101.0, 2100.0, 0.0),
+        Point3::new(0.0, size + 100.0, 0.0),
+        Point3::new(size, size + 100.0, 0.0),
         Some(300.0),
     );
-    cut(&mut stock, &[outside; 3]);
-    assert_eq!(
-        stock.carry_through(&side()).err().as_deref(),
-        Some("exact side-on carry exceeds its read budget - use a coarser stock grid")
+    cut(&mut stock, &vec![outside; n]);
+    stock
+        .carry_through(&side())
+        .expect("past the exact budgets the column hull carries")
+        .into_body()
+        .expect("body")
+}
+
+#[test]
+fn past_the_read_budget_the_side_carry_takes_the_column_hull() {
+    // Ten thousand turned columns, with a thousand and one retained cuts,
+    // need just over ten million reads. Refused, the app judged the next
+    // setup against the raw block; the column hull holds the whole cube.
+    let body = outside_cuts_then_side(100.0, 1_001);
+    assert!(
+        (body.volume() - 1.0e6).abs() < 1e-6,
+        "volume {}",
+        body.volume()
     );
 }
 
 #[test]
-fn exact_side_carry_refuses_a_ray_with_too_many_retained_cuts() {
+fn a_ray_past_its_budget_takes_the_column_hull() {
     // The one-column read stays below the overall read budget. The cuts
     // miss the stock, so the ray remains occupied until its budget ends.
-    let mut stock = CarriedStock::Column(Body::on_floor(
-        Dexel::block(0.0, 0.0, 1.0, 1.0, 1.0, 1.0).expect("one-cell block"),
-        0.0,
-    ));
-    let outside = Move::new(
-        MoveKind::Feed,
-        Point3::new(3.0, 3.0, 0.0),
-        Point3::new(4.0, 3.0, 0.0),
-        Some(300.0),
-    );
-    cut(&mut stock, &vec![outside; 100_001]);
-    assert_eq!(
-        stock.carry_through(&side()).err().as_deref(),
-        Some("exact side-on carry exhausted its ray budget")
+    let body = outside_cuts_then_side(1.0, 100_001);
+    assert!(
+        (body.volume() - 1.0).abs() < 1e-9,
+        "volume {}",
+        body.volume()
     );
 }
 

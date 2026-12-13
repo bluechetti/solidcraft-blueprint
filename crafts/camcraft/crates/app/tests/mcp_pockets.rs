@@ -146,7 +146,8 @@ fn slot_with_cells(cell: f64) -> camcraft_app::geometry::Mesh {
 
 /// #2440: holes through a slot's floor do not hide the slot - the slot
 /// reads open at both ends at its full width, and `create` makes a Slot
-/// that generates. The holes are inner rings of the floor (`islands`).
+/// that generates. The holes are inner rings of the floor with nothing
+/// above it: `holes`, not `islands` (#5182).
 #[test]
 fn a_slot_with_holes_through_its_floor_is_still_a_slot() {
     let (mut c, dir) = job("slot-holes", &slot_with_cells(2.0));
@@ -154,7 +155,7 @@ fn a_slot_with_holes_through_its_floor_is_still_a_slot() {
     let features = got["features"].as_array().cloned().unwrap_or_default();
     let (i, f) = features.iter().enumerate().find(|(_, f)| f["floor_z"] == json!(10.0)).expect("the slot floor is listed");
     assert_eq!(f["kind"], json!("slot"), "{got}");
-    assert_eq!(f["islands"], json!(2), "{f}");
+    assert_eq!((f["islands"].clone(), f["holes"].clone()), (json!(0), json!(2)), "{f}");
     assert_eq!(f["slot"]["ends"], json!(["open", "open"]), "{f}");
     assert_eq!(f["slot"]["width"], json!(10.0), "{f}");
     assert_eq!((f["top_z"].clone(), f["depth"].clone()), (json!(20.0), json!(10.0)), "{f}");
@@ -289,7 +290,8 @@ fn a_slot_with_a_hole_tangent_to_its_wall_is_still_a_slot() {
     let features = got["features"].as_array().cloned().unwrap_or_default();
     let (i, f) = features.iter().enumerate().find(|(_, f)| f["floor_z"] == json!(10.0)).expect("the slot floor is listed");
     assert_eq!(f["kind"], json!("slot"), "{got}");
-    assert_eq!(f["islands"], json!(1), "{f}");
+    // #5182: the hole holds nothing above the floor - a hole, not an island.
+    assert_eq!((f["islands"].clone(), f["holes"].clone()), (json!(0), json!(1)), "{f}");
     assert_eq!(f["slot"]["ends"], json!(["open", "open"]), "{f}");
     assert_eq!(f["slot"]["width"], json!(10.0), "{f}");
     assert_eq!(f["slot"]["length"], json!(40.0), "{f}");

@@ -66,7 +66,7 @@ impl Shell {
             icons,
             viewport_points,
             left_press,
-            scene_digest,
+            scene_gate,
             exit_requested,
             frame_watch,
             next_repaint,
@@ -99,7 +99,7 @@ impl Shell {
             return;
         };
 
-        view_pass::sync_scene(view, device, queue, &scene, scene_digest);
+        view_pass::sync_scene(view, device, queue, &scene, scene_gate);
 
         // #4563: the user's UI scale reaches egui before this frame starts.
         ui_scale::apply(egui_ctx, state.ui_scale);
@@ -108,8 +108,10 @@ impl Shell {
         // #1696: deliver the finished pictures before drawing the report.
         capture.drain(state);
 
-        // Size the 3D target from last frame's layout, like the imgui shell.
-        let want = view_pass::target_extent(*viewport_points, scale);
+        // Size the 3D target from last frame's layout, like the imgui shell:
+        // the ground under the cards when the view lies in it (#5354).
+        let points = super::super::view_lens::target_points(state.viewport_rect, state.ground_rect, *viewport_points);
+        let want = view_pass::target_extent(points, scale);
         if view_pass::fit_target(view, device, want) {
             // Rebind the SAME egui texture id to the recreated view.
             renderer.update_egui_texture_from_wgpu_texture(
@@ -119,6 +121,8 @@ impl Shell {
                 tex_id,
             );
         }
+        // #5354 review: the frame's ONE lens decision, for the target as sized.
+        super::super::view_lens::settle(state, view.extent());
 
         // Icons decode once, on the first frame that reaches this point -
         // the GPU-backed one. The deltas they queue ride the drain below

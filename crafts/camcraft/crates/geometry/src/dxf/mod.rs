@@ -21,13 +21,15 @@ mod pairs;
 mod polyline;
 mod reader;
 mod types;
-mod units;
 mod writer;
 
+pub use crate::drawing::{
+    Drawing as Document, Entity2D as Primitive, ImportLimits as Limits, ImportSummary, Layer,
+    LayeredEntity as LayeredPrimitive, TextAnnotation, Unit, Units,
+};
 pub use curves::{CURVE_MAX_RADIUS_MM, CURVE_TOLERANCE_MM};
-pub use insert::MAX_BLOCK_DEPTH;
 pub use document_writer::{write, write_bytes};
+pub use insert::MAX_BLOCK_DEPTH;
 pub use reader::{parse, parse_with_limits};
-pub use types::*;
-pub use units::{Unit, Units};
+pub use types::{DxfError, ZERO_LENGTH_SEGMENT};
 pub use writer::{ExportEntity, to_text};

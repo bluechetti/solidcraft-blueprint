@@ -13,7 +13,7 @@ use crate::{cargo, root};
 pub enum Tier {
     /// The tests that are not ignored: the trunk gate.
     Gate,
-    /// The ignored tests but the nightly ones: the heavy job.
+    /// The ignored tests but the nightly ones: the monthly heavy run.
     Heavy,
     /// The ignored tests named `nightly_*` (an hour or more each): the nightly-tests workflow.
     Nightly,
@@ -63,14 +63,15 @@ fn binary(b: &TestBin) -> Command {
 
 /// Build the tests of `packages` (every workspace package when empty) with `cargo_args` (e.g. `--locked`) and run
 /// them in `tier`. The gate passes `test_args` to libtest; the heavy and nightly tiers take them as
-/// name filters that narrow the tier. `side` jobs (the doc tests) run alongside the heavy tier. Each
-/// job prints a line when it ends; a failure prints its whole output.
+/// name filters that narrow the tier. `side` jobs (the gate's wasm check, the heavy tier's doc tests)
+/// run alongside in every tier, and a failed one fails the run. Each job prints a line when it ends;
+/// a failure prints its whole output.
 pub fn run(tier: Tier, packages: &[&str], cargo_args: &[&str], test_args: &[&str], side: Vec<(String, Command)>) -> Result<(), String> {
     let bins = build(packages, cargo_args)?;
     let start = Instant::now();
     let failed = match tier {
         Tier::Gate => {
-            let jobs = bins
+            let mut jobs: Vec<(String, Command)> = bins
                 .iter()
                 .map(|b| {
                     let mut c = binary(b);
@@ -78,6 +79,7 @@ pub fn run(tier: Tier, packages: &[&str], cargo_args: &[&str], test_args: &[&str
                     (b.label.clone(), c)
                 })
                 .collect();
+            jobs.extend(side);
             parallel(jobs)
         }
         Tier::Heavy => {
@@ -94,7 +96,11 @@ pub fn run(tier: Tier, packages: &[&str], cargo_args: &[&str], test_args: &[&str
             jobs.extend(side);
             parallel(jobs)
         }
-        Tier::Nightly => nightly(&bins, test_args)?,
+        Tier::Nightly => {
+            let mut failed = nightly(&bins, test_args)?;
+            failed.extend(parallel(side));
+            failed
+        }
     };
     println!("test: {} binaries in {:.1}s", bins.len(), start.elapsed().as_secs_f64());
     if failed.is_empty() { Ok(()) } else { Err(format!("failed: {}", failed.join(", "))) }
@@ -217,10 +223,40 @@ fn build(packages: &[&str], cargo_args: &[&str]) -> Result<Vec<TestBin>, String>
     Ok(bins)
 }
 
-/// The doc tests (`cargo test --doc`), to run as a side job.
-pub fn doc_tests(cargo_args: &[&str], test_args: &[&str]) -> (String, Command) {
+/// The command line of `xtask test`, split at the first `--` into the cargo part (`-p`/`--package
+/// <crate>`, repeatable, are taken out as the packages; the rest are cargo args) and the test args.
+pub struct TestArgs<'a> {
+    pub packages: Vec<&'a str>,
+    pub cargo_args: Vec<&'a str>,
+    pub test_args: Vec<&'a str>,
+}
+
+/// Split `args` (after the tier flag). A `-p` or `--package` without a crate name is an error.
+pub fn split_args<'a>(args: &[&'a str]) -> Result<TestArgs<'a>, String> {
+    let (cargo_part, test_args) = args.iter().position(|a| *a == "--").map_or((args, &[][..]), |i| (&args[..i], &args[i + 1..]));
+    let (mut packages, mut cargo_args) = (Vec::new(), Vec::new());
+    let mut it = cargo_part.iter().copied();
+    while let Some(a) = it.next() {
+        if a == "-p" || a == "--package" {
+            packages.push(it.next().ok_or_else(|| format!("test: `{a}` needs a crate name"))?);
+        } else {
+            cargo_args.push(a);
+        }
+    }
+    Ok(TestArgs { packages, cargo_args, test_args: test_args.to_vec() })
+}
+
+/// The doc tests (`cargo test --doc`) of `packages` (the workspace when empty), to run as a side job.
+pub fn doc_tests(packages: &[&str], cargo_args: &[&str], test_args: &[&str]) -> (String, Command) {
     let mut c = cargo();
-    c.args(["test", "--workspace", "--profile", "ci", "--doc"]).args(cargo_args).arg("--").args(test_args);
+    c.args(["test", "--profile", "ci", "--doc"]);
+    if packages.is_empty() {
+        c.arg("--workspace");
+    }
+    for p in packages {
+        c.args(["-p", p]);
+    }
+    c.args(cargo_args).arg("--").args(test_args);
     ("doc tests".into(), c)
 }
 
@@ -248,6 +284,19 @@ mod tests {
         let ignored: Vec<String> = ["a::slow", "a::nightly_long", "lid_nightly_check", "nightly_cases::x"].map(String::from).to_vec();
         assert_eq!(select(Tier::Heavy, &ignored, &[]), ["a::slow", "lid_nightly_check", "nightly_cases::x"]);
         assert_eq!(select(Tier::Nightly, &ignored, &[]), ["a::nightly_long"]);
+    }
+
+    #[test]
+    fn packages_are_taken_out_of_the_cargo_args() {
+        let a = split_args(&["-p", "fieldcraft-fv", "--locked", "--package", "fieldcraft-lbm", "--", "slow"]).unwrap();
+        assert_eq!(a.packages, ["fieldcraft-fv", "fieldcraft-lbm"]);
+        assert_eq!(a.cargo_args, ["--locked"]);
+        assert_eq!(a.test_args, ["slow"]);
+        let none = split_args(&[]).unwrap();
+        assert!(none.packages.is_empty() && none.cargo_args.is_empty() && none.test_args.is_empty());
+        assert!(split_args(&["--locked", "-p"]).is_err());
+        // A `-p` after `--` belongs to libtest, not to cargo.
+        assert!(split_args(&["--", "-p", "x"]).unwrap().packages.is_empty());
     }
 
     #[test]

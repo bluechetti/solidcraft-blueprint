@@ -22,6 +22,10 @@ use camcraft_ui::state::DisplayMode;
 use camcraft_ui::trace::eye::StockEye;
 use camcraft_ui::viewport::{Camera, GpuPart, View3D};
 
+/// #5354: the traced stock at a non-zero view origin in a larger target.
+#[path = "trace_composite/view_origin.rs"]
+mod view_origin;
+
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const W: u32 = 96;
 const H: u32 = 72;
@@ -61,11 +65,11 @@ fn verts(lo: Point3, hi: Point3) -> Vec<[f32; 3]> {
 /// (counter-clockwise from above: the camera sees its front face).
 fn plate(z: f32) -> GpuPart {
     let q = [[-20.0, -20.0, z], [30.0, -20.0, z], [30.0, 30.0, z], [-20.0, -20.0, z], [30.0, 30.0, z], [-20.0, 30.0, z]];
-    GpuPart { verts: q.to_vec(), selected: false, stock: false, fill: false, classes: Vec::new() }
+    GpuPart { source: None, verts: q.to_vec(), selected: false, stock: false, fill: false, classes: Vec::new() }
 }
 
 fn stock_part() -> GpuPart {
-    GpuPart { verts: verts(p(0.0, 0.0, 0.0), p(10.0, 10.0, 5.0)), selected: false, stock: true, fill: false, classes: Vec::new() }
+    GpuPart { source: None, verts: verts(p(0.0, 0.0, 0.0), p(10.0, 10.0, 5.0)), selected: false, stock: true, fill: false, classes: Vec::new() }
 }
 
 /// Render `parts` with or without the traced stock; the centre pixel.
@@ -93,13 +97,13 @@ fn centre_at(dev: &wgpu::Device, q: &wgpu::Queue, parts: &[GpuPart], traced: boo
     let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     let fv = field_view();
     if traced {
-        let mut ready = eye.prepare(dev, q, &mut enc, Some(&fv), &cam, &mvp, (W, H), None).unwrap();
+        let mut ready = eye.prepare(dev, q, &mut enc, Some(&fv), &cam, &mvp, (W, H), (0, 0), None).unwrap();
         if cpu {
             // The CPU march runs off this thread (M13.1): the first
             // call only asks for the picture; it is bound once it lands.
             assert!(!ready, "the first CPU frame is pending, never traced on the caller's thread");
             assert!(eye.wait_cpu_picture(std::time::Duration::from_secs(30)), "the CPU worker finishes the picture");
-            ready = eye.prepare(dev, q, &mut enc, Some(&fv), &cam, &mvp, (W, H), None).unwrap();
+            ready = eye.prepare(dev, q, &mut enc, Some(&fv), &cam, &mvp, (W, H), (0, 0), None).unwrap();
         }
         assert!(ready, "a sane field and camera must yield a traced frame");
         let draw = |pass: &mut wgpu::RenderPass<'_>| eye.draw(pass);
@@ -170,18 +174,18 @@ fn the_cpu_fallback_marches_off_the_ui_thread_and_the_picture_arrives() {
     let big = (1024, 1024);
     let fv = field_view();
     let t0 = std::time::Instant::now();
-    let first = eye.prepare(&dev, &q, &mut enc, Some(&fv), &cam, &mvp, big, None).unwrap();
+    let first = eye.prepare(&dev, &q, &mut enc, Some(&fv), &cam, &mvp, big, (0, 0), None).unwrap();
     let dt = t0.elapsed();
     assert!(!first, "the first frame is pending: the slot draws what it drew before");
     assert!(dt < std::time::Duration::from_millis(250), "prepare returned at once with the march in flight: {dt:?}");
     assert!(eye.wait_cpu_picture(std::time::Duration::from_secs(60)), "the worker finishes the picture");
-    let second = eye.prepare(&dev, &q, &mut enc, Some(&fv), &cam, &mvp, big, None).unwrap();
+    let second = eye.prepare(&dev, &q, &mut enc, Some(&fv), &cam, &mvp, big, (0, 0), None).unwrap();
     assert!(second, "the finished picture is bound on the next frame");
     // A moved camera keeps the last picture up while the next marches.
     let moved = Camera { target: [5.0, 5.0, 2.5], yaw: 1.2, pitch: 0.7, dist: 28.0, ..Camera::default() };
     let mvp2 = moved.mvp(f64::from(W) / f64::from(H));
     let t1 = std::time::Instant::now();
-    let kept = eye.prepare(&dev, &q, &mut enc, Some(&fv), &moved, &mvp2, big, None).unwrap();
+    let kept = eye.prepare(&dev, &q, &mut enc, Some(&fv), &moved, &mvp2, big, (0, 0), None).unwrap();
     assert!(kept, "the last finished picture stands while the next is pending");
     assert!(t1.elapsed() < std::time::Duration::from_millis(250), "and the frame still did not wait");
 }
@@ -240,18 +244,18 @@ fn the_cpu_fallback_draws_the_current_angle_while_a_march_is_pending() {
     let fv = field_view();
     // The first march, for angle A, is asked for and lands.
     assert!(
-        !eye.prepare(&dev, &q, &mut enc, Some(&fv), &cam, &mvp, (W, H), Some(a)).unwrap(),
+        !eye.prepare(&dev, &q, &mut enc, Some(&fv), &cam, &mvp, (W, H), (0, 0), Some(a)).unwrap(),
         "the first CPU frame is pending"
     );
     assert!(eye.wait_cpu_picture(std::time::Duration::from_secs(30)), "the worker finishes angle A");
-    assert!(eye.prepare(&dev, &q, &mut enc, Some(&fv), &cam, &mvp, (W, H), Some(a)).unwrap(), "angle A binds");
+    assert!(eye.prepare(&dev, &q, &mut enc, Some(&fv), &cam, &mvp, (W, H), (0, 0), Some(a)).unwrap(), "angle A binds");
     // The playhead advances to angle B while the next march runs: the
     // eye must stand down, never blit the old-angle picture.
-    let mid = eye.prepare(&dev, &q, &mut enc, Some(&fv), &cam, &mvp, (W, H), Some(b)).unwrap();
+    let mid = eye.prepare(&dev, &q, &mut enc, Some(&fv), &cam, &mvp, (W, H), (0, 0), Some(b)).unwrap();
     assert!(!mid, "the old-angle picture must not draw while angle B is pending");
     assert!(eye.cpu_pending(), "a march for angle B is in flight");
     assert!(eye.wait_cpu_picture(std::time::Duration::from_secs(30)), "the worker finishes angle B");
-    assert!(eye.prepare(&dev, &q, &mut enc, Some(&fv), &cam, &mvp, (W, H), Some(b)).unwrap(), "the current-angle picture lands");
+    assert!(eye.prepare(&dev, &q, &mut enc, Some(&fv), &cam, &mvp, (W, H), (0, 0), Some(b)).unwrap(), "the current-angle picture lands");
 }
 
 /// #5221: the traced stock rides the playhead's work turn. The march
@@ -318,11 +322,11 @@ fn centre_turned(
     }
     let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     let fv = field_view();
-    let mut ready = eye.prepare(dev, q, &mut enc, Some(&fv), cam, mvp, (W, H), turn.copied()).unwrap();
+    let mut ready = eye.prepare(dev, q, &mut enc, Some(&fv), cam, mvp, (W, H), (0, 0), turn.copied()).unwrap();
     if cpu {
         assert!(!ready, "the first CPU frame is pending");
         assert!(eye.wait_cpu_picture(std::time::Duration::from_secs(30)), "the CPU worker finishes the picture");
-        ready = eye.prepare(dev, q, &mut enc, Some(&fv), cam, mvp, (W, H), turn.copied()).unwrap();
+        ready = eye.prepare(dev, q, &mut enc, Some(&fv), cam, mvp, (W, H), (0, 0), turn.copied()).unwrap();
     }
     if traced {
         assert!(ready, "a turned frame must trace");
@@ -343,6 +347,7 @@ fn centre_turned(
 fn stock_turned() -> GpuPart {
     let t = |v: [f32; 3]| [v[0], -v[2], v[1]];
     GpuPart {
+        source: None,
         verts: verts(p(0.0, 0.0, 0.0), p(10.0, 10.0, 5.0)).into_iter().map(t).collect(),
         selected: false,
         stock: true,

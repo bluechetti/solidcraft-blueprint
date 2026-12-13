@@ -119,6 +119,19 @@ impl ComponentGeometry {
         Ok(self)
     }
 
+    /// The same geometry with the frame of `port` moved `d` mm along its
+    /// own +Z (#3643: a bar seated on a sleeve's bore stop). A port that
+    /// this geometry does not state is left as it is.
+    pub(crate) fn port_moved(&self, port: &str, d: f64) -> Result<Self, crate::frame::FrameError> {
+        let mut out = self.clone();
+        for (name, f) in &mut out.ports {
+            if name == port {
+                *f = f.moved(d)?;
+            }
+        }
+        Ok(out)
+    }
+
     /// One port on the axis, `depth` mm below the MCS, and an optional
     /// body: a collet, an extension, a plain adapter.
     pub fn axial(port: &str, depth: f64, body: Option<ComponentBody>) -> Result<Self, GeometryError> {

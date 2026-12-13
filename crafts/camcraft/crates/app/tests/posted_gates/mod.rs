@@ -85,6 +85,7 @@ fn region_law(t: &Toolpath, region: &Region, tool: &ToolGeom, mode: Mode, top: f
             region,
             stock: None,
             model: None,
+            stock_model: None,
             tool,
             cutter: None,
             mode,
@@ -104,6 +105,9 @@ fn region_law(t: &Toolpath, region: &Region, tool: &ToolGeom, mode: Mode, top: f
             // #3679: this fixture states no stepdown, so the plunge
             // law stays silent.
             plunge_stepdown: None,
+            level_stepdown: None,
+            thin_stock: None,
+            cap_solids: &[],
         },
     )
 }

@@ -4,8 +4,9 @@
 //! open dialog, not the design. So Ctrl+Z takes back the last drag or pick first, the way it takes
 //! back a spline's last point; with none left to take back it undoes the design as before.
 //!
-//! Only drags and picks made one after another go back: typing, or a click that drags no handle
-//! and picks nothing, forgets them, so Undo never throws away a value typed or chosen after them.
+//! Only drags and picks made one after another go back: typing, or a click that drags no handle,
+//! picks nothing and counts no component whole (As-Built, Rigid Group), forgets them, so Undo never
+//! throws away a value typed or chosen after them.
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
@@ -90,7 +91,8 @@ impl DragUndo {
     }
 
     /// Something is picked into the dialog's inputs (a click in the view, the Browser or the
-    /// History, or a box): the click it ends goes back with Undo.
+    /// History, or a box), or a Browser row starts or stops counting a component whole: the click
+    /// it ends goes back with Undo.
     pub(crate) fn picked(&mut self) {
         self.picked = true;
     }
@@ -104,14 +106,14 @@ impl DragUndo {
     }
 }
 
-/// Decide what the last click without a handle drag was: one that picked something goes back with
-/// Undo; one that picked nothing (a choice in the dialog, a click on empty space) forgets the drags
-/// and picks. A pick outside any click forgets them too, as the values before it are not known.
+/// Decide what the last click without a handle drag was: one that picked something, or changed
+/// which components count whole, goes back with Undo; one that did neither (a choice in the dialog,
+/// a click on empty space) forgets the drags and picks. A pick outside any click forgets them too, as the values before it are not known.
 fn settle(d: &mut Dialog) {
     let track = &mut d.drag_undo;
     match track.clicked.take() {
         Some(before) if std::mem::take(&mut track.picked) => {
-            if before.inputs != d.inputs || before.auto != d.auto {
+            if before.inputs != d.inputs || before.auto != d.auto || !crate::dialogs_assembly::same_whole_picks(&before.kind, &d.kind) {
                 track.keep(before);
             }
         }
@@ -126,10 +128,14 @@ fn settle(d: &mut Dialog) {
 /// previous frame. A press that ends after a drag keeps the values from before it for Undo.
 pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down: bool, dragging: bool) {
     let Some(d) = app.dialog.as_mut() else { return };
+    // Backspace with no field to type in takes a scan dialog's last point back (`scan_backspace`):
+    // it is not typing then.
+    let field = ctx.memory(|m| m.focused().is_some());
     let typed = ctx.input(|i| {
         i.events.iter().any(|e| {
             matches!(e, egui::Event::Text(_) | egui::Event::Paste(_))
-                || matches!(e, egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. })
+                || matches!(e, egui::Event::Key { key: egui::Key::Delete, pressed: true, .. })
+                || (field || placed(d).is_none()) && matches!(e, egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. })
         })
     });
     if typed {
@@ -155,6 +161,92 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
     } else {
         track.clicked = Some(before);
     }
+}
+
+/// A handle's own action that changed the dialog's parameters at once (Reset or Add Connector
+/// in a loft handle's menu, #16528): it goes back with Undo as a drag does. `before` is the
+/// dialog's `extra` as it was. The press or click that chose it is not also a plain click, so it
+/// does not forget the drags before it.
+pub(crate) fn record(d: &mut Dialog, before: serde_json::Map<String, serde_json::Value>) {
+    let mut values = Values::of(d);
+    values.extra = before;
+    let track = &mut d.drag_undo;
+    track.pressed = None;
+    track.dragged = false;
+    track.clicked = None;
+    track.picked = false;
+    track.keep(values);
+}
+
+/// What a scan dialog's own clicks have placed on the scan and OK has not kept yet (Free Form's
+/// corners, Curve on Scan's points, Select on Scan's polygon); `None` for other dialogs.
+pub(crate) fn placed(d: &Dialog) -> Option<String> {
+    match &d.kind {
+        Kind::ScanFreeForm(k) => Some(k.placed()),
+        Kind::ScanCurve(k) => Some(k.placed()),
+        Kind::ScanSelect(k) => Some(k.placed()),
+        _ => None,
+    }
+}
+
+/// Run `f`, a scan dialog's own click or stroke on the scan. What it placed goes back with Undo
+/// (and Backspace) as a pick does, a stroke's points together (controls audit 2026-12-10: Undo
+/// undid the design under the dialog instead).
+pub(crate) fn scan_click(app: &mut SolveApp, f: impl FnOnce(&mut SolveApp)) {
+    let before = app.dialog.as_ref().and_then(|d| Some((Values::of(d), placed(d)?)));
+    // Without the stroke being drawn: put back, it would be added again as a stroke let go.
+    let before = before.map(|(mut values, was)| {
+        match &mut values.kind {
+            Kind::ScanCurve(k) => k.forget_stroke(),
+            Kind::ScanSelect(k) => k.forget_stroke(),
+            _ => {}
+        }
+        (values, was)
+    });
+    f(app);
+    let (Some((values, was)), Some(d)) = (before, app.dialog.as_mut()) else { return };
+    if placed(d).is_some_and(|now| now != was) {
+        let track = &mut d.drag_undo;
+        track.pressed = None;
+        track.dragged = false;
+        track.clicked = None;
+        track.picked = false;
+        track.keep(values);
+    }
+}
+
+/// The first Esc in a scan dialog that has placed points: they are dropped and the dialog stays
+/// open (the next Esc closes it), and Undo puts them back. False when there were none.
+pub(crate) fn drop_placed(d: &mut Dialog) -> bool {
+    let mut values = Values::of(d);
+    let dropped = match &mut d.kind {
+        Kind::ScanFreeForm(k) => k.drop_placed(),
+        Kind::ScanCurve(k) => k.drop_placed(),
+        Kind::ScanSelect(k) => k.drop_placed(),
+        _ => false,
+    };
+    if dropped {
+        match &mut values.kind {
+            Kind::ScanCurve(k) => k.forget_stroke(),
+            Kind::ScanSelect(k) => k.forget_stroke(),
+            _ => {}
+        }
+        d.drag_undo.keep(values);
+    }
+    dropped
+}
+
+/// Backspace in a scan dialog that places points: the last point, corner or stroke goes back, as
+/// Undo takes it (a sketch spline's Backspace takes its last point). False when there is none.
+pub(crate) fn scan_backspace(app: &mut SolveApp) -> bool {
+    app.dialog.as_ref().and_then(placed).is_some() && step(app, true)
+}
+
+/// The last drag went back by itself (a loft handle dropped where the loft is refused, #16528):
+/// the dialog is as it was before it, so its Undo step goes too, and Undo takes back the drag
+/// before it.
+pub(crate) fn taken_back(d: &mut Dialog) {
+    d.drag_undo.undo.pop();
 }
 
 /// Undo's or Redo's key, pressed while a dialog is open and the keyboard is free or in that
@@ -184,9 +276,16 @@ pub(crate) fn keys(app: &mut SolveApp, ctx: &egui::Context) -> bool {
 }
 
 /// Put the open dialog's values back to before its last handle drag or pick (`back`), or to after
-/// the last one taken back. False when there is none, or while the primary button is held.
+/// the last one taken back; the Endplate Connector's last sketch edit first. False when there is
+/// none, or while the primary button is held.
 fn step(app: &mut SolveApp, back: bool) -> bool {
     let Some(d) = app.dialog.as_mut() else { return false };
+    // The Endplate Connector's sketch keeps its own edits (`end_plate_canvas`), taken back first.
+    if let Kind::EndPlate(k) = &mut d.kind
+        && crate::end_plate_canvas::step(k, back)
+    {
+        return true;
+    }
     settle(d);
     let track = &mut d.drag_undo;
     if track.pressed.is_some() {

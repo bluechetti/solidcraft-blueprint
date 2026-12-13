@@ -247,6 +247,77 @@ mod picomax {
             );
         }
 
+        /// #5417: NC 340 420 takes G62 P01 only with software option 2, as
+        /// 34049x (User's Manual 360 994-23, front matter p. I and p. 359).
+        #[test]
+        fn itnc_340420_g62_mode_needs_option_2_as_34049x() {
+            let ident = |nc: &str, opts: &[&str]| {
+                with(|f| {
+                    f["tooling"]["tool_change"] = "changer".into();
+                    f["controller"]["identity"] =
+                        serde_json::json!({ "model": "iTNC 530", "nc_software": nc, "installed_options": opts });
+                })
+            };
+            // The G62 lines, and the notes on smoothing only (the profiles
+            // differ in other notes, for example on cycle 247).
+            let smooth = |(l, w): (Vec<String>, Vec<String>)| (l, w.into_iter().filter(|w| w.contains("smoothing")).collect::<Vec<_>>());
+            let run = |m: &Value| (smooth(g62_lines(m, "0.02", "finish")), smooth(g62_lines(m, "0.1", "rough")));
+            for (nc, opts, fin, rough) in [
+                ("340420-05", &[][..], "G62 T0.02", "G62 T0.1"),
+                ("340420-05", &["2"][..], "G62 T0.02 P01 0 P02 0", "G62 T0.1 P01 1 P02 0"),
+            ] {
+                let ((f, fw), (r, rw)) = run(&ident(nc, opts));
+                assert_eq!(f, [fin, "G62"], "{nc} {opts:?}");
+                assert_eq!(r, [rough, "G62"], "{nc} {opts:?}");
+                // The same lines and the same notes as 340490 with the same options.
+                let ((f9, fw9), (r9, rw9)) = run(&ident("340490-03", opts));
+                let who = |w: &[String]| w.iter().map(|w| w.replace("340420-05 (profile itnc-340420)", "340490-03 (profile itnc-49x)")).collect::<Vec<_>>();
+                assert_eq!((&f, &r, who(&fw), who(&rw)), (&f9, &r9, fw9, rw9), "{nc} {opts:?}");
+                if opts.is_empty() {
+                    assert!(fw.is_empty(), "{fw:?}");
+                    assert!(
+                        rw.iter().any(|w| w.contains("smoothing mode rough is not written: iTNC 530 NC 340420-05 (profile itnc-340420)")
+                            && w.contains("only with software option 2 (HSC machining)")),
+                        "{rw:?}"
+                    );
+                }
+            }
+        }
+
+        /// #4095 step 3a: NC 340 422 takes G62 P01 only with software option 2
+        /// (User's Manual 375 738-24, printed p6 and p451), as 34049x. The DIN/ISO
+        /// post reads the same flag, so its 340422 output changes with it.
+        #[test]
+        fn itnc_340422_g62_mode_needs_option_2_as_34049x() {
+            let ident = |nc: &str, opts: &[&str]| {
+                with(|f| {
+                    f["tooling"]["tool_change"] = "changer".into();
+                    f["controller"]["identity"] =
+                        serde_json::json!({ "model": "iTNC 530", "nc_software": nc, "installed_options": opts });
+                })
+            };
+            let smooth = |(l, w): (Vec<String>, Vec<String>)| (l, w.into_iter().filter(|w| w.contains("smoothing")).collect::<Vec<_>>());
+            let run = |m: &Value| (smooth(g62_lines(m, "0.02", "finish")), smooth(g62_lines(m, "0.1", "rough")));
+            for (opts, fin, rough) in [
+                (&[][..], "G62 T0.02", "G62 T0.1"),
+                (&["2"][..], "G62 T0.02 P01 0 P02 0", "G62 T0.1 P01 1 P02 0"),
+            ] {
+                let ((f, fw), (r, rw)) = run(&ident("340422-01", opts));
+                assert_eq!(f, [fin, "G62"], "{opts:?}");
+                assert_eq!(r, [rough, "G62"], "{opts:?}");
+                assert!(fw.is_empty(), "{fw:?}");
+                if opts.is_empty() {
+                    assert!(
+                        rw.iter().any(|w| w.contains("smoothing mode rough is not written: iTNC 530 NC 340422-01 (profile itnc-340422)")
+                            && w.contains("only with software option 2 (HSC machining)")),
+                        "{rw:?}"
+                    );
+                } else {
+                    assert!(rw.is_empty(), "{rw:?}");
+                }
+            }
+        }
+
         #[test]
         fn g62_writes_the_finish_or_rough_mode_where_the_control_takes_it() {
             let opt2 = with(|f| f["controller"]["identity"]["installed_options"] = serde_json::json!(["2"]));

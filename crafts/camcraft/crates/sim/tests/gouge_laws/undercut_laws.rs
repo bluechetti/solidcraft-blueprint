@@ -352,3 +352,6 @@ fn the_column_arm_cuts_nothing_and_bad_input_is_refused_by_name() {
     let e = f.simulate_undercut(&tilted, &u, 30.0).unwrap_err();
     assert!(format!("{e:?}").contains("posed moves"), "{e:?}");
 }
+
+#[path = "undercut_reach_prior.rs"]
+mod reach_prior;

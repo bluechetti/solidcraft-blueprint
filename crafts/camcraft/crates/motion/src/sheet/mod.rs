@@ -2,8 +2,9 @@
 //! inner-first cut order, the kerf ring of one contour and the walks
 //! along it, the kerf and cover laws, the ring by arc length, and the
 //! one-sided offset of an open run, the path rules and action
-//! points (#4583), and the holding tabs (#4585). Plasma, wire EDM,
-//! laser and waterjet cut with it; each names itself in the refusals by its [`Voice`].
+//! points (#4583), the holding tabs (#4585), and the corner loops and
+//! overcut of a closed contour (#4584). Plasma, wire EDM, laser and
+//! waterjet cut with it; each names itself in the refusals by its [`Voice`].
 //!
 //! Provenance: moved out of `plasma` (#670, #672) and `wire_edm`
 //! (#539, #1109) without change of behaviour; each file's head cites
@@ -11,7 +12,12 @@
 //! 1300PL manual, general wire EDM practice). Our own code.
 
 pub mod arclen;
+pub mod corner;
+mod corner_finish;
+mod corner_room;
 pub mod laws;
+#[cfg(test)]
+mod laws_tests;
 pub mod lead;
 pub mod lead_plan;
 pub mod nest;
@@ -30,10 +36,12 @@ pub mod rules;
 pub mod rules_apply;
 pub mod tabs;
 pub mod tabs_auto;
+mod tabs_suppress;
 
 use crate::cl::ContourRole;
 use crate::machining2d::GenError;
 
+pub use corner::{ContourFinish, CornerLoops, LoopShape};
 pub use nest::Contour;
 
 /// Who speaks in a refusal: the operation's name (`plasma profile`),
@@ -69,3 +77,8 @@ pub struct Lit {
     pub on: usize,
     pub off: usize,
 }
+
+#[cfg(test)]
+mod corner_tests;
+#[cfg(test)]
+mod lead_tests;

@@ -16,6 +16,7 @@
 //! - **Holes** ([`holes`]): the round holes no prism's profile or turned profile holds, each but
 //!   the first of a repeat (whose pattern makes the rest).
 
+use cad_geom::det::DetMath as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
@@ -244,7 +245,7 @@ pub struct Hole {
     /// For the first of a row or a ring of holes alike: how many there are and how laid out.
     pub repeat: Option<(usize, Layout)>,
     /// A hole as a Hole feature makes it (a counterbore, a countersink, a drill point, a tap
-    /// drill), for Hole It; none for a plain round hole, which Cut It cuts.
+    /// drill), for Hole from Scan; none for a plain round hole, which Cut Hole from Scan cuts.
     pub form: Option<crate::hole_form::Formed>,
 }
 
@@ -266,7 +267,7 @@ pub struct EdgeRound {
 
 /// A flat chamfer along an edge of the part that no profile Reconstruct sketches holds: the face
 /// it is, how far it cuts back along each of the two faces it joins, and a point on the sharp edge
-/// of the model it cuts, for Chamfer It to find that edge by.
+/// of the model it cuts, for Chamfer All from Scan to find that edge by.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeChamfer {
     pub face: usize,
@@ -446,7 +447,7 @@ mod edge_of_round_tests {
         for i in 0..=around {
             let a = std::f64::consts::FRAC_PI_2 * f64::from(i) / f64::from(around);
             for j in 0..=along {
-                positions.push(Vec3::new(radius * a.cos(), radius * a.sin(), 10.0 * f64::from(j)));
+                positions.push(Vec3::new(radius * a.det_cos(), radius * a.det_sin(), 10.0 * f64::from(j)));
             }
         }
         let at = |i: u32, j: u32| i * (along + 1) + j;
@@ -487,7 +488,7 @@ fn unit(v: Vec3) -> Vec3 {
 /// worth offering: as a part is modelled, the main body first. `span` gives how far a face runs
 /// along a direction, least and most; `size` is the part's. The faces `ignored` (a hole's floor,
 /// which the hole's cut makes) are neither walls nor ends; the faces `unscored` (the rounds along
-/// edges, which Fillet It makes where no profile holds them) are walls but explain nothing, so a
+/// edges, which Fillet All from Scan makes where no profile holds them) are walls but explain nothing, so a
 /// block with rounded top edges is extruded upright and filleted, not extruded on its side
 /// because its side profile holds two of the rounds.
 ///
@@ -587,8 +588,8 @@ fn goes_round(prism: &Prism, faces: &[Face], sign: f64) -> bool {
             Some(Shape::Plane { normal, .. }) => {
                 let n = unit(normal) * sign;
                 let (u, v) = (n.dot(x), n.dot(y));
-                if u.hypot(v) > 0.5 {
-                    angles.push(v.atan2(u));
+                if u.det_hypot(v) > 0.5 {
+                    angles.push(v.det_atan2(u));
                 }
             }
             _ => {}
@@ -948,11 +949,11 @@ fn lean(face: &Face, direction: Vec3, sign: f64) -> Option<Option<f64>> {
     match face.shape {
         Shape::Plane { normal, .. } => {
             let s = (unit(normal) * sign).dot(direction);
-            (s.abs() <= MOST_DRAFT).then(|| Some(s.clamp(-1.0, 1.0).asin()))
+            (s.abs() <= MOST_DRAFT).then(|| Some(s.clamp(-1.0, 1.0).det_asin()))
         }
         Shape::Cylinder { axis, .. } => (unit(axis).dot(direction).abs() >= MOST_DRAFT_COS).then_some(None),
         Shape::Cone { axis, half_angle, .. } => {
-            (unit(axis).dot(direction).abs() >= MOST_DRAFT_COS && half_angle.abs() <= MOST_DRAFT.asin()).then_some(None)
+            (unit(axis).dot(direction).abs() >= MOST_DRAFT_COS && half_angle.abs() <= MOST_DRAFT.det_asin()).then_some(None)
         }
         _ => None,
     }
@@ -1043,7 +1044,7 @@ pub fn turning_axis(shapes: &[(Shape, f64)], size: f64) -> Option<Axis> {
     if lines.is_empty() {
         return None;
     }
-    let parallel = 5f64.to_radians().cos();
+    let parallel = 5f64.to_radians().det_cos();
     let distance = |a: (Vec3, Vec3, f64), b: (Vec3, Vec3, f64)| {
         let v = b.0 - a.0;
         (v - a.1 * v.dot(a.1)).len()
@@ -1164,6 +1165,368 @@ pub fn axis_on_scan(scan: &Scan, axis: &Axis, triangles: &[usize]) -> Axis {
     if off <= AXIS_MOVE * radius && leaned <= AXIS_LEAN { now } else { *axis }
 }
 
+/// Slices along the axis the outer skin is read in.
+const SKIN_BINS: usize = 100;
+/// A triangle whose normal lies this close to square to the axis (a sine) and this far out from
+/// it (a cosine) is skin facing out.
+const SKIN_SQUARE: f64 = 0.3;
+const SKIN_OUT: f64 = 0.7;
+/// In a slice, the skin is the triangles within this share of the radius, and at least this many
+/// tolerances, of the slice's outermost ones (its ninth tenth by radius).
+const SKIN_BAND: f64 = 0.01;
+const SKIN_BAND_TOLERANCES: f64 = 4.0;
+/// The skin has to be this much rounder about a new axis (its rms off round, as a share) for the
+/// axis to be moved: an axis that is right already stays where it is to the last digit.
+const SKIN_ROUNDER: f64 = 0.9;
+
+/// The triangles of the part's outer skin about `axis`: in each of [`SKIN_BINS`] slices along it,
+/// those facing out from the axis that lie with the outermost. What a lathe or a mould turned
+/// last: the surface a turned part is round about.
+fn outer_skin(scan: &Scan, axis: &Axis, tolerance: f64) -> Vec<usize> {
+    let (across, other) = crate::in_plane(axis.direction);
+    // Each triangle facing out: its number, its height along the axis and how far from it.
+    let facing: Vec<(usize, f64, f64)> = (0..scan.triangle_count())
+        .filter_map(|t| {
+            let [a, b, c] = scan.corners(t)?;
+            let cross = (b - a).cross(c - a);
+            let twice = cross.len();
+            if !(twice > 0.0 && twice.is_finite()) {
+                return None;
+            }
+            let v = (a + b + c) / 3.0 - axis.point;
+            let (x, y) = (v.dot(across), v.dot(other));
+            let r = x.det_hypot(y);
+            let normal = cross / twice;
+            let out = (normal.dot(across) * x + normal.dot(other) * y) / r;
+            (r > 0.0 && normal.dot(axis.direction).abs() < SKIN_SQUARE && out > SKIN_OUT).then(|| (t, v.dot(axis.direction), r))
+        })
+        .collect();
+    let (low, high) = facing.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), f| (lo.min(f.1), hi.max(f.1)));
+    if !(high > low) {
+        return Vec::new();
+    }
+    let mut bins: Vec<Vec<(usize, f64)>> = vec![Vec::new(); SKIN_BINS];
+    for &(t, h, r) in &facing {
+        let k = (((h - low) / (high - low) * SKIN_BINS as f64) as usize).min(SKIN_BINS - 1);
+        if let Some(bin) = bins.get_mut(k) {
+            bin.push((t, r));
+        }
+    }
+    let mut skin = Vec::new();
+    for bin in &mut bins {
+        if bin.len() < AXIS_BAND_LEAST {
+            continue;
+        }
+        bin.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let Some(&(_, outer)) = bin.get(bin.len() * 9 / 10) else { continue };
+        let band = (SKIN_BAND * outer).max(SKIN_BAND_TOLERANCES * tolerance);
+        skin.extend(bin.iter().filter(|(_, r)| (r - outer).abs() <= band).map(|(t, _)| *t));
+    }
+    skin
+}
+
+/// How far `triangles` lie from round about `axis` (rms, mm, weighed by area): in each of
+/// [`SKIN_BINS`] slices along it, each one's distance from the axis against the slice's own, which
+/// goes in a line with height. `None` when no slice holds enough of them.
+fn off_round(scan: &Scan, axis: &Axis, triangles: &[usize]) -> Option<f64> {
+    let (across, other) = crate::in_plane(axis.direction);
+    let seen: Vec<(f64, f64, f64)> = triangles
+        .iter()
+        .filter_map(|&t| scan.corners(t))
+        .map(|[a, b, c]| {
+            let v = (a + b + c) / 3.0 - axis.point;
+            (v.dot(axis.direction), v.dot(across).det_hypot(v.dot(other)), 0.5 * (b - a).cross(c - a).len())
+        })
+        .filter(|s| s.2 > 0.0)
+        .collect();
+    let (low, high) = seen.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| (lo.min(s.0), hi.max(s.0)));
+    if !(high > low) {
+        return None;
+    }
+    // For each slice: the sums of a weighted line of radius against height.
+    let mut sums = vec![[0.0f64; 6]; SKIN_BINS];
+    let bin_of = |h: f64| (((h - low) / (high - low) * SKIN_BINS as f64) as usize).min(SKIN_BINS - 1);
+    for &(h, r, w) in &seen {
+        if let Some(s) = sums.get_mut(bin_of(h)) {
+            for (cell, add) in s.iter_mut().zip([w, w * h, w * r, w * h * h, w * h * r, w * r * r]) {
+                *cell += add;
+            }
+        }
+    }
+    let (mut square, mut weight) = (0.0, 0.0);
+    for [w, wh, wr, whh, whr, wrr] in sums {
+        if !(w > 0.0) {
+            continue;
+        }
+        let (mh, mr) = (wh / w, wr / w);
+        let (shh, shr, srr) = (whh - w * mh * mh, whr - w * mh * mr, wrr - w * mr * mr);
+        // What is left of the radii's spread once the line with height is taken out.
+        let left = if shh > 1e-12 * w { srr - shr * shr / shh } else { srr };
+        square += left.max(0.0);
+        weight += w;
+    }
+    (weight > 0.0).then(|| (square / weight).sqrt())
+}
+
+/// `axis` held to the part's own outer skin ([`outer_skin`]), as [`axis_on_scan`] holds it to
+/// the turned faces, and kept only where that skin is rounder about it ([`off_round`], by
+/// [`SKIN_ROUNDER`]); else the same axis back.
+pub fn axis_on_skin(scan: &Scan, axis: &Axis, tolerance: f64) -> Axis {
+    let Some(direction) = axis.direction.normalized() else { return *axis };
+    let start = Axis { point: axis.point, direction };
+    let skin = outer_skin(scan, &start, tolerance);
+    let Some(before) = off_round(scan, &start, &skin) else { return *axis };
+    // The skin is picked about the axis it is to correct: picked again about the corrected one.
+    let mut now = axis_on_scan(scan, &start, &skin);
+    let again = outer_skin(scan, &now, tolerance);
+    now = axis_on_scan(scan, &now, &again);
+    match off_round(scan, &now, &skin) {
+        Some(after) if after < SKIN_ROUNDER * before => now,
+        _ => *axis,
+    }
+}
+
+/// `axis` held to the part's outer skin and its flat rings ([`flat_rings`]: a wheel's lips, flange
+/// and hub faces) together. The skin is a gentle cone along the axis and fixes its
+/// direction only to about 0.05°; a ring 235 mm out fixes it ten times more sharply. A car rim as
+/// scanned, its axis from the skin alone, read every flat ring tilted one way, the front lip 0.09°
+/// (0.36-0.42 mm round the turn), while about an axis turned 0.05° toward the rings' the hub's
+/// rings were true and both lips within 0.2 mm (2026-12-10).
+///
+/// The skin and the flat rings ([`flat_only`]) are fitted together ([`joint_step`]): where the
+/// part's skin and its faces do not quite share one axis (two lips not quite parallel, a skin a
+/// little out of round), each pulls by its area and the lever it has on the axis, as a turned
+/// part's datum axis is fitted to all its datum faces at once. Kept only where both together lie
+/// nearer it, within [`AXIS_MOVE`] and [`AXIS_LEAN`] of where it started; else the same axis back.
+pub fn axis_on_rings(scan: &Scan, axis: &Axis, tolerance: f64) -> Axis {
+    let Some(direction) = axis.direction.normalized() else { return *axis };
+    let start = Axis { point: axis.point, direction };
+    let rings = flat_only(scan, &start, &flat_rings(scan, &start, tolerance), tolerance);
+    if rings.is_empty() {
+        return *axis;
+    }
+    let skin = outer_skin(scan, &start, tolerance);
+    // Only a part turned all round: its outer skin round about the axis within the tolerance (a
+    // car rim's within 0.3 of it). A bracket's boss reads as turned too, but its skin is 1.7
+    // tolerances off round, and turned 0.14° square to the plate round it, its model lost two
+    // points within 0.2 mm (2026-12-11).
+    if !off_round(scan, &start, &skin).is_some_and(|off| off <= SKIN_ROUND * tolerance) {
+        return *axis;
+    }
+    let mut now = start;
+    let mut first = None;
+    let mut radius = 0.0;
+    for _ in 0..3 {
+        let Some((step, lean, rms, r)) = joint_step(scan, &now, &skin, &rings) else { return *axis };
+        first.get_or_insert(rms);
+        radius = r;
+        let Some(leaned) = (now.direction + lean).normalized() else { return *axis };
+        now = Axis { point: now.point + step, direction: leaned };
+    }
+    let after = joint_step(scan, &now, &skin, &rings).map(|s| s.2);
+    let v = now.point - start.point;
+    let off = (v - direction * v.dot(direction)).len();
+    let leaned = now.direction.cross(direction).len();
+    match (first, after) {
+        (Some(before), Some(after)) if after <= before && off <= AXIS_MOVE * radius && leaned <= AXIS_LEAN => now,
+        _ => *axis,
+    }
+}
+
+/// The outer skin has to be round about the axis within this many tolerances (rms) for the flat
+/// rings to be fitted with it ([`axis_on_rings`]).
+const SKIN_ROUND: f64 = 1.0;
+/// A ring is flat when its facing triangles lie within this many tolerances (rms) of a plane:
+/// a lip's face, not the rounds and slopes beside it.
+const RING_FLAT: f64 = 1.0;
+
+/// The rings of `rings` that go round `axis` ([`AXIS_SECTORS`] of 12 sectors) and are flat
+/// ([`RING_FLAT`]).
+fn flat_only(scan: &Scan, axis: &Axis, rings: &[Vec<usize>], tolerance: f64) -> Vec<Vec<usize>> {
+    let (across, other) = crate::in_plane(axis.direction);
+    let mut out = Vec::new();
+    for ring in rings {
+        let seen: Vec<[f64; 4]> = ring
+            .iter()
+            .filter_map(|&t| scan.corners(t))
+            .filter_map(|[a, b, c]| {
+                let area = 0.5 * (b - a).cross(c - a).len();
+                let v = (a + b + c) / 3.0 - axis.point;
+                (area > 0.0).then(|| [v.dot(across), v.dot(other), v.dot(axis.direction), area])
+            })
+            .collect();
+        let mut sectors = [false; 12];
+        for s in &seen {
+            let turn = s[1].det_atan2(s[0]) + std::f64::consts::PI;
+            if let Some(sector) = sectors.get_mut(((turn / std::f64::consts::TAU * 12.0) as usize).min(11)) {
+                *sector = true;
+            }
+        }
+        let w: f64 = seen.iter().map(|s| s[3]).sum();
+        if sectors.iter().filter(|s| **s).count() < AXIS_SECTORS || !(w > 0.0) {
+            continue;
+        }
+        // Its own plane, h = h0 + bx x + by y, least squares by area: what is left is how flat it is.
+        let mean = |i: usize| seen.iter().map(|s| s[i] * s[3]).sum::<f64>() / w;
+        let (mx, my, mh) = (mean(0), mean(1), mean(2));
+        let (mut sxx, mut sxy, mut syy, mut sxh, mut syh, mut shh) = (0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for s in &seen {
+            let (x, y, h, a) = (s[0] - mx, s[1] - my, s[2] - mh, s[3]);
+            sxx += a * x * x;
+            sxy += a * x * y;
+            syy += a * y * y;
+            sxh += a * x * h;
+            syh += a * y * h;
+            shh += a * h * h;
+        }
+        let det = sxx * syy - sxy * sxy;
+        if !(det > 0.0) {
+            continue;
+        }
+        let (bx, by) = ((syy * sxh - sxy * syh) / det, (sxx * syh - sxy * sxh) / det);
+        let left = (shh - bx * sxh - by * syh).max(0.0) / w;
+        if left.sqrt() <= RING_FLAT * tolerance {
+            out.push(ring.clone());
+        }
+    }
+    out
+}
+
+/// One pass of [`axis_on_rings`]: the axis's point moved square to it and its direction leaned so
+/// that the outer skin `skin` is round about it slice by slice and the flat `rings` ([`flat_only`])
+/// lie square to it, least squares by area over
+/// both at once; and the rms of both about `axis` as it is, and the skin's mean radius. A skin
+/// triangle at height h and place u round the axis is off its slice's circle by u · (c + h a) for
+/// a move c and a lean a; a ring's triangle at (x, y) lies off its ring's height by -a · (x, y).
+fn joint_step(scan: &Scan, axis: &Axis, skin: &[usize], rings: &[Vec<usize>]) -> Option<(Vec3, Vec3, f64, f64)> {
+    let (across, other) = crate::in_plane(axis.direction);
+    let mut matrix = vec![vec![0.0f64; 4]; 4];
+    let mut right = vec![0.0f64; 4];
+    let (mut square, mut weight, mut radius_sum, mut skin_weight) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    // Adds one group's rows (each `[row, target, weight]`), its means taken out (its own radius
+    // or height).
+    let mut add = |rows: &[([f64; 4], f64, f64)]| {
+        let w: f64 = rows.iter().map(|r| r.2).sum();
+        if !(w > 0.0) {
+            return;
+        }
+        let mut mean_row = [0.0f64; 4];
+        let mut mean_target = 0.0;
+        for (row, target, wr) in rows {
+            for i in 0..4 {
+                mean_row[i] += row[i] * wr / w;
+            }
+            mean_target += target * wr / w;
+        }
+        for (row, target, wr) in rows {
+            let a: [f64; 4] = std::array::from_fn(|i| row[i] - mean_row[i]);
+            let t = target - mean_target;
+            for i in 0..4 {
+                right[i] += wr * a[i] * t;
+                for j in 0..4 {
+                    matrix[i][j] += wr * a[i] * a[j];
+                }
+            }
+            square += wr * t * t;
+        }
+        weight += w;
+    };
+    // The skin by slices along the axis.
+    let seen: Vec<([f64; 4], f64, f64, f64)> = skin
+        .iter()
+        .filter_map(|&t| scan.corners(t))
+        .filter_map(|[a, b, c]| {
+            let area = 0.5 * (b - a).cross(c - a).len();
+            let v = (a + b + c) / 3.0 - axis.point;
+            let (x, y, h) = (v.dot(across), v.dot(other), v.dot(axis.direction));
+            let r = x.det_hypot(y);
+            (area > 0.0 && r > 0.0).then(|| {
+                let (ux, uy) = (x / r, y / r);
+                ([ux, uy, h * ux, h * uy], r, area, h)
+            })
+        })
+        .collect();
+    let (low, high) = seen.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| (lo.min(s.3), hi.max(s.3)));
+    if high > low {
+        let mut slices: Vec<Vec<([f64; 4], f64, f64)>> = vec![Vec::new(); SKIN_BINS];
+        for s in &seen {
+            let k = (((s.3 - low) / (high - low) * SKIN_BINS as f64) as usize).min(SKIN_BINS - 1);
+            if let Some(slice) = slices.get_mut(k) {
+                slice.push((s.0, s.1, s.2));
+            }
+            radius_sum += s.1 * s.2;
+            skin_weight += s.2;
+        }
+        for slice in &slices {
+            add(slice);
+        }
+    }
+    // The rings, each at its own height, read about this axis.
+    for ring in rings {
+        let rows: Vec<([f64; 4], f64, f64)> = ring
+            .iter()
+            .filter_map(|&t| scan.corners(t))
+            .filter_map(|[a, b, c]| {
+                let area = 0.5 * (b - a).cross(c - a).len();
+                let v = (a + b + c) / 3.0 - axis.point;
+                (area > 0.0).then(|| ([0.0, 0.0, -v.dot(across), -v.dot(other)], v.dot(axis.direction), area))
+            })
+            .collect();
+        add(&rows);
+    }
+    if !(weight > 0.0 && skin_weight > 0.0) {
+        return None;
+    }
+    let x = crate::solve_dense(matrix, right.clone())?;
+    let (&cx, &cy, &ax, &ay) = (x.first()?, x.get(1)?, x.get(2)?, x.get(3)?);
+    if ![cx, cy, ax, ay].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some((across * cx + other * cy, across * ax + other * ay, (square / weight).sqrt(), radius_sum / skin_weight))
+}
+
+/// A triangle of a flat ring faces along the axis within this (a cosine, about 11°).
+const RING_FACING: f64 = 0.98;
+/// Heights of facing triangles farther apart than this many tolerances (and at least 1 mm) are
+/// two rings; a ring is cut by radius into bands this wide (mm).
+const RING_GAP_TOLERANCES: f64 = 5.0;
+const RING_BAND: f64 = 10.0;
+
+/// The scan's flat rings square to `axis`, as its triangles show them (Find All reads a car rim's
+/// lips as no planes): the triangles facing along it ([`RING_FACING`]), in groups by height (a
+/// gap of [`RING_GAP_TOLERANCES`] apart) and by radius ([`RING_BAND`]); each group one ring at its
+/// own height. Whether a ring goes round the axis and is flat is [`flat_only`]'s to say.
+fn flat_rings(scan: &Scan, axis: &Axis, tolerance: f64) -> Vec<Vec<usize>> {
+    let (across, other) = crate::in_plane(axis.direction);
+    let mut seen: Vec<(f64, f64, usize)> = (0..scan.triangle_count())
+        .filter_map(|t| {
+            let [a, b, c] = scan.corners(t)?;
+            let n = (b - a).cross(c - a).normalized()?;
+            if n.dot(axis.direction).abs() < RING_FACING {
+                return None;
+            }
+            let v = (a + b + c) / 3.0 - axis.point;
+            Some((v.dot(axis.direction), v.dot(across).det_hypot(v.dot(other)), t))
+        })
+        .collect();
+    seen.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let gap = (RING_GAP_TOLERANCES * tolerance).max(1.0);
+    let mut rings = Vec::new();
+    let mut from = 0;
+    for k in 1..=seen.len() {
+        if k < seen.len() && seen[k].0 - seen[k - 1].0 <= gap {
+            continue;
+        }
+        let mut by_band: std::collections::BTreeMap<i64, Vec<usize>> = std::collections::BTreeMap::new();
+        for s in seen.get(from..k).unwrap_or_default() {
+            by_band.entry((s.1 / RING_BAND).floor() as i64).or_default().push(s.2);
+        }
+        rings.extend(by_band.into_values());
+        from = k;
+    }
+    rings
+}
+
 /// One pass of [`axis_on_scan`]: how far to move the axis's point (square to it) and what to add
 /// to its direction, and the triangles' mean radius. `None` when too few bands go round the axis.
 fn axis_step(middles: &[(Vec3, f64)], axis: &Axis) -> Option<(Vec3, Vec3, f64)> {
@@ -1174,7 +1537,7 @@ fn axis_step(middles: &[(Vec3, f64)], axis: &Axis) -> Option<(Vec3, Vec3, f64)> 
         .filter_map(|&(m, area)| {
             let v = m - axis.point;
             let (x, y) = (v.dot(across), v.dot(other));
-            let r = x.hypot(y);
+            let r = x.det_hypot(y);
             (r > 0.0).then(|| [v.dot(axis.direction), r, x / r, y / r, area])
         })
         .collect();
@@ -1198,7 +1561,7 @@ fn axis_step(middles: &[(Vec3, f64)], axis: &Axis) -> Option<(Vec3, Vec3, f64)> 
         let mut sectors = [false; 12];
         let (mut total, mut height) = (0.0, 0.0);
         for s in band.iter().filter_map(|&k| seen.get(k)) {
-            let turn = s[3].atan2(s[2]) + std::f64::consts::PI;
+            let turn = s[3].det_atan2(s[2]) + std::f64::consts::PI;
             if let Some(sector) = sectors.get_mut(((turn / std::f64::consts::TAU * 12.0) as usize).min(11)) {
                 *sector = true;
             }
@@ -1232,7 +1595,7 @@ fn axis_step(middles: &[(Vec3, f64)], axis: &Axis) -> Option<(Vec3, Vec3, f64)> 
     }
     let mean = |i: usize| centres.iter().map(|c| c[i] * c[3]).sum::<f64>() / total;
     let (h, a, b) = (mean(0), mean(1), mean(2));
-    let spread = centres.iter().map(|c| (c[0] - h).powi(2) * c[3]).sum::<f64>() / total;
+    let spread = centres.iter().map(|c| (c[0] - h).det_powi(2) * c[3]).sum::<f64>() / total;
     // The line through the centres: its slope is the lean, where the bands run far enough along.
     let (lean_a, lean_b) = if centres.len() >= 3 && spread.sqrt() >= AXIS_LEAN_SPAN * radius / 2.0 {
         let slope = |i: usize| centres.iter().map(|c| (c[0] - h) * (c[i] - mean(i)) * c[3]).sum::<f64>() / total / spread;
@@ -1297,7 +1660,7 @@ pub fn spokes_about(faces: &[Face], axis: &Axis, members: &[usize]) -> Option<Sp
             let d = place - axis.point;
             let off = d - axis.direction * d.dot(axis.direction);
             let tilt = direction.and_then(|v| v.normalized()).map_or(0.0, |v| v.dot(axis.direction).abs());
-            Seen { k, kind, size, tilt, reach: off.len(), angle: off.dot(other).atan2(off.dot(across)).rem_euclid(TAU) }
+            Seen { k, kind, size, tilt, reach: off.len(), angle: off.dot(other).det_atan2(off.dot(across)).rem_euclid(TAU) }
         })
         .collect();
     let total: f64 = faces.iter().map(|f| f.area).sum();
@@ -1500,7 +1863,7 @@ pub fn pattern_plans(faces: &[Face], repeats: &[Repeat], rounds: &BTreeSet<usize
 
 /// `p` turned `angle` radians about the unit `axis` through the origin.
 fn turned(p: Vec3, axis: Vec3, angle: f64) -> Vec3 {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     p * c + axis.cross(p) * s + axis * (axis.dot(p) * (1.0 - c))
 }
 
@@ -1705,7 +2068,7 @@ pub fn with_unscanned_places(
             continue;
         }
         // Each one's angle from the first, round the axis, and the fewest even places holding all.
-        let angle_of = |out: Vec3| out0.cross(out).dot(a).atan2(out0.dot(out)).rem_euclid(TAU);
+        let angle_of = |out: Vec3| out0.cross(out).dot(a).det_atan2(out0.dot(out)).rem_euclid(TAU);
         let mut angles: Vec<(f64, usize)> = group.iter().map(|&j| (angle_of(free[j].4), j)).collect();
         angles.sort_by(|x, y| x.0.total_cmp(&y.0));
         let Some(places) = ((group.len() + 1)..=MOST_PLACES).find(|&n| {
@@ -1800,7 +2163,7 @@ fn round_a_circle(members: &[usize], places: &[Vec3], kind: Kind, axis: Option<V
         .map(|(k, p)| {
             let d = *p - middle;
             let (x, y) = (d.dot(across), d.dot(other));
-            (y.atan2(x).rem_euclid(TAU), k, x.hypot(y))
+            (y.det_atan2(x).rem_euclid(TAU), k, x.det_hypot(y))
         })
         .collect();
     let radius = around.iter().map(|a| a.2).sum::<f64>() / around.len() as f64;
@@ -2132,17 +2495,17 @@ pub struct Reading {
     pub in_shapes: f64,
     pub prisms: Vec<Prism>,
     /// How many more prisms the shapes seemed to make whose slice halfway along runs round no
-    /// walls of theirs, so Extrude It could not build them: left out of `prisms`.
+    /// walls of theirs, so Extrude from Scan could not build them: left out of `prisms`.
     pub unread_prisms: usize,
     pub revolve: Option<Revolve>,
     /// With no turned part: the axis round shapes still share ([`round_axis`]), when they cover at
     /// least [`PARTLY_TURNED`] of the shapes (a wheel, a hub with spokes or bosses).
     pub partly_turned: Option<Revolve>,
     /// A turned part's faces repeated evenly round its axis (a wheel's spokes), left out of its
-    /// profile: Revolve It turns the part with the openings between them filled.
+    /// profile: Revolve from Scan turns the part with the openings between them filled.
     pub spokes: Option<Spokes>,
     /// Why the turned part's profile cannot be read (a face about the axis missing, or one too
-    /// many), when there is a turned part and Revolve It could not build it.
+    /// many), when there is a turned part and Revolve from Scan could not build it.
     pub turned_unread: Option<String>,
     pub repeats: Vec<Repeat>,
     /// The repeats of round holes or bosses a solid can be built with as a pattern.
@@ -2150,12 +2513,12 @@ pub struct Reading {
     pub holes: Vec<Hole>,
     /// The faces that are rounds along an edge (a fillet), not features of their own.
     pub rounds: BTreeSet<usize>,
-    /// The rounds along an edge no profile holds, for Fillet It: cylinders (a torus where two
+    /// The rounds along an edge no profile holds, for Fillet All from Scan: cylinders (a torus where two
     /// rounds meet is made by filleting their edges).
     pub fillets: Vec<EdgeRound>,
-    /// The flat chamfers along an edge no profile holds, for Chamfer It.
+    /// The flat chamfers along an edge no profile holds, for Chamfer All from Scan.
     pub chamfers: Vec<EdgeChamfer>,
-    /// Walls of one thickness, open at an end: the prisms are read off the outside, and Shell It
+    /// Walls of one thickness, open at an end: the prisms are read off the outside, and Shell from Scan
     /// hollows the body they make.
     pub shell: Option<Shell>,
     /// The part's size, the diagonal of its box.
@@ -2164,17 +2527,17 @@ pub struct Reading {
     /// of about the same area) evenly along a line or round a circle: each repeat's `members` are
     /// indices into `prisms`, the first the one to extrude, the rest made by patterning it.
     pub prism_repeats: Vec<Repeat>,
-    /// A coil spring the tori make, for Coil It.
+    /// A coil spring the tori make, for Coil from Scan.
     pub coil: Option<crate::coil::Coil>,
     /// A screw thread on a shank or in a bore (its flanks, tori and freeform pieces, swept by one
-    /// helical motion), for Thread It.
+    /// helical motion), for Thread from Scan.
     pub thread: Option<crate::coil::Thread>,
-    /// A bar bent along a flat path (cylinders and the tori of its bends), for Pipe It.
+    /// A bar bent along a flat path (cylinders and the tori of its bends), for Pipe from Scan.
     pub pipe: Option<crate::pipe::Pipe>,
     /// With no pipe, coil or turned part read: round tubes bent through space (a manifold's
-    /// runners), longest first, for Tubes It.
+    /// runners), longest first, for Tubes from Scan.
     pub tubes: Vec<crate::tubes::Tube>,
-    /// With no prism, turned part, pipe or coil read: the part as sections lofted, for Loft It.
+    /// With no prism, turned part, pipe or coil read: the part as sections lofted, for Loft from Scan.
     pub loft: Option<crate::loft::Loft>,
 }
 
@@ -2205,7 +2568,7 @@ pub fn is_round_hole(scan: &Scan, segment: &Segment, outward: f64) -> bool {
     facing * outward < 0.0
 }
 
-/// Whether the cylinder of `segment` is a hole Cut It should drill: material round it
+/// Whether the cylinder of `segment` is a hole Cut Hole from Scan should drill: material round it
 /// ([`is_round_hole`]) at least half way round its axis. A narrower hollow strip is the round in an
 /// inside corner or the side of a groove, which a cut through the part would ruin it with.
 pub fn is_hole_to_cut(scan: &Scan, segment: &Segment, outward: f64) -> bool {
@@ -2222,7 +2585,7 @@ fn arc_covered(scan: &Scan, segment: &Segment) -> f64 {
         .iter()
         .filter_map(|&t| scan.corners(t))
         .map(|[a, b, c]| (a + b + c) / 3.0 - point)
-        .map(|d| d.dot(v).atan2(d.dot(u)))
+        .map(|d| d.dot(v).det_atan2(d.dot(u)))
         .collect();
     if angles.len() < 2 {
         return 0.0;
@@ -2317,7 +2680,7 @@ pub fn same_surfaces(scan: &Scan, shaped: &[&Segment], tolerance: f64) -> (Vec<u
     order.sort_by(|&a, &b| shaped[b].area.total_cmp(&shaped[a].area).then(a.cmp(&b)));
     let corners = |triangles: &[usize]| -> Vec<Vec3> { triangles.iter().filter_map(|&t| scan.corners(t)).flatten().collect() };
     let within = |shape: &Shape, points: &[Vec3]| {
-        !points.is_empty() && (points.iter().map(|&p| shape.distance(p).powi(2)).sum::<f64>() / points.len() as f64).sqrt() <= tolerance
+        !points.is_empty() && (points.iter().map(|&p| shape.distance(p).det_powi(2)).sum::<f64>() / points.len() as f64).sqrt() <= tolerance
     };
     let mut same: Vec<usize> = (0..n).collect();
     let mut surfaces: Vec<Surface> = Vec::new();
@@ -2485,7 +2848,7 @@ pub fn with_holes_seen(scan: &Scan, mut outcome: Outcome) -> (Outcome, Option<Re
     let read_already = |hole: &crate::wheel::SeenHole, segments: &[Segment]| {
         segments.iter().any(|g| match g.shape {
             Some(Shape::Cylinder { point, axis: d, radius }) => d.normalized().is_some_and(|d| {
-                d.dot(along).abs() >= SEEN_HOLE_LEAN.cos()
+                d.dot(along).abs() >= SEEN_HOLE_LEAN.det_cos()
                     && (radius - hole.radius).abs() <= SEEN_HOLE_SIZE * radius.max(hole.radius)
                     && off_line(point, hole.middle, along) <= 0.5 * hole.radius
             }),
@@ -2514,7 +2877,7 @@ pub fn with_holes_seen(scan: &Scan, mut outcome: Outcome) -> (Outcome, Option<Re
         let Some(band) = band else { continue };
         let Shape::Cylinder { point, axis: d, radius } = band.shape else { continue };
         let Some(d) = d.normalized() else { continue };
-        if d.dot(along).abs() < SEEN_HOLE_LEAN.cos()
+        if d.dot(along).abs() < SEEN_HOLE_LEAN.det_cos()
             || (radius - hole.radius).abs() > SEEN_HOLE_SIZE * radius.max(hole.radius)
             || off_line(point, hole.middle, along) > 0.5 * radius
         {
@@ -2688,7 +3051,7 @@ fn read_signed(scan: &Scan, outcome: &Outcome, sign: f64) -> Reading {
         && let Some(found) = {
             // A thread's flanks repeat along its helix, not round the axis: four turns of an M10's
             // flanks, read as alike faces evenly round it, made a threaded rod a wheel of five
-            // spokes, and Revolve It turned its teeth into rings.
+            // spokes, and Revolve from Scan turned its teeth into rings.
             let mut not_spokes = round.members.clone();
             not_spokes.extend(thread.iter().flat_map(|t| t.faces.iter().copied()));
             spokes_about(&faces, &round.axis, &not_spokes).filter(|sp| round.share + sp.share >= MOSTLY_TURNED)
@@ -2707,9 +3070,17 @@ fn read_signed(scan: &Scan, outcome: &Outcome, sign: f64) -> Reading {
             .flat_map(|&k| whole(k).triangles.clone())
             .collect();
         r.axis = axis_on_scan(scan, &r.axis, &round);
+        // And to the part's own outer skin, where that leaves the skin rounder: the faces Find
+        // All fits cover what it could fit, and on a car rim as scanned the axis they gave still
+        // stood 0.71 mm and 0.44° off the one its barrel's circles give, 63 % of the barrel's
+        // skin within 0.2 mm of round about it where 98 % is about the skin's own (2026-12-07).
+        r.axis = axis_on_skin(scan, &r.axis, outcome.tolerance);
+        // And turned square to its flat rings, which fix its direction far more sharply than the
+        // skin can ([`axis_on_rings`]).
+        r.axis = axis_on_rings(scan, &r.axis, outcome.tolerance);
     }
     // A wheel whose barrel and hub hold most of the shapes reads as turned all through, and its
-    // spokes (freeform, no faces Find All reads) were never looked for: Revolve It filled its
+    // spokes (freeform, no faces Find All reads) were never looked for: Revolve from Scan filled its
     // windows (a car wheel, 2026-11-30: 11 % of it within 0.2 mm). Seen along the axis, the
     // windows show where the spokes are, halfway between them.
     if spokes.is_none()
@@ -2720,7 +3091,7 @@ fn read_signed(scan: &Scan, outcome: &Outcome, sign: f64) -> Reading {
     }
     let partly_turned = if revolve.is_none() { round_axis(&faces, size).filter(|r| r.share >= PARTLY_TURNED) } else { None };
     // Holes as a Hole feature makes them (a counterbore, a countersink, a blind hole's point, a
-    // tap drill): Hole It drills each whole, so none of their faces is a prism's wall or end, whose
+    // tap drill): Hole from Scan drills each whole, so none of their faces is a prism's wall or end, whose
     // levels would cut the prism into slabs at a counterbore's step or a blind hole's end.
     let formed = crate::hole_form::read(&faces, &hole, &span_of, crate::surface_centre(scan).unwrap_or(Vec3::ZERO), outcome.tolerance, size, &pieces);
     let in_formed: BTreeSet<usize> = formed.iter().flat_map(|f| f.faces.iter().copied()).collect();
@@ -2744,8 +3115,8 @@ fn read_signed(scan: &Scan, outcome: &Outcome, sign: f64) -> Reading {
     } else {
         None
     };
-    // Only a prism Extrude It can build: not the steps of a turned part read twice over (walls all
-    // about the turning axis, or about it with holes through them, which Cut It makes: extruded
+    // Only a prism Extrude from Scan can build: not the steps of a turned part read twice over (walls all
+    // about the turning axis, or about it with holes through them, which Cut Hole from Scan makes: extruded
     // too, such a slab lies on the turned body's own faces, which the kernel's boolean refuses or
     // leaves broken for the cuts after it, T-LESS part 4); not a hole (sides all holes, cut and
     // not extruded); and one whose slice halfway along runs round its walls (walls that bound
@@ -2799,7 +3170,7 @@ fn read_signed(scan: &Scan, outcome: &Outcome, sign: f64) -> Reading {
             }
         }
     }
-    // Drafts read where they make a prism Extrude It can build that explains more than the square
+    // Drafts read where they make a prism Extrude from Scan can build that explains more than the square
     // walls do: on a noisy scan, square walls can lean alike by chance into a drafted section whose
     // slice no profile goes round, which would hide the square prism there. Where the drafted
     // reading explains within [`LEAST_NEW`] of as much, the one in fewer prisms: a drafted cover's
@@ -2874,7 +3245,7 @@ fn read_signed(scan: &Scan, outcome: &Outcome, sign: f64) -> Reading {
     let shapes_area: f64 = faces.iter().map(|f| f.area).sum();
     let tubes_area: f64 = tubes.iter().flat_map(|t| t.faces.iter()).filter_map(|&k| faces.get(k)).map(|f| f.area).sum();
     let tubes = if tubes_area >= TUBES_SHARE * shapes_area { tubes } else { Vec::new() };
-    // A pipe's or a tube's straight runs read as prisms too: Pipe It and Tubes It build them.
+    // A pipe's or a tube's straight runs read as prisms too: Pipe from Scan and Tubes from Scan build them.
     let mut prisms = prisms;
     if let Some(pipe) = &pipe {
         prisms.retain(|p| !p.walls.iter().all(|w| pipe.faces.contains(w)));
@@ -2883,7 +3254,7 @@ fn read_signed(scan: &Scan, outcome: &Outcome, sign: f64) -> Reading {
     prisms.retain(|p| !p.walls.iter().all(|w| in_tubes.contains(w)));
     // On a turned part, a prism whose walls are mostly the turned faces reads the turned body again
     // from the side (T-LESS 13: across between its two flats, 9 mm, its walls half the revolve's
-    // faces), which Revolve It has built: the flats' own prism stays.
+    // faces), which Revolve from Scan has built: the flats' own prism stays.
     if let Some(r) = &revolve {
         let members: BTreeSet<usize> = r.members.iter().copied().collect();
         prisms.retain(|p| {
@@ -2989,6 +3360,65 @@ pub const LOFT_SECTIONS: usize = 5;
 mod tests {
     use super::*;
 
+    /// A drum (a cylinder r 200, 100 long) with a flat ring each end (r 150 to 240), about an axis
+    /// leaned from Z. Started 0.06° out (the drum's own skin reads that the same as the truth to a
+    /// few hundredths of a millimetre), the axis is turned square to the rings within 0.002°, its
+    /// point still on the drum. Started on the truth, it stays there. With no rings it is left.
+    #[test]
+    fn a_turned_axis_is_turned_square_to_its_flat_rings() {
+        let truth = Axis { point: Vec3::new(3.0, -2.0, 5.0), direction: Vec3::new(0.02, -0.01, 1.0).normalized().unwrap() };
+        let (across, other) = crate::in_plane(truth.direction);
+        let round = 360u32;
+        let at = |h: f64, r: f64, i: u32| {
+            let a = std::f64::consts::TAU * f64::from(i) / f64::from(round);
+            truth.point + truth.direction * h + (across * a.det_cos() + other * a.det_sin()) * r
+        };
+        let (mut positions, mut triangles) = (Vec::new(), Vec::new());
+        // A band of `rows` rows between two circles, given by height and radius at each end.
+        let mut band = |from: (f64, f64), to: (f64, f64), rows: u32| -> Vec<usize> {
+            let base = positions.len() as u32;
+            for j in 0..=rows {
+                let t = f64::from(j) / f64::from(rows);
+                for i in 0..round {
+                    positions.push(at(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t, i));
+                }
+            }
+            let first = triangles.len();
+            for j in 0..rows {
+                for i in 0..round {
+                    let (a, b) = (base + j * round + i, base + j * round + (i + 1) % round);
+                    triangles.push([a, b, b + round]);
+                    triangles.push([a, b + round, a + round]);
+                }
+            }
+            (first..triangles.len()).collect()
+        };
+        band((0.0, 200.0), (100.0, 200.0), 40);
+        let low = band((0.0, 240.0), (0.0, 150.0), 18);
+        let high = band((100.0, 150.0), (100.0, 240.0), 18);
+        let drum: Vec<usize> = (0..low[0]).collect();
+        let scan = Scan::new(&positions, &triangles);
+        let rings = [low, high];
+        let found = flat_rings(&scan, &Axis { point: truth.point, direction: truth.direction }, 0.2);
+        assert_eq!(found.iter().map(Vec::len).sum::<usize>(), rings.iter().map(Vec::len).sum::<usize>(), "the rings' triangles, not the drum's");
+        let degrees = |a: Vec3, b: Vec3| a.cross(b).len().det_asin().to_degrees();
+        let off_at = |axis: &Axis, h: f64| {
+            let v = truth.point + truth.direction * h - axis.point;
+            (v - axis.direction * v.dot(axis.direction)).len()
+        };
+        let middle = truth.point + truth.direction * 50.0;
+        let start = Axis { point: middle, direction: (truth.direction + (across * 0.6 + other * 0.8) * 0.06f64.to_radians()).normalized().unwrap() };
+        assert!(degrees(start.direction, truth.direction) > 0.059, "out to start with");
+        let turned = axis_on_rings(&scan, &start, 0.2);
+        assert!(degrees(turned.direction, truth.direction) < 0.002, "square to the rings: {}°", degrees(turned.direction, truth.direction));
+        assert!(off_at(&turned, 0.0) < 0.02 && off_at(&turned, 100.0) < 0.02, "on the drum: {} and {}", off_at(&turned, 0.0), off_at(&turned, 100.0));
+        let kept = axis_on_rings(&scan, &Axis { point: middle, direction: truth.direction }, 0.2);
+        assert!(degrees(kept.direction, truth.direction) < 1e-6 && off_at(&kept, 50.0) < 1e-6);
+        let drum_triangles: Vec<[u32; 3]> = drum.iter().filter_map(|&t| triangles.get(t).copied()).collect();
+        let bare = Scan::new(&positions, &drum_triangles);
+        assert_eq!(axis_on_rings(&bare, &start, 0.2), start, "no rings: left as it was");
+    }
+
     /// A barrel like a wheel's (a shallow cone, a cylinder, a cone back out; noise of a few
     /// hundredths) about an axis leaned from Z: from an axis 0.8 mm off and 0.1° out, as fitted
     /// shapes can leave it, the axis is put back on the barrel within a hundredth of a millimetre
@@ -3013,8 +3443,8 @@ mod tests {
                     };
                 for i in 0..round {
                     let a = turn * f64::from(i) / f64::from(round);
-                    let bump = if noisy { 0.03 * (f64::from(i * 7 + j * 13) * 1.618).sin() } else { 0.0 };
-                    positions.push(truth.point + truth.direction * h + (across * a.cos() + other * a.sin()) * (r + bump));
+                    let bump = if noisy { 0.03 * (f64::from(i * 7 + j * 13) * 1.618).det_sin() } else { 0.0 };
+                    positions.push(truth.point + truth.direction * h + (across * a.det_cos() + other * a.det_sin()) * (r + bump));
                 }
             }
             let closed = turn > 6.0;
@@ -3157,7 +3587,7 @@ mod tests {
     fn spokes_evenly_round_the_axis_are_found() {
         let axis = Axis { point: Vec3::ZERO, direction: Vec3::Z };
         let flank = |degrees: f64| {
-            let (s, c) = degrees.to_radians().sin_cos();
+            let (s, c) = degrees.to_radians().det_sin_cos();
             plane_at(Vec3::new(60.0 * c, 60.0 * s, 10.0), Vec3::new(-s, c, 0.3), 400.0)
         };
         let round = vec![cylinder(Vec3::ZERO, Vec3::Z, 100.0), cylinder(Vec3::ZERO, Vec3::Z, 30.0)];
@@ -3177,11 +3607,11 @@ mod tests {
     fn a_spoke_face_found_on_all_but_one_spoke_is_a_spokes_face() {
         let axis = Axis { point: Vec3::ZERO, direction: Vec3::Z };
         let flank = |degrees: f64| {
-            let (s, c) = degrees.to_radians().sin_cos();
+            let (s, c) = degrees.to_radians().det_sin_cos();
             plane_at(Vec3::new(60.0 * c, 60.0 * s, 10.0), Vec3::new(-s, c, 0.3), 400.0)
         };
         let side = |degrees: f64| {
-            let (s, c) = degrees.to_radians().sin_cos();
+            let (s, c) = degrees.to_radians().det_sin_cos();
             Face { shape: Shape::Cylinder { point: Vec3::new(80.0 * c, 80.0 * s, 0.0), axis: Vec3::Z, radius: 12.0 }, area: 300.0 }
         };
         let mut faces = vec![cylinder(Vec3::ZERO, Vec3::Z, 100.0), cylinder(Vec3::ZERO, Vec3::Z, 30.0)];
@@ -3348,8 +3778,10 @@ mod tests {
         let found = repeats(&row);
         assert_eq!(found.len(), 1);
         assert!(matches!(found[0].layout, Layout::Linear { step } if (step.len() - 15.0).abs() < 1e-9));
-        let ring: Vec<Face> =
-            (0..6).map(|k| f64::from(k) * TAU / 6.0).map(|a| cylinder(Vec3::new(40.0 * a.cos(), 40.0 * a.sin(), 7.0), Vec3::Z, 4.0)).collect();
+        let ring: Vec<Face> = (0..6)
+            .map(|k| f64::from(k) * TAU / 6.0)
+            .map(|a| cylinder(Vec3::new(40.0 * a.det_cos(), 40.0 * a.det_sin(), 7.0), Vec3::Z, 4.0))
+            .collect();
         let found = repeats(&ring);
         assert!(matches!(found[0].layout, Layout::Circular { angle, .. } if (angle - TAU / 6.0).abs() < 1e-9), "{found:?}");
         let grid: Vec<Face> =
@@ -3372,7 +3804,7 @@ mod tests {
         let axis = Axis { point: Vec3::ZERO, direction: Vec3::Z };
         let at = |degrees: f64, r: f64, z: f64| {
             let a = degrees.to_radians();
-            Vec3::new(r * a.cos(), r * a.sin(), z)
+            Vec3::new(r * a.det_cos(), r * a.det_sin(), z)
         };
         // A disc 60 across and 8 thick, scanned on both faces except within 6 of each place given.
         let faces_points = |missing: &[f64]| -> Vec<Vec3> {
@@ -3381,7 +3813,7 @@ mod tests {
                 for j in -30..=30 {
                     let (x, y) = (f64::from(i), f64::from(j));
                     let p = Vec3::new(x, y, 0.0);
-                    if x.hypot(y) < 30.0 && !missing.iter().any(|&d| p.dist(at(d, 22.0, 0.0)) < 6.0) {
+                    if x.det_hypot(y) < 30.0 && !missing.iter().any(|&d| p.dist(at(d, 22.0, 0.0)) < 6.0) {
                         points.extend([p, Vec3::new(x, y, 8.0)]);
                     }
                 }
@@ -3425,7 +3857,7 @@ mod tests {
     fn holes_drilled_along_the_radius_are_a_ring() {
         let faces: Vec<Face> = (0..3)
             .map(|k| f64::from(k) * TAU / 3.0)
-            .map(|a| cylinder(Vec3::new(14.0 * a.cos(), 14.0 * a.sin(), 20.0), Vec3::new(a.cos(), a.sin(), 0.0), 3.0))
+            .map(|a| cylinder(Vec3::new(14.0 * a.det_cos(), 14.0 * a.det_sin(), 20.0), Vec3::new(a.det_cos(), a.det_sin(), 0.0), 3.0))
             .collect();
         let found = repeats(&faces);
         assert_eq!(found.len(), 1, "{found:?}");
@@ -3451,7 +3883,7 @@ mod tests {
 
     /// A box's floor, and one side of it read as a sliver of a wide round (as Find All reads a
     /// fillet on a noisy scan): the shapes alone make an open prism, but its slice halfway runs on
-    /// the round for one short arc and on nothing else of it, so Extrude It could not build it.
+    /// the round for one short arc and on nothing else of it, so Extrude from Scan could not build it.
     /// Reconstruct leaves it out and counts it.
     #[test]
     fn walls_that_go_round_nothing_are_no_prism() {
@@ -3496,7 +3928,7 @@ mod tests {
         let side = |k: usize| -> Vec<usize> { (k * per..(k + 1) * per).collect() };
         let segment = |triangles: Vec<usize>, shape: Shape, area: f64| Segment { triangles, shape: Some(shape), area, rms: 0.0 };
         let plane = |point: Vec3, normal: Vec3| Shape::Plane { point, normal };
-        let turned = Vec3::new(0.3f64.to_radians().sin(), -0.3f64.to_radians().cos(), 0.0);
+        let turned = Vec3::new(0.3f64.to_radians().det_sin(), -0.3f64.to_radians().det_cos(), 0.0);
         let outcome = Outcome {
             segments: vec![
                 segment(side(4), plane(Vec3::ZERO, -Vec3::Z), 400.0),

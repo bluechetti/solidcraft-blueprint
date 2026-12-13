@@ -1,4 +1,4 @@
-//! Wrap Scan: one patch network over a whole scan, for parts no exact face describes (cast and
+//! Auto Surface: one patch network over a whole scan, for parts no exact face describes (cast and
 //! organic parts). Design: `~/Projects/solidcraft-handoff/designs/A1-wrap-and-hybrid.md`.
 //!
 //! The layout and the rounds are adapted from d0pawlus/SurfaceCraft's `surface.wrap` (MIT OR
@@ -32,6 +32,7 @@
 //! fold a patch); it counts only when that point's triangle faces within about 72° of the coarse
 //! triangle (cos 0.3, as d0's), so a thin wall's far side is never taken. Continuity across sides is position only (G0); tangency is a later step.
 
+use cad_geom::det::DetMath as _;
 use std::collections::HashMap;
 
 use solidcore_record::Vec3;
@@ -183,6 +184,9 @@ pub struct Coarse {
     /// fitting within the most patches (a try goes on from an earlier one's mesh, so it costs far
     /// less than the round's first).
     pub reductions: usize,
+    /// Holes of the coarse mesh closed because they were smaller than its triangles (a capped
+    /// wrap's: [`evened`]).
+    pub holes_closed: usize,
 }
 
 impl Coarse {
@@ -300,11 +304,11 @@ fn reduce_once(scan: &Scan, tree: &TriangleTree, budget: &[f64], cap: usize) -> 
         }
         scale = match (under, over) {
             (Some((s1, n1)), Some((s2, n2))) if n1 > 0 && n2 > n1 && s1 > s2 => {
-                let (l1, l2) = (s1.ln(), s2.ln());
-                let (m1, m2) = ((n1 as f64).ln(), (n2 as f64).ln());
-                let at_aim = l1 + (aim.ln() - m1) * (l2 - l1) / (m2 - m1);
+                let (l1, l2) = (s1.det_ln(), s2.det_ln());
+                let (m1, m2) = ((n1 as f64).det_ln(), (n2 as f64).det_ln());
+                let at_aim = l1 + (aim.det_ln() - m1) * (l2 - l1) / (m2 - m1);
                 // Kept inside the bracket, so it closes in even where the line is a poor guess.
-                at_aim.exp().clamp(s2 + 0.05 * (s1 - s2), s1 - 0.05 * (s1 - s2))
+                at_aim.det_exp().clamp(s2 + 0.05 * (s1 - s2), s1 - 0.05 * (s1 - s2))
             }
             // One side only: by the 1 / scale law, bounded so one wrong guess cannot run away.
             _ => scale * (n.max(1) as f64 / aim).clamp(0.25, 4.0),
@@ -324,6 +328,71 @@ fn reduce_once(scan: &Scan, tree: &TriangleTree, budget: &[f64], cap: usize) -> 
 
 /// About how many patches the layout lays on a coarse mesh: three to a triangle, four to each pair
 /// laid as one quad (a little margin, as the tidy pass may pair a few triangles differently).
+/// A triangle is a sliver with an angle under this (20°), and a capped mesh is made even when
+/// this share of its triangles are.
+const SLIVER: f64 = 0.349;
+const SLIVERS: f64 = 0.25;
+/// Tries at making a capped mesh even with as many patches as it had.
+const EVEN_TRIES: usize = 4;
+/// Rounds of splitting, collapsing, flipping and relaxing in each.
+const EVEN_ROUNDS: usize = 6;
+
+/// A capped coarse mesh that is mostly slivers made fit to lay patches on, with about as many
+/// patches as it would have laid: its holes no wider than a side of its triangles (were they all alike) closed
+/// ([`even::close_small_holes`]) and its triangles made even ([`even::even`]). How many holes
+/// were closed; `None` where the mesh is left as it is.
+///
+/// A reduction cut to the most patches keeps what costs most to lose, so on a scan of many small
+/// holes and features it is rings of slivers round the holes and crumples round the features
+/// (of the own scan's 12,273 triangles 84 % touched a rim, 1,117 of its 1,219 rims had four
+/// vertices or fewer, and 47 % had an angle under 20°). Patches laid on those curl and fold, and
+/// the mesher cannot follow them. Even triangles of the same number, with the holes the
+/// triangles cannot go round closed: 66 % of that scan within the tolerance, not 58; half the
+/// patches that turn past a right angle.
+fn evened(r: &mut reduce::Reduced, under: &Under) -> Option<usize> {
+    let had = patches_laid(&r.positions, &r.triangles);
+    // Only a reduction that is mostly slivers: one of well-shaped triangles lays the scan as
+    // well as its number allows (a closed blob's, 6 to 12 % of them slivers, held 99.5 % of it
+    // and evened 99.47), and its sizes follow the scan's detail more closely than even ones do.
+    let corners = |t: &[u32; 3]| Some([*r.positions.get(t[0] as usize)?, *r.positions.get(t[1] as usize)?, *r.positions.get(t[2] as usize)?]);
+    let slivers = r.triangles.iter().filter(|t| corners(t).is_none_or(|c| smallest_angle(c) < SLIVER)).count();
+    if (slivers as f64) < SLIVERS * r.triangles.len() as f64 {
+        return None;
+    }
+    let whole: f64 = r
+        .triangles
+        .iter()
+        .filter_map(|t| Some([*r.positions.get(t[0] as usize)?, *r.positions.get(t[1] as usize)?, *r.positions.get(t[2] as usize)?]))
+        .map(|[a, b, c]| (b - a).cross(c - a).len() / 2.0)
+        .sum();
+    if r.triangles.is_empty() || !(whole > 0.0) {
+        return None;
+    }
+    // The side of the triangles were they all alike and equal-sided.
+    let side = (whole / r.triangles.len() as f64 * 4.0 / 3f64.sqrt()).sqrt();
+    let closed = crate::even::close_small_holes(&mut r.positions, &mut r.triangles, side);
+    let nearest = |p: Vec3| {
+        let (_, t) = under.tree.nearest(p)?;
+        let [a, b, c] = under.scan.corners(t as usize)?;
+        Some(((b - a).cross(c - a).normalized()?, closest_on_triangle(p, a, b, c)))
+    };
+    let project = |p: Vec3, n: Vec3| nearest(p).filter(|(m, _)| m.dot(n) >= FACING).map(|(_, q)| q);
+    let facing = |p: Vec3| nearest(p).map(|(m, _)| m);
+    let (positions, triangles) = (r.positions.clone(), r.triangles.clone());
+    let mut most = r.triangles.len();
+    for _ in 0..EVEN_TRIES {
+        (r.positions, r.triangles) = (positions.clone(), triangles.clone());
+        crate::even::even(&mut r.positions, &mut r.triangles, 0.0, most, EVEN_ROUNDS, &project, &facing);
+        let laid = patches_laid(&r.positions, &r.triangles);
+        // Within a fourteenth under what it had: near enough.
+        if laid <= had && laid * 14 >= had * 13 {
+            break;
+        }
+        most = ((most as f64) * (had as f64) * 0.97 / (laid.max(1) as f64)) as usize;
+    }
+    Some(closed)
+}
+
 fn patches_laid(positions: &[Vec3], triangles: &[[u32; 3]]) -> usize {
     let paired = pairs(positions, triangles).iter().filter(|p| p.is_some()).count();
     (3 * triangles.len()).saturating_sub(paired) + triangles.len() / 32
@@ -392,6 +461,15 @@ impl Under<'_> {
         // scan's height. A sideways move as large as the tolerance would reorder the corners and
         // places of a thin face and fold its patches.
         Some(p + facing * (q - p).dot(facing))
+    }
+}
+
+impl Under<'_> {
+    /// The normal of the scan's triangle nearest `p`.
+    fn normal(&self, p: Vec3) -> Option<Vec3> {
+        let (_, t) = self.tree.nearest(p)?;
+        let [a, b, c] = self.scan.corners(t as usize)?;
+        (b - a).cross(c - a).normalized()
     }
 }
 
@@ -571,7 +649,7 @@ fn surfaces(nets: &[[Vec3; 16]]) -> Vec<NurbsSurface> {
 
 /// The layout's quads (four layout points each, and the way the quad faces) and each one's net,
 /// its sides fitted one by one and then its inner points.
-fn layout(under: &Under, positions: &[Vec3], triangles: &[[u32; 3]]) -> (Vec<([u32; 4], Vec3)>, Vec<[Vec3; 16]>) {
+fn layout(under: &Under, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> (Vec<([u32; 4], Vec3)>, Vec<[Vec3; 16]>) {
     let cp = positions;
     // Layout points: the coarse corners, then each edge's midpoint, then each triangle's middle.
     let mut points: Vec<Vec3> = cp.to_vec();
@@ -633,7 +711,20 @@ fn layout(under: &Under, positions: &[Vec3], triangles: &[[u32; 3]]) -> (Vec<([u
             }
         }
     }
-    let mut placed: Vec<Vec3> = par::map(points.len(), |k| under.under(points[k], facing_of[k]).unwrap_or(points[k]));
+    // How far each point may move onto the scan: a share of the shortest side of the quads under
+    // [`PLACE_SMALL`] tolerances it is a corner of ([`PLACE_SHARE`]); a larger quad's points move
+    // onto the scan as they are placed.
+    let mut reach = vec![f64::INFINITY; points.len()];
+    for (q, _) in &quads {
+        let shortest = (0..4).map(|s| points[q[s] as usize].dist(points[q[(s + 1) % 4] as usize])).fold(f64::INFINITY, f64::min);
+        if shortest >= PLACE_SMALL * tolerance {
+            continue;
+        }
+        for &p in q {
+            reach[p as usize] = reach[p as usize].min(PLACE_SHARE * shortest);
+        }
+    }
+    let mut placed: Vec<Vec3> = par::map(points.len(), |k| placed_within(points[k], under.under(points[k], facing_of[k]), reach[k]));
     // Each side once, from its lower point to its higher one.
     let mut sides: HashMap<(u32, u32), Vec3> = HashMap::new();
     for (q, f) in &quads {
@@ -728,6 +819,79 @@ fn layout(under: &Under, positions: &[Vec3], triangles: &[[u32; 3]]) -> (Vec<([u
     (quads, nets)
 }
 
+/// A layout point of a quad shorter than [`PLACE_SMALL`] tolerances moves onto the scan by at most
+/// this share of the quad's shortest side ([`placed_within`]). Held for every quad, the points
+/// near any smallish quad were held off the scan and a water pump's wrap lost 3.6 points within
+/// the tolerance (2026-12-12).
+const PLACE_SHARE: f64 = 0.25;
+const PLACE_SMALL: f64 = 2.0;
+
+/// `p` moved toward its place on the scan `on` by at most `reach`. Placing a point moves it by as
+/// much as the coarse mesh lies off the scan, the tolerance; on a triangle smaller than that the
+/// points cross, and the patch laid on them folds (a water pump's sliver, 0.3 mm across: a patch
+/// whose corners faced opposite ways, refused by the kernel's check, 2026-12-12). Held to a share
+/// of its own patches' size, no point crosses another; a triangle that small is within the
+/// tolerance of the scan where it lies.
+fn placed_within(p: Vec3, on: Option<Vec3>, reach: f64) -> Vec3 {
+    let Some(q) = on else { return p };
+    let d = (q - p).len();
+    if d <= reach || !(d > 0.0) { q } else { p + (q - p) * (reach / d) }
+}
+
+/// A piece of the coarse mesh this many tolerances across or less is a speck ([`without_specks`]).
+const SPECK_TOLERANCES: f64 = 5.0;
+
+/// `triangles` without the pieces (joined through their sides, not their corners alone) whose box
+/// is no more than `size` across, when a larger piece is left. A speck can touch the part at one
+/// corner (a water pump's two did): joined through corners it is the part's, and the sew then
+/// parts it off there as a shell of its own.
+fn without_specks(positions: &[Vec3], triangles: &mut Vec<[u32; 3]>, size: f64) {
+    let n = triangles.len();
+    let mut sets = crate::UnionFind::new(n);
+    let mut by_side: HashMap<(u32, u32), usize> = HashMap::new();
+    for (t, tri) in triangles.iter().enumerate() {
+        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            match by_side.entry((a.min(b), a.max(b))) {
+                std::collections::hash_map::Entry::Occupied(o) => sets.join(*o.get(), t),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(t);
+                }
+            }
+        }
+    }
+    // Each piece's box: least x, y, z then most.
+    let mut boxes: HashMap<usize, [f64; 6]> = HashMap::new();
+    for (t, tri) in triangles.iter().enumerate() {
+        let b = boxes.entry(sets.find(t)).or_insert([
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ]);
+        for &v in tri {
+            if let Some(&p) = positions.get(v as usize) {
+                for (i, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+                    b[i] = b[i].min(c);
+                    b[i + 3] = b[i + 3].max(c);
+                }
+            }
+        }
+    }
+    let speck = |b: &[f64; 6]| Vec3::new(b[3] - b[0], b[4] - b[1], b[5] - b[2]).len() <= size;
+    if boxes.values().all(speck) {
+        return;
+    }
+    let roots: Vec<usize> = (0..n).map(|t| sets.find(t)).collect();
+    let mut t = 0;
+    triangles.retain(|_| {
+        let keep = boxes.get(&roots[t]).is_none_or(|b| !speck(b));
+        t += 1;
+        keep
+    });
+}
+
 /// Rounds of the network fit ([`refit`]): each solves every point of the network at once, then
 /// moves each scan point's place on its patch to its foot there (Hoschek's parameter correction,
 /// as [`crate::net_fit`] makes for one net).
@@ -747,6 +911,10 @@ const STIFFER_TRIES: usize = 8;
 /// Conjugate gradient steps at most, and the residual (against the right-hand side) it stops at.
 const CG_STEPS: usize = 400;
 const CG_TOLERANCE: f64 = 1e-10;
+/// A scan point whose foot is held at a patch's side is no data for that patch when its offset
+/// from there leans more than this from the surface's normal (a cosine: 60°): its foot lies past
+/// the side.
+const ALONG_SIDE: f64 = 0.5;
 /// A scan point farther than this many tolerances from the patches is no data for them (a speck,
 /// or the scan's far side across a gap).
 const REFIT_REACH: f64 = 10.0;
@@ -854,6 +1022,18 @@ fn feet(scan: &Scan, nets: &[[Vec3; 16]], sampled: &[usize], reach: f64) -> Vec<
             u = (u + du).clamp(0.0, 1.0);
             v = (v + dv).clamp(0.0, 1.0);
         }
+        // A point whose foot was held at the patch's side, its offset mostly along the surface,
+        // has its foot past that side, on the patch beside it: here it would pull the side's
+        // points along the surface (the hook a side curls into), so it is no data for this round.
+        if u == 0.0 || u == 1.0 || v == 0.0 || v == 1.0 {
+            let (s, su, sv) = eval_d(net, u, v);
+            let r = p - s;
+            let n = su.cross(sv);
+            let (rl, nl) = (r.len(), n.len());
+            if rl > 0.0 && nl > 0.0 && r.dot(n).abs() < ALONG_SIDE * rl * nl {
+                return None;
+            }
+        }
         Some((patch, u, v, p))
     });
     found.into_iter().flatten().collect()
@@ -870,8 +1050,9 @@ fn solve_network(
     count: usize,
     start: &[Vec3],
     from: &[Vec3],
-    bend: &[(Vec<(usize, f64)>, f64)],
+    bend: &[(Vec<(usize, f64)>, f64, usize)],
     stiff: &[f64],
+    aspect: &[[f64; 3]],
 ) -> Option<Vec<Vec3>> {
     let n = ids.len();
     let mut blocks = vec![[[0.0f64; 16]; 16]; n];
@@ -892,9 +1073,10 @@ fn solve_network(
         return None;
     }
     let hold = REFIT_HOLD * mean;
-    for (block, s) in blocks.iter_mut().zip(stiff) {
+    for ((block, s), shape) in blocks.iter_mut().zip(stiff).zip(aspect) {
         let lambda = REFIT_BEND * mean * s;
-        for (row, w) in bend {
+        for (row, w, kind) in bend {
+            let w = w * shape.get(*kind).copied().unwrap_or(1.0);
             for &(a, wa) in row {
                 for &(b, wb) in row {
                     block[a][b] += lambda * w * wa * wb;
@@ -985,26 +1167,29 @@ fn refit(scan: &Scan, quads: &[([u32; 4], Vec3)], nets: &[[Vec3; 16]], sampled: 
     let start = x.clone();
     let mut current: Vec<[Vec3; 16]> = nets.to_vec();
     // The bending's rows on a 4 × 4 net: second differences along u and v, and the twist twice.
-    let mut bend: Vec<(Vec<(usize, f64)>, f64)> = Vec::new();
+    // Each row tagged by what it bends: 0 along u, 1 along v, 2 the twist.
+    let mut bend: Vec<(Vec<(usize, f64)>, f64, usize)> = Vec::new();
     for j in 0..4 {
         for i in 1..3 {
-            bend.push((vec![(j * 4 + i - 1, 1.0), (j * 4 + i, -2.0), (j * 4 + i + 1, 1.0)], 1.0));
-            bend.push((vec![((i - 1) * 4 + j, 1.0), (i * 4 + j, -2.0), ((i + 1) * 4 + j, 1.0)], 1.0));
+            bend.push((vec![(j * 4 + i - 1, 1.0), (j * 4 + i, -2.0), (j * 4 + i + 1, 1.0)], 1.0, 0));
+            bend.push((vec![((i - 1) * 4 + j, 1.0), (i * 4 + j, -2.0), ((i + 1) * 4 + j, 1.0)], 1.0, 1));
         }
     }
     for j in 0..3 {
         for i in 0..3 {
-            bend.push((vec![(j * 4 + i, 1.0), (j * 4 + i + 1, -1.0), ((j + 1) * 4 + i, -1.0), ((j + 1) * 4 + i + 1, 1.0)], 2.0));
+            bend.push((vec![(j * 4 + i, 1.0), (j * 4 + i + 1, -1.0), ((j + 1) * 4 + i, -1.0), ((j + 1) * 4 + i + 1, 1.0)], 2.0, 2));
         }
     }
+    let aspect: Vec<[f64; 3]> = nets.iter().map(bend_shape).collect();
     let mut stiff = vec![1.0f64; nets.len()];
     let mut data = Vec::new();
     for round in 0..REFIT_ROUNDS + STIFFER_TRIES {
         if round < REFIT_ROUNDS {
             data = feet(scan, &current, sampled, REFIT_REACH * tolerance);
         } else {
-            // The places are kept; the nets that fold, and those round them, are made stiffer.
-            let folded: Vec<usize> = regular_nets(&current).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
+            // The places are kept; the nets that fold or that the kernel's check would refuse, and
+            // those round them, are made stiffer.
+            let folded: Vec<usize> = sound_nets(&current).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
             if folded.is_empty() {
                 break;
             }
@@ -1017,14 +1202,14 @@ fn refit(scan: &Scan, quads: &[([u32; 4], Vec3)], nets: &[[Vec3; 16]], sampled: 
         if data.is_empty() {
             return None;
         }
-        x = solve_network(&data, &ids, count, &start, &x, &bend, &stiff)?;
+        x = solve_network(&data, &ids, count, &start, &x, &bend, &stiff, &aspect)?;
         current = ids.iter().map(|id| std::array::from_fn(|k| x[id[k]])).collect();
     }
     // A net that still folds: first its own inner points laid as the Coons net of its sides; then
     // its sides made straight (they are shared: the nets beside them are checked again).
     let mut laid_coons = vec![false; nets.len()];
     for _ in 0..=MEND_ROUNDS {
-        let folded: Vec<usize> = regular_nets(&current).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
+        let folded: Vec<usize> = sound_nets(&current).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
         if folded.is_empty() {
             return Some(current);
         }
@@ -1049,8 +1234,67 @@ fn refit(scan: &Scan, quads: &[([u32; 4], Vec3)], nets: &[[Vec3; 16]], sampled: 
         }
         current = ids.iter().map(|id| std::array::from_fn(|k| x[id[k]])).collect();
     }
+    // A net that folds even so is laid as it was before the fit, its sides with it: the nets
+    // beside it share them and are checked again. The few that will not fit do not cost the rest
+    // their fit (two of a wrap's 30,853 folded still, and all of it was laid unfitted).
+    let mut before: Vec<usize> = Vec::new();
+    for _ in 0..UNFIT_ROUNDS {
+        let folded: Vec<usize> = sound_nets(&current).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
+        if folded.is_empty() {
+            return Some(current);
+        }
+        // The same nets as last round: they are as they were laid, and no better for it.
+        if folded == before {
+            break;
+        }
+        before.clone_from(&folded);
+        for k in folded {
+            let Some(id) = ids.get(k) else { continue };
+            for &point in id {
+                x[point] = start[point];
+            }
+        }
+        current = ids.iter().map(|id| std::array::from_fn(|k| x[id[k]])).collect();
+    }
+    // A net laid as before the fit that is still not sound (a layout's inner row doubling back on
+    // a patch 0.06 mm across, a water pump's wrap, 2026-12-10) has its own four inner points laid
+    // as the Coons net of its sides: no neighbour shares them.
+    for (k, ok) in sound_nets(&current).into_iter().enumerate() {
+        let (false, Some(id), Some(net)) = (ok, ids.get(k), current.get(k)) else { continue };
+        let row = |a: usize| [net[a], net[a + 1], net[a + 2], net[a + 3]];
+        let col = |a: usize| [net[a], net[a + 4], net[a + 8], net[a + 12]];
+        let coons_net = coons(&row(0), &row(12), &col(0), &col(3));
+        for slot in [5, 6, 9, 10] {
+            x[id[slot]] = coons_net[slot];
+        }
+    }
+    current = ids.iter().map(|id| std::array::from_fn(|k| x[id[k]])).collect();
     regular_nets(&current).iter().all(|ok| *ok).then_some(current)
 }
+
+/// The most a net's bending along one direction is weighed against a square net's ([`bend_shape`]).
+const SHAPE_MOST: f64 = 100.0;
+
+/// How a net's bending along u, along v and its twist are weighed against a square net's: the thin
+/// plate's energy in lengths, not in control points. Its rows along u, `lu` long, and columns along
+/// v, `lv` long, bend at `S_uu / lu²` over an area `lu · lv`, so a second difference along u is
+/// weighed `lv / lu³` and along v `lu / lv³`, the twist `1 / (lu · lv)`; each times `lu · lv`, a
+/// square net's own scale, so a square net is weighed as before at any size: `(lv / lu)²`,
+/// `(lu / lv)²`, 1. A long thin net (11.5 by 1.2 mm on a rim's wrap) then bends along its short
+/// sides about 90 times as stiffly as a square one, where a uniform weight let a short side hook
+/// almost for nothing. Held within [`SHAPE_MOST`] either way.
+fn bend_shape(net: &[Vec3; 16]) -> [f64; 3] {
+    let lu = 0.5 * ((net[3] - net[0]).len() + (net[15] - net[12]).len());
+    let lv = 0.5 * ((net[12] - net[0]).len() + (net[15] - net[3]).len());
+    if !(lu > 0.0 && lv > 0.0) {
+        return [1.0; 3];
+    }
+    let r = (lv / lu).clamp(1.0 / SHAPE_MOST.sqrt(), SHAPE_MOST.sqrt());
+    [r * r, 1.0 / (r * r), 1.0]
+}
+
+/// Rounds of laying a net that still folds, and then those beside it that fold for it, as before the fit.
+const UNFIT_ROUNDS: usize = 12;
 
 /// Rounds of mending folded patches: their sides, then their inner points, with room to spare.
 const MEND_ROUNDS: usize = 4;
@@ -1096,6 +1340,70 @@ fn regular_nets(nets: &[[Vec3; 16]]) -> Vec<bool> {
     answers.into_iter().flatten().collect()
 }
 
+/// Two successive steps of a net's row or column of control points double back when they lean
+/// more than this against each other (a cosine: 160°). The kernel's check refuses a net as
+/// doubling back on itself past about 170° (of a wrap's 48,480 nets the twelve it refused were
+/// the twelve past 170°, and no other); the margin is the fit's.
+const BACK: f64 = -0.94;
+/// A net's corner is flat when its two sides there lean within this of one line (a cosine: 2°,
+/// of the angle or of what is left of a straight one). The kernel's check refuses one within half
+/// a degree.
+const FLAT_CORNER: f64 = 0.99939;
+
+/// Whether a net is one the kernel's validity check takes, by the two tests a fitted net fails:
+/// no row or column of its control points doubles back ([`BACK`]), and no corner is flat
+/// ([`FLAT_CORNER`]).
+fn checks_out(net: &[Vec3; 16]) -> bool {
+    let lines = (0..4).flat_map(|k| [[4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3], [k, k + 4, k + 8, k + 12]]);
+    for line in lines {
+        let steps: Vec<Option<Vec3>> = line.windows(2).map(|w| (net[w[1]] - net[w[0]]).normalized()).collect();
+        if steps.windows(2).any(|w| matches!((w[0], w[1]), (Some(a), Some(b)) if a.dot(b) < BACK)) {
+            return false;
+        }
+    }
+    // Each corner with the control points next to it along its two sides.
+    [(0, 1, 4), (3, 2, 7), (12, 13, 8), (15, 14, 11)].into_iter().all(|(corner, along, up)| {
+        match ((net[along] - net[corner]).normalized(), (net[up] - net[corner]).normalized()) {
+            (Some(a), Some(b)) => a.dot(b).abs() < FLAT_CORNER,
+            _ => false,
+        }
+    })
+}
+
+/// A patch curls when it bends tighter than this share of its shortest side (corner to corner)
+/// anywhere. A fitted bicubic has no reason to bend a thousand times tighter than its own size;
+/// one the network fit hooks does: a rim wrap's patch whose 1.18 mm side turned back on itself
+/// at radius 0.0001 mm (0.00009 of the side) failed the kernel's check, which measures an edge
+/// against its surface and lands on the hook's other leaf. Of the other 79 patches round it the
+/// tightest bent at 0.0085 of its side; the bound sits between them, ten times from each.
+const CURL: f64 = 1e-3;
+
+/// Whether each net (u fastest) is regular and does not curl ([`CURL`]): its offsets by
+/// [`CURL`] times its shortest side regular too, as the kernel certifies it within
+/// [`REGULAR_BUDGET`] (`solidcraft_kernel::services::surface::regular_to_radius_within`), in
+/// batches across the threads. Where the kernel cannot say, a net counts as sound, as in
+/// [`regular_nets`].
+fn uncurled_nets(nets: &[[Vec3; 16]]) -> Vec<bool> {
+    const BATCH: usize = 256;
+    let batches = nets.len().div_ceil(BATCH);
+    let answers: Vec<Vec<bool>> = par::map(batches, |b| {
+        let part = nets.get(b * BATCH..((b + 1) * BATCH).min(nets.len())).unwrap_or_default();
+        let surfaces: Vec<solidcore_record::brep::Surface> = part.iter().map(bicubic_record).collect();
+        let radii: Vec<f64> = part
+            .iter()
+            .map(|n| CURL * [(0, 3), (3, 15), (15, 12), (12, 0)].iter().map(|&(a, b)| (n[b] - n[a]).len()).fold(f64::INFINITY, f64::min))
+            .collect();
+        solidcraft_kernel::services::surface::regular_to_radius_within(&surfaces, &radii, REGULAR_BUDGET).unwrap_or_else(|_| vec![true; part.len()])
+    });
+    answers.into_iter().flatten().collect()
+}
+
+/// Whether each net is one the fit keeps as it is: regular and not curled ([`uncurled_nets`]),
+/// and taken by the kernel's check ([`checks_out`]).
+fn sound_nets(nets: &[[Vec3; 16]]) -> Vec<bool> {
+    uncurled_nets(nets).into_iter().zip(nets).map(|(sound, net)| sound && checks_out(net)).collect()
+}
+
 /// A bicubic net (u fastest) as the record's surface: one Bézier patch on [0, 1]².
 fn bicubic_record(net: &[Vec3; 16]) -> solidcore_record::brep::Surface {
     let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
@@ -1111,7 +1419,7 @@ fn straighten_sharp_corners(curve: &mut HashMap<(u32, u32), [Vec3; 4]>, quads: &
     let at = |v: u32| placed.get(v as usize).copied().unwrap_or(Vec3::ZERO);
     let angle = |u: Vec3, v: Vec3| {
         let l = u.len() * v.len();
-        if l > 0.0 { (u.dot(v) / l).clamp(-1.0, 1.0).acos() } else { 0.0 }
+        if l > 0.0 { (u.dot(v) / l).clamp(-1.0, 1.0).det_acos() } else { 0.0 }
     };
     // The side from `x` to `y` as stored, its first leg from `x`.
     let leg = |curve: &HashMap<(u32, u32), [Vec3; 4]>, x: u32, y: u32| {
@@ -1374,7 +1682,7 @@ fn remove_caps(positions: &[Vec3], triangles: &mut Vec<[u32; 3]>, tolerance: f64
         let (pa, pb, pm) = (c[k], c[(k + 1) % 3], c[(k + 2) % 3]);
         let (u, v) = (pa - pm, pb - pm);
         let (lu, lv) = (u.len(), v.len());
-        if !(lu > 0.0 && lv > 0.0) || u.dot(v) / (lu * lv) > CAP_ANGLE.cos() {
+        if !(lu > 0.0 && lv > 0.0) || u.dot(v) / (lu * lv) > CAP_ANGLE.det_cos() {
             continue;
         }
         // Only a point that lies on the side to within a quarter of the tolerance: splitting the
@@ -1432,7 +1740,7 @@ fn pairs(cp: &[Vec3], triangles: &[[u32; 3]]) -> Vec<Option<(usize, [u32; 4])>> 
     let angle = |o: Vec3, p: Vec3, q: Vec3| {
         let (u, v) = (p - o, q - o);
         let l = u.len() * v.len();
-        if l > 0.0 { (u.dot(v) / l).clamp(-1.0, 1.0).acos() } else { 0.0 }
+        if l > 0.0 { (u.dot(v) / l).clamp(-1.0, 1.0).det_acos() } else { 0.0 }
     };
     for t in order {
         if partner[t].is_some() {
@@ -1456,7 +1764,7 @@ fn pairs(cp: &[Vec3], triangles: &[[u32; 3]]) -> Vec<Option<(usize, [u32; 4])>> 
             let i = (0..3).find(|&i| g[i] == b && g[(i + 1) % 3] == a)?;
             let d = g[(i + 2) % 3];
             let (n1, n2) = (unit_normal(c3)?, unit_normal(g.map(at))?);
-            if n1.dot(n2) < PAIR_BEND.cos() {
+            if n1.dot(n2) < PAIR_BEND.det_cos() {
                 return None;
             }
             let q = [at(a), at(d), at(b), at(c)];
@@ -1509,7 +1817,7 @@ fn inner_point(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     let angle = |o: Vec3, p: Vec3, q: Vec3| {
         let (u, v) = (p - o, q - o);
         let l = u.len() * v.len();
-        if l > 0.0 { (u.dot(v) / l).clamp(-1.0, 1.0).acos() } else { 0.0 }
+        if l > 0.0 { (u.dot(v) / l).clamp(-1.0, 1.0).det_acos() } else { 0.0 }
     };
     let worst = |g: Vec3| -> f64 {
         let quads = [[a, mab, g, mca], [b, mbc, g, mab], [c, mca, g, mbc]];
@@ -1528,7 +1836,7 @@ fn smallest_angle(t: [Vec3; 3]) -> f64 {
         .map(|k| {
             let (u, v) = (t[(k + 1) % 3] - t[k], t[(k + 2) % 3] - t[k]);
             let l = u.len() * v.len();
-            if l > 0.0 { (u.dot(v) / l).clamp(-1.0, 1.0).acos() } else { 0.0 }
+            if l > 0.0 { (u.dot(v) / l).clamp(-1.0, 1.0).det_acos() } else { 0.0 }
         })
         .fold(std::f64::consts::PI, f64::min)
 }
@@ -1546,7 +1854,7 @@ const LONGEST_STEPS: usize = 16;
 fn corner_angle(o: Vec3, p: Vec3, q: Vec3) -> f64 {
     let (u, v) = (p - o, q - o);
     let l = u.len() * v.len();
-    if l > 0.0 { (u.dot(v) / l).clamp(-1.0, 1.0).acos() } else { 0.0 }
+    if l > 0.0 { (u.dot(v) / l).clamp(-1.0, 1.0).det_acos() } else { 0.0 }
 }
 
 /// The inner corner at `o` of a polygon running `prev`, `o`, `next` counter-clockwise about `n`
@@ -1555,7 +1863,7 @@ fn corner_angle(o: Vec3, p: Vec3, q: Vec3) -> f64 {
 /// exactly such concave quads (a car rim's slowest patches meshed alone, research H).
 fn inner_corner(prev: Vec3, o: Vec3, next: Vec3, n: Vec3) -> f64 {
     let (into, out) = (o - prev, next - o);
-    std::f64::consts::PI - into.cross(out).dot(n).atan2(into.dot(out))
+    std::f64::consts::PI - into.cross(out).dot(n).det_atan2(into.dot(out))
 }
 
 /// How far quads (each counter-clockwise about `n`) fall outside the fair corners: 0 when every
@@ -1976,7 +2284,7 @@ fn collapse_degenerate(positions: &[Vec3], triangles: &mut Vec<[u32; 3]>, under:
         // A cap: its middle point onto the nearer end of the longest side. A needle: the short side.
         let m_cap = tri[(long + 2) % 3];
         let (u, v) = (point(m_cap) - c[long], point(m_cap) - c[(long + 1) % 3]);
-        let is_cap = u.len() > 0.0 && v.len() > 0.0 && u.dot(v) / (u.len() * v.len()) < CAP_ANGLE.cos();
+        let is_cap = u.len() > 0.0 && v.len() > 0.0 && u.dot(v) / (u.len() * v.len()) < CAP_ANGLE.det_cos();
         let mut pairs: Vec<(u32, u32)> = if is_cap {
             let (a, b) = (tri[long], tri[(long + 1) % 3]);
             vec![(m_cap, a), (m_cap, b)]
@@ -2106,6 +2414,117 @@ fn walked(triangles: &[[u32; 3]]) -> Vec<usize> {
 /// The whole scan wrapped in patches (see the module): rounds of reduce, lay, fit and measure,
 /// detail kept round the scan points the patches miss, until they meet the share or the cap.
 pub fn wrap(scan: &Scan, settings: &Settings) -> Result<Wrap, WrapError> {
+    if let Some(thin) = thinned(scan, settings) {
+        let reduced = Scan::new(&thin.positions, &thin.triangles);
+        if let Some(w) = wrap_fitted(&reduced, scan, settings, thin.wanted)? {
+            return Ok(w);
+        }
+    }
+    wrap_whole(scan, settings)
+}
+
+/// [`wrap`] of the scan as it is, never of a reduction of it ([`thinned`]): for a caller that
+/// asked [`thinned`] itself.
+pub fn wrap_whole(scan: &Scan, settings: &Settings) -> Result<Wrap, WrapError> {
+    wrap_on(scan, scan, settings, 0)
+}
+
+/// A scan reduced within the tolerance, when even that asks for far more patches than a wrap may
+/// have ([`thinned`]).
+pub struct Thinned {
+    pub positions: Vec<Vec3>,
+    pub triangles: Vec<[u32; 3]>,
+    /// About how many patches the tolerance asks for: what the layout would lay on this.
+    pub wanted: usize,
+}
+
+/// How many times the most patches a wrap may have ([`MOST_HELD`], or the settings' if more) a
+/// scan reduced within the tolerance must still ask for, for the wrap to be made of that
+/// reduction. The count is an estimate (collapses within the tolerance by their mean error, not
+/// held to it point by point: on a 4 m scan 1,420,000 patches where the held reduction said
+/// 1,090,000), so only a scan far over is taken this way; any other is wrapped as before.
+const THIN_OVER: usize = 4;
+
+/// Whether the tolerance is out of a wrap's reach on this scan, found before the wrap's own work:
+/// the scan reduced by edge collapses within the tolerance (quick: none is held against the scan
+/// point by point), when the patches that would take are over [`THIN_OVER`] times the most a wrap
+/// may have. Such a wrap is bounded by its patches, not its tolerance, and holds the scan tens or
+/// hundreds of times looser than asked: [`wrap_fitted`] reduces it from this, a few hundred
+/// thousand triangles, and not from the scan's millions, and fits its patches to the scan itself.
+/// On a 4 m scan of 8,000,000 triangles asking for 0.1 mm: 54 s for 97, 3.7 GB for 6.1, and 51 %
+/// of the scan within the tolerance for 42 % (99 % of it within 4.7 mm for 14.4 mm). `None`
+/// where the tolerance is within reach or nearly: that scan is wrapped as it always was.
+pub fn thinned(scan: &Scan, settings: &Settings) -> Option<Thinned> {
+    let tol = settings.tolerance;
+    if !(tol.is_finite() && tol > 0.0) || scan.triangle_count() == 0 {
+        return None;
+    }
+    let most = MOST_HELD.max(settings.max_patches);
+    // Under three patches a triangle, the scan itself cannot ask for that many.
+    if scan.triangle_count() < THIN_OVER * most / 3 {
+        return None;
+    }
+    let r = reduce::reduce(scan, reduce::Settings { target: 0, max_error: tol, keep_rim: true })?;
+    let wanted = patches_laid(&r.positions, &r.triangles);
+    (wanted > THIN_OVER * most).then_some(Thinned { positions: r.positions, triangles: r.triangles, wanted })
+}
+
+/// [`wrap`] with its coarse mesh reduced from `reduced`, a reduction of `scan` ([`thinned`], its
+/// small tunnels closed or not), and its patches fitted to and measured against `scan` itself.
+/// `wanted` is about how many patches the tolerance asks for ([`Thinned::wanted`]). `None` when
+/// the most patches did not bound the wrap after all: the scan is then wrapped by [`wrap`].
+pub fn wrap_fitted(reduced: &Scan, scan: &Scan, settings: &Settings, wanted: usize) -> Result<Option<Wrap>, WrapError> {
+    let w = wrap_on(reduced, scan, settings, wanted)?;
+    Ok(w.coarse.capped.then_some(w))
+}
+
+/// The wrap: its coarse mesh reduced from `scan`, its patches fitted to and measured against
+/// `fit` (the same scan, or the one `scan` was thinned from: then one round, as the most patches
+/// bound it, and at least `wanted` patches said to be asked for).
+fn wrap_on(scan: &Scan, fit: &Scan, settings: &Settings, wanted_at_least: usize) -> Result<Wrap, WrapError> {
+    let same = std::ptr::eq(scan.positions, fit.positions) && std::ptr::eq(scan.triangles, fit.triangles);
+    // A tolerance known to be out of reach: the holes are closed before anything is reduced.
+    if wanted_at_least > settings.max_patches.max(12)
+        && let Some((positions, triangles, closed)) = without_small_holes(scan, settings.max_patches.max(12))
+    {
+        return wrap_core(&Scan::new(&positions, &triangles), fit, settings, wanted_at_least, same, closed, false);
+    }
+    wrap_core(scan, fit, settings, wanted_at_least, same, 0, true)
+}
+
+/// `scan` with its holes no wider than a side of the triangles `cap` patches afford closed
+/// ([`even::close_small_holes`]; the side of equal-sided triangles covering the scan, two and a
+/// half patches each), and how many were; none when it has no such hole.
+///
+/// The reduction keeps every hole's rim, so a scan of many small holes cannot be reduced past
+/// them: the own scan's 1,219 took about 30,000 patches whatever was asked (asked 12,000 it laid
+/// 30,853; asked 30,000, by the unheld cut, 99 % of it lay within 51 mm). With the holes closed
+/// first the cap is kept and the triangles go to the surface: 26,402 patches held 70.5 % of it
+/// within 0.1 mm and 99 % within 2.14 mm, where 30,853 had held 57.6 % and 8.2 mm.
+fn without_small_holes(scan: &Scan, cap: usize) -> Option<(Vec<Vec3>, Vec<[u32; 3]>, usize)> {
+    let whole: f64 = (0..scan.triangles.len()).filter_map(|t| scan.corners(t)).map(|[a, b, c]| (b - a).cross(c - a).len() / 2.0).sum();
+    let triangles = (cap * 2 / 5).max(1);
+    let side = (whole / triangles as f64 * 4.0 / 3f64.sqrt()).sqrt();
+    if !(side > 0.0 && side.is_finite()) {
+        return None;
+    }
+    let (mut positions, mut kept) = (scan.positions.to_vec(), scan.triangles.to_vec());
+    let closed = crate::even::close_small_holes(&mut positions, &mut kept, side);
+    (closed > 0).then_some((positions, kept, closed))
+}
+
+/// [`wrap_on`] on the scan as it is to be reduced: `same` when it is the scan fitted to, `closed`
+/// the holes already closed in it, `may_close` whether they are still to be closed if the most
+/// patches bound it.
+fn wrap_core(
+    scan: &Scan,
+    fit: &Scan,
+    settings: &Settings,
+    wanted_at_least: usize,
+    same: bool,
+    closed: usize,
+    may_close: bool,
+) -> Result<Wrap, WrapError> {
     let tol = settings.tolerance;
     if !(tol.is_finite() && tol > 0.0) || !(settings.share > 0.0 && settings.share <= 1.0) {
         return Err(WrapError::Input("the tolerance must be above zero and the share in (0, 1]"));
@@ -2114,26 +2533,28 @@ pub fn wrap(scan: &Scan, settings: &Settings) -> Result<Wrap, WrapError> {
         return Err(WrapError::Input("the scan has no triangles"));
     }
     let tree = TriangleTree::of(scan.positions, scan.triangles);
-    let under = Under { scan, tree: TriangleTree::of(scan.positions, scan.triangles) };
+    let under = Under { scan: fit, tree: TriangleTree::of(fit.positions, fit.triangles) };
     let rep = welded(scan.positions);
     let rings = rings(scan, &rep);
+    // The points measured are the scan's own; the budgets are the reduced scan's.
+    let nf = fit.positions.len();
     let n = scan.positions.len();
-    let mut used = vec![false; n];
-    for t in scan.triangles {
+    let mut used = vec![false; nf];
+    for t in fit.triangles {
         for &v in t {
             if let Some(x) = used.get_mut(v as usize) {
                 *x = true;
             }
         }
     }
-    let used: Vec<usize> = (0..n).filter(|&v| used[v]).collect();
+    let used: Vec<usize> = (0..nf).filter(|&v| used[v]).collect();
     let sampled: Vec<usize> = evenly(used.len(), SAMPLES).into_iter().filter_map(|k| used.get(k).copied()).collect();
     // Each sampled point stands for a third of its triangles' area, so the share within is a
     // share of the surface (as a reader measures it), not of the points: a scan's points are
     // densest where it is detailed, and counting them hid misses on its broad faces.
-    let mut area = vec![0.0; n];
-    for t in scan.triangles {
-        let c = t.map(|v| scan.positions.get(v as usize).copied().unwrap_or(Vec3::ZERO));
+    let mut area = vec![0.0; nf];
+    for t in fit.triangles {
+        let c = t.map(|v| fit.positions.get(v as usize).copied().unwrap_or(Vec3::ZERO));
         let third = (c[1] - c[0]).cross(c[2] - c[0]).len() / 6.0;
         for &v in t {
             if let Some(a) = area.get_mut(v as usize) {
@@ -2155,59 +2576,110 @@ pub fn wrap(scan: &Scan, settings: &Settings) -> Result<Wrap, WrapError> {
         if r.triangles.is_empty() {
             return Err(WrapError::Reduce);
         }
-        // A capped mesh lies off the scan by the scaled budgets: its tidying is held to them too,
-        // or every repair of a sliver would look like leaving the scan and none would be made.
-        tidy(&mut r.positions, &mut r.triangles, &under, tol * scale.max(1.0), false);
-        // Slivers it could not mend within that (a needle whose collapse or a cap whose flip
-        // misses the scan by a little) are mended within three times it: they cover next to no
-        // area, and left in, the mesher splits their long sides without end.
-        tidy(&mut r.positions, &mut r.triangles, &under, POOR_SLACK * tol * scale.max(1.0), true);
-        // Last, every patch the layout will lay given fair corners, held to the scaled budgets.
-        // Its splits held to the most patches: none where the coarse mesh already lays as many.
-        let room = cap.saturating_sub(patches_laid(&r.positions, &r.triangles)) / 3;
-        let unfair = fair_corners(&mut r.positions, &mut r.triangles, &under, tol * scale.max(1.0), room);
-        // A side of more than two faces can't be sewn: that round is not kept (a later one, its
-        // budgets tighter, may keep the wall's sides apart).
-        if let Some(at) = overfull_side(&r.positions, &r.triangles) {
-            joined.get_or_insert(at);
-            if capped || round == ROUNDS {
-                break;
+        // The most patches bound it: its small holes are closed and it is reduced again, once.
+        if capped
+            && may_close
+            && let Some((positions, triangles, closed)) = without_small_holes(scan, cap)
+        {
+            return wrap_core(&Scan::new(&positions, &triangles), fit, settings, wanted_at_least.max(wanted), same, closed, false);
+        }
+        // The coarse mesh tidied, its patches laid and fitted: the patches, the scan's distances
+        // from them, and the triangles left unfair; or where a side has more than two faces.
+        let lay = |r: &mut reduce::Reduced| -> Result<(Vec<NurbsSurface>, Vec<f64>, Spread, usize), Vec3> {
+            // A capped mesh lies off the scan by the scaled budgets: its tidying is held to them too,
+            // or every repair of a sliver would look like leaving the scan and none would be made.
+            tidy(&mut r.positions, &mut r.triangles, &under, tol * scale.max(1.0), false);
+            // Slivers it could not mend within that (a needle whose collapse or a cap whose flip
+            // misses the scan by a little) are mended within three times it: they cover next to no
+            // area, and left in, the mesher splits their long sides without end.
+            tidy(&mut r.positions, &mut r.triangles, &under, POOR_SLACK * tol * scale.max(1.0), true);
+            // Every patch the layout will lay given fair corners, held to the scaled budgets.
+            // Its splits held to the most patches: none where the coarse mesh already lays as many.
+            let room = cap.saturating_sub(patches_laid(&r.positions, &r.triangles)) / 3;
+            let unfair = fair_corners(&mut r.positions, &mut r.triangles, &under, tol * scale.max(1.0), room);
+            // Last, the few triangles still degenerate, whatever holds their vertices.
+            crate::even::without_degenerate(&mut r.positions, &mut r.triangles, &|p| under.normal(p));
+            // A side of more than two faces can't be sewn.
+            if let Some(at) = overfull_side(&r.positions, &r.triangles) {
+                return Err(at);
             }
-            // Detail kept round it next round, as round a miss.
-            if let Some(t) = tree.nearest(at).and_then(|(_, t)| scan.triangles.get(t as usize)) {
-                for &v in t {
-                    tighten(v as usize, &rep, &rings, &mut budget, &mut mark, round);
+            // Specks the reduction left apart from the part, smaller across than a few tolerances,
+            // are no part of it: laid, each is a closed blob of patches the sew takes as a void
+            // inside the part, and the kernel's check refuses the body (a water pump's wrap,
+            // two of six patches 0.2 mm across, 2026-12-12).
+            without_specks(&r.positions, &mut r.triangles, SPECK_TOLERANCES * tol);
+            let (quads, nets) = layout(&under, &r.positions, &r.triangles, tol);
+            let mut faces = surfaces(&nets);
+            let mut d = distances(fit, &faces, &sampled);
+            let mut spread = self::spread(&d, &weight, tol);
+            // The whole network fitted at once, kept where it lies nearer the scan and no patch folds.
+            if let Some(fitted) = refit(fit, &quads, &nets, &sampled, tol) {
+                let refaced = surfaces(&fitted);
+                let d2 = distances(fit, &refaced, &sampled);
+                let spread2 = self::spread(&d2, &weight, tol);
+                if spread2.within > spread.within || (spread2.within == spread.within && spread2.p99 < spread.p99) {
+                    (faces, d, spread) = (refaced, d2, spread2);
                 }
             }
-            continue;
+            Ok((faces, d, spread, unfair))
+        };
+        // A capped mesh still mostly slivers is laid made even as well, and that kept if it holds
+        // more of the scan: even triangles lay better patches, but a reduction by error has its
+        // triangles where the error is, and holds more wherever it is sound.
+        let mut made_even = r.clone();
+        let also = if capped { evened(&mut made_even, &under) } else { None };
+        let mut holes_closed = closed;
+        let mut laid = lay(&mut r);
+        if let Some(more) = also
+            && let Ok(even) = lay(&mut made_even)
+            && laid.as_ref().map_or(true, |own| even.2.within > own.2.within)
+        {
+            (r, laid, holes_closed) = (made_even, Ok(even), closed + more);
         }
-        let (quads, nets) = layout(&under, &r.positions, &r.triangles);
-        let mut faces = surfaces(&nets);
-        let mut d = distances(scan, &faces, &sampled);
-        let mut spread = spread(&d, &weight, tol);
-        // The whole network fitted at once, kept where it lies nearer the scan and no patch folds.
-        if let Some(fitted) = refit(scan, &quads, &nets, &sampled, tol) {
-            let refaced = surfaces(&fitted);
-            let d2 = distances(scan, &refaced, &sampled);
-            let spread2 = self::spread(&d2, &weight, tol);
-            if spread2.within > spread.within || (spread2.within == spread.within && spread2.p99 < spread.p99) {
-                (faces, d, spread) = (refaced, d2, spread2);
+        // A round with a side of more than two faces is not kept (a later one, its budgets
+        // tighter, may keep the wall's sides apart).
+        let (faces, d, spread, unfair) = match laid {
+            Ok(laid) => laid,
+            Err(at) => {
+                joined.get_or_insert(at);
+                if capped || round == ROUNDS {
+                    break;
+                }
+                // Detail kept round it next round, as round a miss.
+                if let Some(t) = tree.nearest(at).and_then(|(_, t)| scan.triangles.get(t as usize)) {
+                    for &v in t {
+                        tighten(v as usize, &rep, &rings, &mut budget, &mut mark, round);
+                    }
+                }
+                continue;
             }
-        }
+        };
         let mut order: Vec<usize> = (0..d.len()).collect();
         order.sort_by(|&x, &y| d[y].total_cmp(&d[x]));
         let worst: Vec<(Vec3, f64)> =
-            order.into_iter().take(WORST).filter_map(|k| sampled.get(k).and_then(|&v| scan.positions.get(v)).map(|&p| (p, d[k]))).collect();
+            order.into_iter().take(WORST).filter_map(|k| sampled.get(k).and_then(|&v| fit.positions.get(v)).map(|&p| (p, d[k]))).collect();
         let met = spread.within >= settings.share && spread.max <= 3.0 * tol;
         let better = best.as_ref().is_none_or(|b| spread.within > b.scan_to_patches.within);
-        let coarse = Coarse { positions: r.positions, triangles: r.triangles, rounds: round, met, capped, wanted, unfair, reductions };
+        let coarse = Coarse {
+            positions: r.positions,
+            triangles: r.triangles,
+            rounds: round,
+            met,
+            capped,
+            wanted: wanted.max(wanted_at_least),
+            unfair,
+            reductions,
+            holes_closed,
+        };
         if better {
             best = Some(Wrap { faces, coarse, scan_to_patches: spread, worst });
         } else if let Some(b) = best.as_mut() {
             b.coarse.rounds = round;
             b.coarse.reductions = reductions;
         }
-        if met || capped || round == ROUNDS {
+        // A wrap of a thinned scan is one round: the budgets tightened below are the scan's own
+        // points', which a thinned scan's are not.
+        if met || capped || round == ROUNDS || !same {
             break;
         }
         // Keep detail round every scan point the patches miss.
@@ -2270,7 +2742,7 @@ mod tests {
             let th = std::f64::consts::PI * i as f64 / rings as f64;
             for j in 0..segments {
                 let ph = 2.0 * std::f64::consts::PI * j as f64 / segments as f64;
-                p.push(Vec3::new(r * th.sin() * ph.cos(), r * th.sin() * ph.sin(), r * th.cos()));
+                p.push(Vec3::new(r * th.det_sin() * ph.det_cos(), r * th.det_sin() * ph.det_sin(), r * th.det_cos()));
             }
         }
         p.push(Vec3::new(0.0, 0.0, -r));
@@ -2503,6 +2975,150 @@ mod tests {
         assert_eq!(regular_nets(&[flat, doubled, dart]), [true, true, false]);
     }
 
+    /// A point 0.2 off the scan, with room for 0.5 of movement, goes onto it; with room for 0.05
+    /// (a sliver's), it moves 0.05 toward it; with no place on the scan it stays.
+    #[test]
+    fn a_point_moves_onto_the_scan_no_farther_than_its_patches_allow() {
+        let (p, on) = (Vec3::new(0.0, 0.0, 0.0), Some(Vec3::new(0.0, 0.0, 0.2)));
+        assert_eq!(placed_within(p, on, 0.5), Vec3::new(0.0, 0.0, 0.2));
+        assert!((placed_within(p, on, 0.05).z - 0.05).abs() < 1e-12);
+        assert_eq!(placed_within(p, None, 0.05), p);
+    }
+
+    /// A box 10 mm across and a speck 0.1 mm across apart from it: the speck goes, the box stays
+    /// whole; so does a speck that touches the box at one corner; a speck alone (no larger piece)
+    /// is left as it is.
+    #[test]
+    fn a_speck_apart_from_the_part_is_no_part_of_it() {
+        let cube = |at: Vec3, size: f64| -> (Vec<Vec3>, Vec<[u32; 3]>) {
+            let p: Vec<Vec3> = (0..8).map(|k| at + Vec3::new(f64::from(k & 1), f64::from((k >> 1) & 1), f64::from((k >> 2) & 1)) * size).collect();
+            let t = vec![
+                [0, 2, 1],
+                [1, 2, 3],
+                [4, 5, 6],
+                [5, 7, 6],
+                [0, 1, 4],
+                [1, 5, 4],
+                [2, 6, 3],
+                [3, 6, 7],
+                [0, 4, 2],
+                [2, 4, 6],
+                [1, 3, 5],
+                [3, 7, 5],
+            ];
+            (p, t)
+        };
+        let (mut positions, mut triangles) = cube(Vec3::new(0.0, 0.0, 0.0), 10.0);
+        let (p2, t2) = cube(Vec3::new(20.0, 0.0, 0.0), 0.1);
+        let base = positions.len() as u32;
+        positions.extend(p2);
+        triangles.extend(t2.iter().map(|t| t.map(|v| v + base)));
+        without_specks(&positions, &mut triangles, 1.0);
+        assert_eq!(triangles.len(), 12, "the box's twelve triangles, none of the speck's");
+        assert!(triangles.iter().all(|t| t.iter().all(|&v| v < base)));
+        // A speck touching the box at one corner (sharing its vertex) goes too.
+        let (mut positions, mut triangles) = cube(Vec3::new(0.0, 0.0, 0.0), 10.0);
+        let (p3, t3) = cube(Vec3::new(10.0, 10.0, 10.0), 0.1);
+        let base = positions.len() as u32;
+        positions.extend(p3.into_iter().skip(1));
+        // The speck's first corner is the box's last (10, 10, 10), vertex 7.
+        triangles.extend(t3.iter().map(|t| t.map(|v| if v == 0 { 7 } else { v - 1 + base })));
+        without_specks(&positions, &mut triangles, 1.0);
+        assert_eq!(triangles.len(), 12, "a speck on one corner of the box is no part of it");
+        let (sp, mut st) = cube(Vec3::new(0.0, 0.0, 0.0), 0.1);
+        without_specks(&sp, &mut st, 1.0);
+        assert_eq!(st.len(), 12, "a speck alone stays");
+    }
+
+    /// A square net bends as before; a net 10 long along u and 1 along v bends along v 100 times
+    /// as stiffly and along u a hundredth as stiffly, its twist as before; a net 100 by 1 is held at
+    /// the same 100; a net with a side of no length is weighed as a square one.
+    #[test]
+    fn a_long_thin_net_bends_stiffly_along_its_short_sides() {
+        let grid = |lu: f64, lv: f64| -> [Vec3; 16] { std::array::from_fn(|k| Vec3::new(lu * (k % 4) as f64 / 3.0, lv * (k / 4) as f64 / 3.0, 0.0)) };
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 1e-9 * y.abs().max(1.0));
+        assert!(near(bend_shape(&grid(4.0, 4.0)), [1.0, 1.0, 1.0]));
+        assert!(near(bend_shape(&grid(10.0, 1.0)), [0.01, 100.0, 1.0]));
+        assert!(near(bend_shape(&grid(100.0, 1.0)), [0.01, 100.0, 1.0]));
+        assert!(near(bend_shape(&grid(0.0, 1.0)), [1.0, 1.0, 1.0]));
+    }
+
+    /// The time of the nets' checks on a wrap's nets (`SOLIDCRAFT_WRAP_NETS=…`, one net a line, 16
+    /// points u fastest): regular alone, and regular and not curled. Run by hand.
+    #[test]
+    #[ignore = "reads a wrap's nets from SOLIDCRAFT_WRAP_NETS; run by hand"]
+    fn net_check_times() {
+        let Ok(path) = std::env::var("SOLIDCRAFT_WRAP_NETS") else { return };
+        let nets: Vec<[Vec3; 16]> = std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let v: Vec<f64> = l.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                (v.len() == 48).then(|| std::array::from_fn(|k| Vec3::new(v[3 * k], v[3 * k + 1], v[3 * k + 2])))
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        let regular = regular_nets(&nets);
+        let regular_s = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let uncurled = uncurled_nets(&nets);
+        let uncurled_s = t.elapsed().as_secs_f64();
+        eprintln!(
+            "{} nets: regular {:.2} s ({} not), regular and not curled {:.2} s ({} not)",
+            nets.len(),
+            regular_s,
+            regular.iter().filter(|ok| !**ok).count(),
+            uncurled_s,
+            uncurled.iter().filter(|ok| !**ok).count()
+        );
+    }
+
+    /// Two patches of a rim's wrap (`runs/ring-rim-80.txt`, nets 66 and 8, 2026-12-08). Both are
+    /// regular. Net 66's 1.18 mm side turns back on itself at radius 0.0001 mm (0.00009 of the
+    /// side), and the kernel's check of the wrap failed at that side; net 8 bends no tighter than
+    /// 0.027 mm on a 3.17 mm side (0.0085). So 66 curls and is mended; 8 is kept as it is.
+    #[test]
+    fn a_patch_whose_side_turns_back_on_itself_is_mended() {
+        let curled = [
+            Vec3::new(-273.043749423633, -137.30011312796825, 445.8334963734824),
+            Vec3::new(-274.3400941156741, -134.92432943606732, 448.06857367468723),
+            Vec3::new(-275.9213319703748, -132.4064076359568, 450.463332458137),
+            Vec3::new(-278.08169845246954, -129.98841389622365, 453.08394409045286),
+            Vec3::new(-273.00091932158693, -134.78131225640402, 446.88265836358374),
+            Vec3::new(-274.3972168271942, -133.25274061079224, 448.83010020725214),
+            Vec3::new(-275.9991846151959, -131.667835995497, 450.8359751855793),
+            Vec3::new(-277.99459975399276, -130.1813275926717, 452.96066399538245),
+            Vec3::new(-273.1653679831146, -131.94921721592092, 447.97797795457416),
+            Vec3::new(-274.53861820798454, -131.19825373729145, 449.6200696074999),
+            Vec3::new(-276.0383158349837, -130.47676242750455, 451.2193460474982),
+            Vec3::new(-277.74577953617944, -129.85213548228015, 452.83039730158225),
+            Vec3::new(-273.33987821971493, -129.28055747468946, 449.0658782454419),
+            Vec3::new(-274.62901000338064, -129.1421931386855, 450.39409005629216),
+            Vec3::new(-275.9653663089103, -129.11910611005038, 451.5782383066289),
+            Vec3::new(-277.3238074120378, -129.1913515980702, 452.6671223536612),
+        ];
+        let kept = [
+            Vec3::new(-238.56162864421046, -126.95604781024018, 422.57880019894003),
+            Vec3::new(-239.95516084882357, -126.78890089326843, 424.7692579671825),
+            Vec3::new(-244.02103172291666, -124.42139784280101, 423.92691237351085),
+            Vec3::new(-244.76475707190187, -128.73410185020182, 431.68935342493984),
+            Vec3::new(-239.68346264454024, -126.16015973761996, 423.91189518112463),
+            Vec3::new(-240.9472955858728, -127.22373139936896, 426.4470362139759),
+            Vec3::new(-243.35888831554195, -126.190325468969, 426.92352353471165),
+            Vec3::new(-245.0577914639582, -126.44915793585825, 428.94585226928206),
+            Vec3::new(-241.2909758512375, -124.88635157175227, 425.54390299791663),
+            Vec3::new(-242.47207006231525, -125.40446184245572, 427.0354271268751),
+            Vec3::new(-243.78128136663884, -125.21797020382726, 427.84281323534367),
+            Vec3::new(-245.18773239245908, -125.22053177369035, 428.48976875437984),
+            Vec3::new(-242.35774052761417, -124.04652994204463, 427.57063832246763),
+            Vec3::new(-243.53495992976008, -124.26305430242174, 427.84234103004246),
+            Vec3::new(-244.2914351859548, -124.39444279090455, 428.421619929197),
+            Vec3::new(-245.17653181068235, -124.74739824593502, 428.8485693451201),
+        ];
+        assert_eq!(regular_nets(&[curled, kept]), [true, true]);
+        assert_eq!(sound_nets(&[curled, kept]), [false, true]);
+    }
+
     /// Two triangles a (0, 0), b (10, 0), c (-6, -12) and b, a, d (0, 1), sharing a b, make a
     /// concave quad a d b c: its corner at a is the sum of their angles there, 116.6° + 90° =
     /// 206.6° (the angle between its sides there reads 153.4°), so they are not paired. With c
@@ -2529,7 +3145,7 @@ mod tests {
                 .flat_map(|q| {
                     (0..4).map(move |k| {
                         let (u, v) = (q[(k + 1) % 4] - q[k], q[(k + 3) % 4] - q[k]);
-                        (u.dot(v) / (u.len() * v.len())).clamp(-1.0, 1.0).acos().to_degrees()
+                        (u.dot(v) / (u.len() * v.len())).clamp(-1.0, 1.0).det_acos().to_degrees()
                     })
                 })
                 .fold(0.0, f64::max)
@@ -2629,9 +3245,12 @@ mod tests {
         let (mut p, t) = sphere(20.0, 180, 360);
         for q in p.iter_mut() {
             let r = q.len();
-            let th = (q.z / r).clamp(-1.0, 1.0).acos();
-            let ph = q.y.atan2(q.x);
-            let k = 1.0 + 0.06 * (21.0 * th).sin() * (27.0 * ph).cos() + 0.04 * (33.0 * ph).sin() * th.sin() + 0.03 * (39.0 * th).cos();
+            let th = (q.z / r).clamp(-1.0, 1.0).det_acos();
+            let ph = q.y.det_atan2(q.x);
+            let k = 1.0
+                + 0.06 * (21.0 * th).det_sin() * (27.0 * ph).det_cos()
+                + 0.04 * (33.0 * ph).det_sin() * th.det_sin()
+                + 0.03 * (39.0 * th).det_cos();
             let i = (q.x * 1000.0).to_bits() ^ (q.y * 977.0).to_bits() ^ (q.z * 1013.0).to_bits();
             let noise = ((i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 0.05;
             *q = *q * k + *q / r * noise;
@@ -2654,9 +3273,10 @@ mod tests {
         let (mut p, t) = sphere(20.0, 120, 240);
         for q in p.iter_mut() {
             let r = q.len();
-            let th = (q.z / r).clamp(-1.0, 1.0).acos();
-            let ph = q.y.atan2(q.x);
-            let k = 1.0 + 0.06 * (7.0 * th).sin() * (9.0 * ph).cos() + 0.04 * (11.0 * ph).sin() * th.sin() + 0.03 * (13.0 * th).cos();
+            let th = (q.z / r).clamp(-1.0, 1.0).det_acos();
+            let ph = q.y.det_atan2(q.x);
+            let k =
+                1.0 + 0.06 * (7.0 * th).det_sin() * (9.0 * ph).det_cos() + 0.04 * (11.0 * ph).det_sin() * th.det_sin() + 0.03 * (13.0 * th).det_cos();
             let i = (q.x * 1000.0).to_bits() ^ (q.y * 977.0).to_bits() ^ (q.z * 1013.0).to_bits();
             let noise = ((i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 0.07;
             *q = *q * k + *q / r * noise;
@@ -2675,10 +3295,30 @@ mod tests {
     fn bumpy_ball(n: u32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
         let (mut p, t) = sphere(20.0, n, n);
         for q in &mut p {
-            let (th, ph) = ((q.z / 20.0).clamp(-1.0, 1.0).acos(), q.y.atan2(q.x));
-            *q = *q * (1.0 + 0.015 * (19.0 * th).sin() * (38.0 * ph).sin());
+            let (th, ph) = ((q.z / 20.0).clamp(-1.0, 1.0).det_acos(), q.y.det_atan2(q.x));
+            *q = *q * (1.0 + 0.015 * (19.0 * th).det_sin() * (38.0 * ph).det_sin());
         }
         (p, t)
+    }
+
+    /// A tolerance far out of a wrap's reach is found before the wrap's own work, by the scan
+    /// reduced within it: a ball of 125,000 triangles with 0.3 mm bumps asked for a ten thousandth
+    /// of a millimetre keeps nearly every triangle (three patches each, over four times the most
+    /// a wrap may have), and is given thinned, with the patches that asks for; asked for a
+    /// twentieth of a millimetre, or as a scan too small to ask for that many, it is not.
+    #[test]
+    fn a_tolerance_far_out_of_reach_is_found_by_thinning_the_scan() {
+        let (p, t) = bumpy_ball(250);
+        let scan = Scan::new(&p, &t);
+        let far = thinned(&scan, &Settings { tolerance: 1e-4, ..Settings::default() }).expect("out of reach");
+        assert!(far.wanted > THIN_OVER * MOST_HELD, "{} patches", far.wanted);
+        assert!(far.triangles.len() <= t.len() && !far.triangles.is_empty());
+        assert!(thinned(&scan, &Settings { tolerance: 0.05, ..Settings::default() }).is_none(), "within reach");
+        let (p, t) = bumpy_ball(60);
+        assert!(
+            thinned(&Scan::new(&p, &t), &Settings { tolerance: 1e-4, ..Settings::default() }).is_none(),
+            "too few triangles to ask for that many"
+        );
     }
 
     /// The triangles of a binary STL file, each with its own three points.
@@ -2707,7 +3347,7 @@ mod tests {
         for j in 0..=n {
             for i in 0..=n {
                 let (x, y) = (f64::from(i) * step, f64::from(j) * step);
-                p.push(Vec3::new(x, y, 4.0 * ((x - 50.0) / 50.0).powi(2) + 4.0 * ((y - 50.0) / 50.0).powi(2)));
+                p.push(Vec3::new(x, y, 4.0 * ((x - 50.0) / 50.0).det_powi(2) + 4.0 * ((y - 50.0) / 50.0).det_powi(2)));
             }
         }
         let mut t = Vec::new();

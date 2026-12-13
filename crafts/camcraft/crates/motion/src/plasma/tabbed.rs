@@ -26,24 +26,11 @@ fn invalid(why: String) -> GenError {
     Voice::PLASMA.invalid(why)
 }
 
-/// The style of a lead beside a tab. An arc or a tangent lead-in comes
-/// from behind its start, and an arc or a tangent lead-out runs on past
-/// its end - over the gap - and the two kerfs under one tab could cut
-/// the tab free. So each style that leans to the gap (the arc, the
-/// tangent, an angle under 90 degrees) is laid square to the cut. An
-/// angle of 90 degrees or more leans away from the gap and stays.
-fn beside_tab(style: LeadStyle) -> LeadStyle {
-    match style {
-        LeadStyle::Angled(a) if a >= 90.0 => style,
-        _ => LeadStyle::Perpendicular,
-    }
-}
-
 /// Plan the stretches of the contour of `seat` between the tab `gaps` on
 /// its kerf ring (counter-clockwise). One plan per stretch, in cut order.
 pub(super) fn plan(seat: &Seat<'_>, gaps: &[Gap], notes: &mut Vec<String>) -> Result<Vec<Plan>, GenError> {
+    let ccw = seat.ccw();
     let Seat { c, ring, p, ask, label, .. } = *seat;
-    let ccw = (c.role == crate::cl::ContourRole::Inner) != p.reversed;
     let held = gaps.first().map_or_else(|| "a tab".to_owned(), Gap::name);
     if is_small(c, p) {
         return Err(invalid(format!(
@@ -59,7 +46,7 @@ pub(super) fn plan(seat: &Seat<'_>, gaps: &[Gap], notes: &mut Vec<String>) -> Re
     // off the gap.
     let mut leads = seat.leads;
     let asked = (leads.style_in, leads.style_out);
-    (leads.style_in, leads.style_out) = (beside_tab(asked.0), beside_tab(asked.1));
+    (leads.style_in, leads.style_out) = (asked.0.beside_tab(), asked.1.beside_tab());
     let seat = Seat { leads, ..*seat };
     // The stretches come in the ring's counter-clockwise order. Cut them
     // in the order of travel, so each hop is over one tab only and the
@@ -67,6 +54,10 @@ pub(super) fn plan(seat: &Seat<'_>, gaps: &[Gap], notes: &mut Vec<String>) -> Re
     let mut runs = tabs::stretches(ring, gaps, ccw);
     if !ccw {
         runs.reverse();
+    }
+    if !p.finish.is_plain() {
+        // #4584: said, not dropped in silence.
+        notes.push(format!("plasma: {label} (tabbed) takes no corner loops and no overcut - each stretch ends beside a tab"));
     }
     let mut out = Vec::with_capacity(runs.len());
     for (j, run) in runs.iter().enumerate() {
@@ -78,7 +69,7 @@ pub(super) fn plan(seat: &Seat<'_>, gaps: &[Gap], notes: &mut Vec<String>) -> Re
         // The path rules read this stretch's corners on the part contour
         // under it, as an open run.
         let under = Contour::run(tabs::under(&c.pts, run, ccw));
-        out.push(Plan { pierce: done.pierce, lit: done.lit, small: None, comp: None, n_in: done.n_in, n_out: done.n_out, lap: 0.0, under: Some(under) });
+        out.push(Plan { pierce: done.pierce, lit: done.lit, small: None, comp: None, n_in: done.n_in, n_out: done.n_out, lap: 0.0, under: Some(under), detours: Vec::new() });
     }
     notes.push(format!(
         "plasma: {label} is held by {} tab(s) - cut as {} stretch(es), the torch struck once for each, led in and out straight",
@@ -87,7 +78,7 @@ pub(super) fn plan(seat: &Seat<'_>, gaps: &[Gap], notes: &mut Vec<String>) -> Re
     ));
     // Said, not dropped in silence (#4586): what the lead plan asked and
     // a tabbed contour does not take as asked.
-    let leans = |s: LeadStyle| s != LeadStyle::Arc && s != beside_tab(s);
+    let leans = |s: LeadStyle| s != LeadStyle::Arc && s != s.beside_tab();
     if leans(asked.0) || leans(asked.1) {
         notes.push(format!(
             "plasma: {label} (tabbed) is led in and out square to the cut - its tangent or angled lead would run over a tab"

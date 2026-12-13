@@ -207,7 +207,7 @@ fn a_wider_makers_chuck_stays_inside() {
 #[test]
 fn the_picker_groups_the_shrink_bores() {
     let rows: Vec<String> = picker_rows().into_iter().filter(|r| matches!(r, PickerRow::Shrink { .. })).map(|r| r.name()).collect();
-    let want = ["BT30", "BT40", "CAT40", "SK30", "SK40", "ISO30", "HSK-A63", "HSK-F63", "HSK-E40", "HSK-E32", "BT50", "CAT50", "SK50"];
+    let want = ["BT30", "BT40", "CAT40", "SK30", "SK40", "ISO30", "HSK-A63", "HSK-F63", "HSK-E40", "HSK-E32", "BT50", "CAT50", "SK50", "HSK-A100", "HSK-A50", "HSK-A80", "HSK-A40"];
     assert_eq!(rows, want.map(|t| format!("{t} Shrink")));
     assert!(picker_rows().iter().all(|r| !matches!(r, PickerRow::Entry(e) if matches!(e.clamp, Clamp::Shrink { .. }))));
     assert_eq!(resolve("bt40  shrink", 12.0), find("BT40 Shrink 12 mm"));

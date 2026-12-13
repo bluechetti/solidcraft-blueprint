@@ -48,6 +48,7 @@ fn params(tabs: SheetTabs) -> PlasmaParams {
         rules: PathRules::default(),
         tabs: Some(tabs),
         leads: LeadPlan::default(),
+        finish: Default::default(),
     }
 }
 
@@ -136,7 +137,7 @@ fn a_tabbed_cut_round_trips_the_text_dump() {
 fn a_manual_tab_and_a_hole_override_hold_their_contours() {
     // One manual tab on the outline, two automatic tabs on the big hole.
     let hole = TabOverride { near: Point2::new(50.0, 30.0), auto: Some(AutoTabs::Count(2)) };
-    let t = SheetTabs { count: 1, width: 4.0, at: vec![Point2::new(50.0, 0.0)], auto: None, overrides: vec![hole] };
+    let t = SheetTabs { count: 1, width: 4.0, at: vec![Point2::new(50.0, 0.0)], auto: None, overrides: vec![hole], suppress: vec![] };
     let path = cut(&params(t)).unwrap();
     let rec = path.plasma.as_ref().unwrap();
     let spans = |id: u32| rec.torches.iter().filter(|t| t.contour == id).count();
@@ -207,4 +208,25 @@ fn a_tab_whose_bridge_a_later_cut_crosses_is_refused_by_name() {
     assert!(w.contains("tab 1 holds nothing") && w.contains("cuts through its bridge"), "{w}");
     let held = plasma_profile_picked(&loops, &[], &part, &tab_at(Point2::new(0.0, 20.0)), &PathPicks::default());
     assert!(held.is_ok(), "{:?}", held.err().map(|e| e.to_string()));
+}
+
+/// #5169: the cut runs through a suppressed automatic tab, and the other
+/// automatic tabs still hold the outline uncut.
+#[test]
+fn a_suppressed_automatic_tab_is_cut_through_and_the_others_hold() {
+    let p = params(SheetTabs { suppress: vec![Point2::new(50.0, 0.0)], ..auto(4) });
+    let path = cut(&p).unwrap();
+    let rec = path.plasma.as_ref().unwrap();
+    assert!(rec.is_sane(&path.moves));
+    assert_eq!(rec.torches.iter().filter(|t| t.contour == 2).count(), 3, "three stretches of C2");
+    let d = lit_gap(&path, Point2::new(50.0, 0.0));
+    assert!(d < p.kerf * 0.5 + 0.01, "the suppressed tab at (50, 0) stays uncut: {d:.3} mm");
+    for (x, y) in [(100.0, 30.0), (50.0, 60.0), (0.0, 30.0)] {
+        let d = lit_gap(&path, Point2::new(x, y));
+        assert!(d > p.kerf * 0.5 + 1.9, "the torch cuts the tab at ({x}, {y}): {d:.3} mm");
+    }
+    assert!(path.notes.iter().any(|n| n.contains("3 tab(s) hold 1 contour(s)")), "{:?}", path.notes);
+    // A stale suppression is refused in the plasma voice, never skipped.
+    let w = cut(&params(SheetTabs { suppress: vec![Point2::new(20.0, 30.0)], ..auto(4) })).unwrap_err();
+    assert!(w.contains("plasma profile: suppressed tab 1 at X20.000 Y30.000 names no automatic tab"), "{w}");
 }

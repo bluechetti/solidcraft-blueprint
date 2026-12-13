@@ -180,13 +180,12 @@ impl StockEye {
         self.turn_said = false;
     }
 
-    /// Ready a traced frame of `fv` for this camera and extent,
-    /// recording any GPU march into `encoder`. `turn` is the playhead's
-    /// work turn (#5221), carried by `trace/turn.rs`. `Ok(true)`:
-    /// `draw` will paint it this frame. `Ok(false)`: keep the sheet
-    /// (no field, or a refusal already said). `Err`: a NEW refusal,
-    /// said once.
-    #[allow(clippy::too_many_arguments)] // device, queue, encoder + the frame's own four
+    /// Ready a traced frame of `fv` for this camera and extent (at `origin`
+    /// in the 3D target, #5354), recording any GPU march into `encoder`.
+    /// `turn` is the playhead's work turn (#5221, `trace/turn.rs`). `Ok(true)`:
+    /// `draw` paints it this frame. `Ok(false)`: keep the sheet (no field,
+    /// or a refusal already said). `Err`: a NEW refusal, said once.
+    #[allow(clippy::too_many_arguments)] // device, queue, encoder + the frame's own five
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -196,6 +195,7 @@ impl StockEye {
         cam: &Camera,
         mvp: &[[f32; 4]; 4],
         view: (u32, u32),
+        origin: (u32, u32),
         turn: Option<Turn>,
     ) -> Result<bool, String> {
         let Some(fv) = fv else {
@@ -274,6 +274,7 @@ impl StockEye {
             tan_half_fov: TAN_HALF_FOV as f32,
             ortho_half_height: ortho_word(&f.pcam),
             view: f.key.view,
+            origin,
             k: f.k,
             trace: f.trace,
             verdict: self.verdict,

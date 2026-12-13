@@ -322,6 +322,8 @@ pub struct DeleteOperation {
     meta: OperationMeta,
     /// #3012: the operation leaves its pattern folder; undo puts it back.
     member_drop: Option<crate::commands::pattern_folder::MemberDrop>,
+    /// #4480: undo brings the failure record back with the operation.
+    failure: Option<crate::operation::GenFailure>,
 }
 
 impl DeleteOperation {
@@ -339,11 +341,16 @@ impl DeleteOperation {
             location: model::transform_of(world, &entity).unwrap_or_default(),
             meta: model::operation_meta_of(world, &entity),
             member_drop: crate::commands::pattern_folder::MemberDrop::of(world, name),
+            failure: crate::operation::failure_of(world, &entity),
         })
     }
 }
 
 impl Command for DeleteOperation {
+    fn undo_refusal(&self) -> Option<&'static str> {
+        self.operation.params.face_floor_stock_refusal()
+    }
+
     fn apply(&self, world: &World) {
         if let Some(entity) = model::find_by_name(world, &self.name) {
             model::remove(world, &entity);
@@ -366,6 +373,9 @@ impl Command for DeleteOperation {
         entity.entity_view(world).set(self.meta.clone());
         if let Some((path, warnings)) = &self.cache {
             entity.entity_view(world).set(Toolpath::new(path.clone(), warnings.clone()));
+        }
+        if let Some(f) = &self.failure {
+            entity.entity_view(world).set(f.clone());
         }
     }
 }

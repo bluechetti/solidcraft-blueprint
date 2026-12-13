@@ -46,6 +46,7 @@ fn params(rules: PathRules) -> PlasmaParams {
         rules,
         tabs: None,
         leads: Default::default(),
+        finish: Default::default(),
     }
 }
 

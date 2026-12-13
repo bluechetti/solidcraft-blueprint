@@ -2,8 +2,8 @@
 //! closed pane comes back through the ribbon's View door at its default
 //! side, Reset layout restores all three, and none of it touches the
 //! command queue or the history (layout is view state).
-//! Provenance: our own tests, specced from the egui_dock and
-//! egui_kittest vendored sources; no HSMWorks material involved.
+//! Provenance: our own tests, specced from the workspace seam and
+//! the egui_kittest vendored sources; no HSMWorks material involved.
 
 use super::*;
 use crate::state::{LayoutRequest, Panel};
@@ -164,8 +164,18 @@ fn the_debug_info_panel_is_present_docked_and_undocked() {
     h.run_steps(3);
     assert!(h.state().dock.is_open(&Tab::DebugInfo), "a float still counts as open");
     assert!(h.query_by_label("Copy").is_some(), "the floating panel draws its Copy button");
-    // The door closes it wherever it is.
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Debug info").click();
+    // The door closes it wherever it is. #5229: the floating card's own
+    // tab is a "Debug info" button too; the door is the one in the status
+    // strip, at the bottom.
+    let door = h
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Debug info")
+        .max_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
+        .expect("the status strip's door")
+        .rect()
+        .center();
+    set_pos(&mut h, door);
+    button_at(&mut h, egui::PointerButton::Primary, door, true);
+    button_at(&mut h, egui::PointerButton::Primary, door, false);
     h.run_steps(3);
     assert!(!h.state().dock.is_open(&Tab::DebugInfo));
     assert!(!h.state().state.debug_info_open);

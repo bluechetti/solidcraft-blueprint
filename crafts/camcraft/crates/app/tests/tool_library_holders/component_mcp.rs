@@ -6,8 +6,8 @@
 //! `get_tool_assembly`; an edit of the shared insert updates both tools
 //! in one undo step; a save to a library file, the sync and its undo;
 //! the named refusals, which change nothing; an upsert carries an
-//! insert's running data (#3646) and a library save refuses it; an
-//! upsert carries a lathe body (#3643) the same way.
+//! insert's running data (#3646) through library save, list and sync;
+//! an upsert carries a lathe body (#3643) and a library save refuses it.
 //! Provenance: our own tests over our own tools.
 
 use camcraft_app::mcp::Server;
@@ -202,18 +202,31 @@ fn mcp_component_tools_refuse_by_name_and_change_nothing() {
 }
 
 #[test]
-fn mcp_upsert_carries_insert_running_data_and_a_library_save_refuses_it() {
+fn mcp_upsert_and_the_library_round_trip_insert_running_data() {
     let mut m = shop();
     let mut row = dto(insert("CCMT09T304"));
-    row["running"] = json!({ "tool_material": "carbide" });
+    let running = json!({
+        "tool_material": "carbide",
+        "cutting": [{ "material": "unknown", "rpm": 7000.0, "feed": 2400.0, "stepdown": 3.0, "stepover": 1.0 }],
+    });
+    row["running"] = running.clone();
     let r = m.ok("upsert_tool_component", json!({ "component": row }));
-    assert_eq!(r["component"]["component"]["running"]["tool_material"], json!("carbide"), "the stated data lands: {r}");
+    assert_eq!(r["component"]["component"]["running"], running, "the stated data lands: {r}");
     // A later upsert that does not state the key keeps the held data.
     let r = m.ok("upsert_tool_component", json!({ "component": dto(insert("CCMT09T308")) }));
-    assert_eq!(r["component"]["component"]["running"]["tool_material"], json!("carbide"), "the held data stays: {r}");
+    assert_eq!(r["component"]["component"]["running"], running, "the held data stays: {r}");
     let lib = library("running");
-    let e = m.refused("save_library_component", json!({ "id": INSERT, "library": lib }));
-    assert!(e.contains(INSERT) && e.contains("running data"), "{e}");
+    let saved = m.ok("save_library_component", json!({ "id": INSERT, "library": lib }));
+    assert_eq!(saved["saved"], json!(INSERT));
+    let listed = m.ok("list_tool_components", json!({ "scope": "user", "library": lib }));
+    let stored = &listed["components"][0]["component"];
+    assert_eq!(stored["running"], running, "the complete running data reloads: {stored}");
+    let saved_again = m.ok("save_library_component", json!({ "component": stored, "library": lib }));
+    assert_eq!(saved_again["content_hash"], saved["content_hash"]);
+    let synced = m.ok("sync_tool_component", json!({ "id": INSERT, "library": lib }));
+    assert_eq!(synced["updated_tools"], json!([]), "sync only adds the library link");
+    assert_eq!(synced["component"]["component"]["library_ref"]["content_hash"], saved["content_hash"]);
+    let _ = std::fs::remove_file(&lib);
     let mut facts = dto(insert("CCMT09T304"));
     facts["milling"] = json!({ "dc": 25.0, "kapr_deg": 90.0, "apmx": 5.0, "center_cutting": false });
     assert!(m.refused("upsert_tool_component", json!({ "component": facts })).contains("not a cutter body"));

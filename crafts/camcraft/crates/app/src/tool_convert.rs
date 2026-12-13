@@ -107,7 +107,7 @@ fn library_rows() -> Vec<DocumentComponent> {
         .into_iter()
         .map(|e| {
             let link = LibraryRef { id: e.component.id().to_owned(), content_hash: e.content_hash() };
-            DocumentComponent { library_ref: Some(link), ..DocumentComponent::new(e.component, e.geometry) }
+            DocumentComponent { library_ref: Some(link), ..e.into_row() }
         })
         .collect()
 }

@@ -21,6 +21,8 @@ mod render;
 mod shader;
 mod upload;
 mod wide;
+// #2261: the filled direction arrows of the toolpaths.
+mod arrow;
 
 pub use camera::{Camera, ProjectionMode};
 
@@ -87,6 +89,11 @@ pub struct GpuPart {
     /// Empty means "no verdict rendered" - the part uploads class 0
     /// everywhere and paints exactly as an ordinary stock part.
     pub classes: Vec<f32>,
+    /// The source face of each facet (three `verts` each, in facet
+    /// order), when the import knows them (#6582): the boundary between
+    /// two source faces draws as an edge, tangent or not. `None` keeps
+    /// the mesh rule.
+    pub source: Option<camcraft_app::pick::SourcePartition>,
 }
 
 pub struct View3D {
@@ -128,6 +135,12 @@ pub struct View3D {
     overlay_buf: wgpu::Buffer,
     /// Overlay segments (instances), not vertices (#2958).
     overlay_count: u32,
+    /// The direction arrows (#2261): one instance each, same layout.
+    arrow_buf: wgpu::Buffer,
+    arrow_count: u32,
+    /// The warning marks (#261), wide segments drawn over the arrows.
+    mark_buf: wgpu::Buffer,
+    mark_count: u32,
     /// The ground shadow pass and the occlusion pass (#2834).
     shade: crate::shade_pass::ShadePass,
     _msaa_tex: Option<wgpu::Texture>,

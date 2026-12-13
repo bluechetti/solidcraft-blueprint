@@ -362,6 +362,8 @@ fn host_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, craft: C
     let keys: Vec<String> = (0..data.groups.len()).map(|index| format!("{}:{index}", craft.id())).collect();
     let open = app.craft_workspaces.menu.filter(|group| *group < data.groups.len());
     let row = ribbon::Row {
+        // BluePrint port (SolidCraft v0.62): a Craft's groups are whole buttons, no small-icon gallery.
+        small_icons: false,
         groups: data
             .groups
             .iter()
@@ -1332,7 +1334,7 @@ pub(crate) mod hosts {
                 Craft::Manufacture => self
                     .manufacture
                     .as_ref()
-                    .map(|m| m.shell.host_ribbon().tabs.into_iter().map(|t| (t.id, t.label, t.active)).collect())
+                    .map(|m| m.shell.host_ribbon().modes.into_iter().map(|t| (t.id, t.label, t.active)).collect())
                     .unwrap_or_default(),
                 Craft::Electronics => self
                     .electronics
@@ -2075,10 +2077,11 @@ mod tests {
         assert!(h.widget(tr!("ui.craft_workspace.back")).is_none(), "CamCraft's interface, not the empty state");
         // Its ribbon and File menu are SolidCraft's, from CamCraft's commands.
         let ribbon = app_hosts(&mut h.app).ribbon(Craft::Manufacture).expect("CamCraft's ribbon");
-        assert!(ribbon.tabs.iter().any(|t| t.active), "a machine mode is shown: {:?}", ribbon.tabs);
+        assert!(ribbon.tabs.iter().any(|t| t.active), "a workflow tab is shown: {:?}", ribbon.tabs);
+        assert!(ribbon.modes.iter().any(|t| t.active), "a machine mode is shown: {:?}", ribbon.modes);
         assert!(!ribbon.groups.is_empty());
         assert!(crate::toolbar::file_rows(&h.app).iter().any(|row| row.id == "craft:file.save"));
-        assert_eq!(mode_label(&h.app).as_deref(), ribbon.tabs.iter().find(|t| t.active).map(|t| t.label.as_str()));
+        assert_eq!(mode_label(&h.app).as_deref(), ribbon.modes.iter().find(|t| t.active).map(|t| t.label.as_str()));
         h.call("ui.workspace", serde_json::json!({"workspace": "design"}));
         h.frames(2);
         assert_eq!(active(&h.app), None);

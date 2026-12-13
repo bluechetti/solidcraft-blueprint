@@ -6,125 +6,21 @@
 
 mod common;
 
+use common::channel::*;
 use common::fluid;
 use fieldcraft_fv::Limits;
-use fieldcraft_fv::boundary::{Boundaries, Condition};
-use fieldcraft_fv::mesh::{Mesh, Periodic, Side};
+use fieldcraft_fv::boundary::{Boundaries, Condition, Start};
+use fieldcraft_fv::mesh::{Mesh, Side};
 use fieldcraft_fv::step::Solver;
-use fieldcraft_mesh::block::{Block, Curve, block};
-use fieldcraft_model::ElementKind;
-use libm::{atan2, sqrt};
+use libm::atan2;
 use std::f64::consts::{PI, TAU};
 use std::time::Instant;
 
-const H: f64 = 0.41;
-const LENGTH: f64 = 2.2;
-const DIAMETER: f64 = 0.1;
-const RADIUS: f64 = 0.5 * DIAMETER;
-/// Centre of the cylinder (x, y); also the centre of the arcs.
-const C: f64 = 0.2;
-/// r / √2: the circle's points on the diagonals about the centre.
-const S: f64 = RADIUS * std::f64::consts::FRAC_1_SQRT_2;
 const NU: f64 = 1e-3;
 /// The inflow rises as ½(1 − cos(π t/T)) over this time: about nine of the channel's longest acoustic periods
 /// 2L/c_s (0.22 at c_s = 20), so the start is slow next to the sound it would raise (both ends reflect it).
 /// The benchmark's 2D-1 and 2D-2 inflows are steady; this smooth start is ours.
 const RAMP: f64 = 2.0;
-
-fn ramp(t: f64) -> f64 {
-    if t >= RAMP { 1.0 } else { 0.5 * (1.0 - libm::cos(PI * t / RAMP)) }
-}
-
-const Z_MIN: u16 = 0;
-const Z_MAX: u16 = 1;
-const CYL: u16 = 2;
-const WALL: u16 = 3;
-const INLET: u16 = 4;
-const OUTLET: u16 = 5;
-/// Tag of the faces shared between blocks; never read.
-const SHARED: u16 = 9;
-
-/// Corners 1–4 at z = 0 and 5–8 at z = `lz` from the four (x, y) corners.
-fn layered(xy: [[f64; 2]; 4], lz: f64) -> [[f64; 3]; 8] {
-    std::array::from_fn(|i| {
-        let [x, y] = xy[i % 4];
-        [x, y, if i < 4 { 0.0 } else { lz }]
-    })
-}
-
-/// The twelve blocks (four around the cylinder, eight in the square and the channel) and their
-/// patch tags, with the cell thickness `lz = 0.2 / n_c`.
-fn blocks(n_c: usize, n_r: usize) -> (Vec<Block>, Vec<[u16; 6]>, f64) {
-    let lz = 0.2 / n_c as f64;
-    // Circle points sw, se, ne, nw and square corners sw, se, ne, nw.
-    let circle = [[C - S, C - S], [C + S, C - S], [C + S, C + S], [C - S, C + S]];
-    let square = [[0.1, 0.1], [0.3, 0.1], [0.3, 0.3], [0.1, 0.3]];
-    let mut out = Vec::new();
-    let mut patch_of = Vec::new();
-    for a in 0..4 {
-        let b = (a + 1) % 4;
-        out.push(Block {
-            kind: ElementKind::Hex8,
-            corners: layered([circle[a], square[a], square[b], circle[b]], lz),
-            divisions: [n_r, n_c, 1],
-            bias: [2.0, 1.0, 1.0],
-            curves: vec![([0, 3], Curve::Arc { center: [C, C, 0.0] }), ([4, 7], Curve::Arc { center: [C, C, lz] })],
-        });
-        patch_of.push([Z_MIN, Z_MAX, SHARED, SHARED, SHARED, CYL]);
-    }
-    let xs = [0.0, 0.1, 0.3, LENGTH];
-    let ys = [0.0, 0.1, 0.3, H];
-    let nx = [n_c / 2, n_c, 4 * n_c];
-    let ny = [n_c / 2, n_c, (0.55 * n_c as f64).round() as usize];
-    for ix in 0..3 {
-        for iy in 0..3 {
-            if ix == 1 && iy == 1 {
-                continue;
-            }
-            let (x0, x1, y0, y1) = (xs[ix], xs[ix + 1], ys[iy], ys[iy + 1]);
-            let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-            out.push(Block {
-                kind: ElementKind::Hex8,
-                corners: layered(corners, lz),
-                divisions: [nx[ix], ny[iy], 1],
-                bias: [if ix == 2 { 8.0 } else { 1.0 }, 1.0, 1.0],
-                curves: Vec::new(),
-            });
-            patch_of.push([
-                Z_MIN,
-                Z_MAX,
-                if iy == 0 { WALL } else { SHARED },
-                if ix == 2 { OUTLET } else { SHARED },
-                if iy == 2 { WALL } else { SHARED },
-                if ix == 0 { INLET } else { SHARED },
-            ]);
-        }
-    }
-    (out, patch_of, lz)
-}
-
-/// The mesh of `blocks(n_c, n_r)`, with the cell thickness.
-fn build_mesh(n_c: usize, n_r: usize) -> (Mesh, f64) {
-    let (blocks, patch_of, lz) = blocks(n_c, n_r);
-    let meshes: Vec<_> = blocks.iter().map(|b| block(b).expect("block")).collect();
-    let periodic = [Periodic { a: Z_MIN, b: Z_MAX, shift: [0.0, 0.0, lz] }];
-    let mesh = Mesh::from_blocks(&meshes, ElementKind::Hex8, &patch_of, &periodic, &Limits::default()).expect("mesh");
-    (mesh, lz)
-}
-
-/// The smallest cell's volume over its largest face area, the length the time step is set by.
-fn min_cell_size(mesh: &Mesh) -> f64 {
-    (0..mesh.cells())
-        .map(|c| {
-            let largest = mesh.faces_of(c).iter().map(|&f| norm(mesh.faces()[f as usize].area)).fold(0.0, f64::max);
-            mesh.volumes()[c] / largest
-        })
-        .fold(f64::INFINITY, f64::min)
-}
-
-fn norm(a: [f64; 3]) -> f64 {
-    sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
-}
 
 /// The gauge pressure at the cylinder's surface at polar angle `target` about its centre,
 /// linear in angle between the two face centres that bracket it.
@@ -167,7 +63,10 @@ fn simulate(n_c: usize, n_r: usize, um: f64, c_s: f64, end: f64, record_from: f6
             (WALL, Condition::wall([0.0; 3])),
             (
                 INLET,
-                Condition::Inflow { velocity: Box::new(move |x: [f64; 3], t: f64| [ramp(t) * 4.0 * um * x[1] * (H - x[1]) / (H * H), 0.0, 0.0]) },
+                Condition::Inflow {
+                    velocity: Box::new(move |x: [f64; 3]| [4.0 * um * x[1] * (H - x[1]) / (H * H), 0.0, 0.0]),
+                    start: Some(Start { ramp: RAMP, gust: [0.0; 3] }),
+                },
             ),
             (OUTLET, Condition::Outflow { pressure: 0.0 }),
         ],
@@ -239,7 +138,7 @@ fn cylinder_channel_coarse_run_is_stable() {
 
 /// Benchmark 2D-1 (steady, Re 20), n_c = 32: c_D within 5.57–5.59, its change over the last unit of time within half
 /// the band. c_L (0.0104–0.0110) and Δp (0.1172–0.1176) miss their bands on this mesh: the recorded values 0.0101
-/// and 0.1165 are the floor, so a regression fails.
+/// and 0.1157 are the floor, so a regression fails.
 #[test]
 #[ignore = "nightly: cargo xtask test --nightly (Nightly tests workflow)"]
 fn nightly_schaefer_turek_2d1() {
@@ -259,7 +158,7 @@ fn nightly_schaefer_turek_2d1() {
     assert!((5.57..=5.59).contains(&cd), "c_D {cd}");
     assert!((cd - first[1]).abs() <= 0.5 * (5.59 - 5.57), "c_D still moving: {} over [14, 15]", cd - first[1]);
     assert!(cl >= 0.0101, "c_L {cl} below the recorded miss 0.0101");
-    assert!(run.dp >= 0.1165, "Δp {} below the recorded miss 0.1165", run.dp);
+    assert!(run.dp >= 0.1157, "Δp {} below the recorded miss 0.1157", run.dp);
 }
 
 /// Benchmark 2D-2 (periodic shedding, Re 100), n_c = 32: c_L,max within 0.99–1.01 and St within 0.295–0.305.

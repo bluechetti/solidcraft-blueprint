@@ -231,11 +231,14 @@ fn lift_reason_is_named() {
             "{start:?}: a lift with no named reason: {:?}",
             path.notes
         );
+        // #5572: from Outside the one link beside the clamp would cross a
+        // cut planned on its plane; the fixture lifts this case named
+        // before were links on the micron lattice's edge of the area.
+        let fixture = path.notes.iter().any(|n| n.starts_with("link: ") && n.contains("fixture"));
+        assert!(fixture || start == PassStart::Outside, "{start:?}: the fixture is not named: {:?}", path.notes);
         assert!(
-            path.notes
-                .iter()
-                .any(|n| n.starts_with("link: ") && n.contains("fixture")),
-            "{start:?}: the fixture is not named: {:?}",
+            !path.notes.iter().any(|n| n.starts_with("link: ") && n.contains("keeps the tool off the part")),
+            "{start:?}: no link leaves the area: {:?}",
             path.notes
         );
     }

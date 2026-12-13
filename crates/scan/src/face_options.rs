@@ -370,6 +370,7 @@ fn try_fix(faces: &[NurbsSurface], b: &Base, face: usize, fix: Fix) -> Option<Su
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath as _;
 
     /// A network of `nx` by `ny` cubic faces (4 by 4 points each) on the plane z = 0, one unit
     /// each, sharing whole sides.
@@ -404,11 +405,11 @@ mod tests {
     }
 
     fn ripple(x: f64, y: f64) -> f64 {
-        0.3 * (3.0 * std::f64::consts::PI * x).sin() * (std::f64::consts::PI * y).sin()
+        0.3 * (3.0 * std::f64::consts::PI * x).det_sin() * (std::f64::consts::PI * y).det_sin()
     }
 
     fn ripple2(x: f64, y: f64) -> f64 {
-        0.3 * (1.5 * std::f64::consts::PI * x).sin() * (0.5 * std::f64::consts::PI * y).sin()
+        0.3 * (1.5 * std::f64::consts::PI * x).det_sin() * (0.5 * std::f64::consts::PI * y).det_sin()
     }
 
     #[test]

@@ -1,14 +1,15 @@
-//! #4483: docked panes fold to title chips. A side pane (Browser at the
-//! left, Properties at the right) folds to a chip with the dock's fold
-//! arrow and unfolds with one click on its chip; a stacked pane folds
+//! #4483: docked panes fold. A side pane (Browser at the left, Properties
+//! at the right) folds with the card's fold arrow to its header strip at
+//! its own place and opens again with one click on that arrow (#5888, as
+//! SolidCraft's panel host; the #5230 pill is gone); a stacked pane folds
 //! natively to its tab bar. A fold survives a separator drag and a window
 //! resize, rides the saved panel setups, and Reset layout clears it. A
 //! setup from an older build loads with every pane unfolded. None of it
 //! touches the command queue (layout is view state).
 //! Gate map: covers ui::egui_app::workspace (fold, setups)
-//! and camcraft_ui_kit::fold (the chip).
-//! Provenance: our own tests, specced from the egui_dock 0.21.1 and
-//! egui_kittest vendored sources; no HSMWorks material involved.
+//! and fold_header (the state on the strip).
+//! Provenance: our own tests, specced from the workspace seam and
+//! the egui_kittest vendored sources; no HSMWorks material involved.
 
 use camcraft_ui_kit::fold::CHIP_WIDTH;
 
@@ -17,10 +18,10 @@ use super::layout::leaf_rect;
 use super::*;
 use crate::state::{LayoutRequest, PanelSetupAsk};
 
-type H = Harness<'static, ShellUi>;
+pub(super) type H = Harness<'static, ShellUi>;
 
 /// The plan's target screen (#4245): 1366 x 768.
-fn harness() -> H {
+pub(super) fn harness() -> H {
     let mut h = Harness::builder()
         .with_size(Vec2::new(1366.0, 768.0))
         .build_ui_state(frame, ShellUi::blank());
@@ -28,8 +29,14 @@ fn harness() -> H {
     h
 }
 
+/// The width a pane takes (a folded card keeps it, #5888).
 fn width(h: &H, tab: &Tab) -> f32 {
-    leaf_rect(&h.state().dock, tab).map_or(f32::NAN, |r| r.width())
+    leaf_rect(&h.state().dock, tab).map_or(0.0, |r| r.width())
+}
+
+/// Whether the card of `tab` shows as its header strip only (#5888).
+fn is_strip(h: &H, tab: &Tab) -> bool {
+    leaf_rect(&h.state().dock, tab).is_some_and(|r| r.height() < 40.0)
 }
 
 fn click(h: &mut H, at: egui::Pos2) {
@@ -39,13 +46,15 @@ fn click(h: &mut H, at: egui::Pos2) {
     h.run_steps(3);
 }
 
-/// The dock's own fold arrow sits at the top-left corner of each leaf.
+/// The card's own fold arrow (#5229: the kit's collapse button in its
+/// header).
 fn click_fold_arrow(h: &mut H, tab: &Tab) {
-    let r = leaf_rect(&h.state().dock, tab).expect("the pane is laid out");
-    click(h, r.left_top() + Vec2::new(12.0, 10.0));
+    let r = h.state().dock.chrome(tab, workspace::Chrome::Collapse).expect("the card has its fold arrow");
+    click(h, r.center());
 }
 
 fn chip(h: &H, title: &str) -> Option<egui::Rect> {
+    if title == "Issues" { return super::issues_card::pill::issues_pill(h) }
     let label = camcraft_ui_kit::fold::chip_label(title);
     h.query_by_role_and_label(egui::accesskit::Role::Button, &label).map(|n| n.rect())
 }
@@ -61,42 +70,39 @@ fn near(a: f32, b: f32) -> bool {
 }
 
 #[test]
-fn the_browser_folds_to_a_chip_and_its_chip_unfolds_it() {
+fn the_browser_folds_to_its_strip_and_its_arrow_opens_it() {
     let mut h = harness();
     let open = width(&h, &Tab::Browser);
     assert!(open > 4.0 * CHIP_WIDTH, "the browser starts open: {open}");
-    assert!(chip(&h, "Browser").is_none(), "an open pane draws no chip");
     click_fold_arrow(&mut h, &Tab::Browser);
     assert!(h.state().dock.is_folded(&Tab::Browser), "the arrow folds the browser");
-    assert!(near(width(&h, &Tab::Browser), CHIP_WIDTH), "folded to chip width: {}", width(&h, &Tab::Browser));
-    let Some(c) = chip(&h, "Browser") else { panic!("the folded browser draws its chip") };
-    let leaf = leaf_rect(&h.state().dock, &Tab::Browser).expect("still docked");
-    assert!(leaf.contains(c.center()), "the chip {c:?} is in the folded leaf {leaf:?}");
+    assert!(is_strip(&h, &Tab::Browser), "folded to its header strip (#5888)");
+    assert!(chip(&h, "Browser").is_none(), "no pill (#5888)");
     assert!(h.state().dock.is_open(&Tab::Browser), "the folded pane stays docked");
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Unfold Browser").click();
-    h.run_steps(3);
-    assert!(!h.state().dock.is_folded(&Tab::Browser), "one click on the chip unfolds");
+    click_fold_arrow(&mut h, &Tab::Browser);
+    assert!(!h.state().dock.is_folded(&Tab::Browser), "one click on the arrow opens it");
     assert!(near(width(&h, &Tab::Browser), open), "back at its open width {open}: {}", width(&h, &Tab::Browser));
-    assert!(chip(&h, "Browser").is_none(), "the chip goes with the fold");
+    assert!(!is_strip(&h, &Tab::Browser), "a whole card again");
     assert_no_commands(&h);
 }
 
 #[test]
-fn the_properties_pane_folds_at_the_right_and_the_arrow_unfolds_it() {
+fn the_properties_pane_folds_at_the_right_and_its_arrow_opens_it() {
     let mut h = harness();
     let open = width(&h, &Tab::Properties);
     let vp_open = width(&h, &Tab::Viewport);
     assert!(h.state_mut().dock.fold(&Tab::Properties));
     h.run_steps(3);
-    assert!(near(width(&h, &Tab::Properties), CHIP_WIDTH), "folded: {}", width(&h, &Tab::Properties));
+    assert!(is_strip(&h, &Tab::Properties), "folded to its strip");
     assert!(width(&h, &Tab::Viewport) > vp_open + open - 2.0 * CHIP_WIDTH, "the viewport takes the room");
-    let props = leaf_rect(&h.state().dock, &Tab::Properties).expect("still docked");
     let vp = leaf_rect(&h.state().dock, &Tab::Viewport).expect("the viewport");
-    assert!(props.left() >= vp.right() - 1.0, "the chip stays at the right side");
-    assert!(chip(&h, "Properties").is_some(), "the folded pane draws its chip");
+    let Some(strip) = leaf_rect(&h.state().dock, &Tab::Properties) else { panic!("the strip") };
+    assert!(strip.left() > vp.center().x, "the folded pane stays at the right side: {strip:?} on {vp:?}");
     click_fold_arrow(&mut h, &Tab::Properties);
-    assert!(!h.state().dock.is_folded(&Tab::Properties), "the arrow unfolds too");
+    assert!(!h.state().dock.is_folded(&Tab::Properties), "its arrow opens it");
     assert!(near(width(&h, &Tab::Properties), open), "back at {open}: {}", width(&h, &Tab::Properties));
+    let props = leaf_rect(&h.state().dock, &Tab::Properties).expect("docked again");
+    assert!(props.left() > vp.center().x, "back at the right side");
     assert_no_commands(&h);
 }
 
@@ -113,9 +119,7 @@ fn a_stacked_pane_folds_natively_to_its_tab_bar() {
     assert!(folded.height() < open.height() / 4.0, "folded to its tab bar: {folded:?} from {open:?}");
     assert!(near(folded.width(), open.width()), "a stacked fold keeps the width");
     assert!(chip(&h, "Machines").is_none(), "a stacked fold shows its own tab bar, no chip");
-    let mut folds = std::mem::take(&mut h.state_mut().state.pane_folds);
-    h.state_mut().dock.unfold(&mut folds, &Tab::Machines);
-    h.state_mut().state.pane_folds = folds;
+    h.state_mut().dock.unfold(&Tab::Machines);
     h.run_steps(3);
     let back = leaf_rect(&h.state().dock, &Tab::Machines).expect("still docked");
     assert!(near(back.height(), open.height()), "unfolded: {back:?} vs {open:?}");
@@ -126,8 +130,8 @@ fn a_separator_drag_does_not_unfold_a_folded_pane() {
     let mut h = harness();
     assert!(h.state_mut().dock.fold(&Tab::Browser));
     h.run_steps(3);
-    let leaf = leaf_rect(&h.state().dock, &Tab::Browser).expect("docked");
-    let from = egui::pos2(leaf.right() + 1.0, leaf.center().y);
+    let view = leaf_rect(&h.state().dock, &Tab::Viewport).expect("the viewport");
+    let from = egui::pos2(view.left() - 1.0, view.center().y);
     let to = from + Vec2::new(240.0, 0.0);
     set_pos(&mut h, from);
     button_at(&mut h, egui::PointerButton::Primary, from, true);
@@ -136,31 +140,33 @@ fn a_separator_drag_does_not_unfold_a_folded_pane() {
     button_at(&mut h, egui::PointerButton::Primary, to, false);
     h.run_steps(3);
     assert!(h.state().dock.is_folded(&Tab::Browser), "the drag left the fold on");
-    assert!(near(width(&h, &Tab::Browser), CHIP_WIDTH), "still at chip width: {}", width(&h, &Tab::Browser));
+    assert!(is_strip(&h, &Tab::Browser), "still its strip");
 }
 
+/// #5229: the engine keeps a card's width in points, not as a share of
+/// the window: after a resize the unfolded card has the same width it had.
 #[test]
-fn a_window_resize_keeps_the_fold_at_chip_width() {
+fn a_window_resize_keeps_the_fold() {
     let mut h = harness();
-    let share = width(&h, &Tab::Browser) / 1366.0;
+    let open = width(&h, &Tab::Browser);
     assert!(h.state_mut().dock.fold(&Tab::Browser));
     h.run_steps(3);
     h.set_size(Vec2::new(1920.0, 1080.0));
     h.run_steps(4);
-    assert!(near(width(&h, &Tab::Browser), CHIP_WIDTH), "chip width after the resize: {}", width(&h, &Tab::Browser));
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Unfold Browser").click();
-    h.run_steps(3);
-    let back = width(&h, &Tab::Browser) / 1920.0;
-    assert!((back - share).abs() < 0.01, "the open share comes back: {back} vs {share}");
+    assert!(is_strip(&h, &Tab::Browser), "still its strip after the resize");
+    click_fold_arrow(&mut h, &Tab::Browser);
+    let back = width(&h, &Tab::Browser);
+    assert!(near(back, open), "the open width comes back: {back} vs {open}");
 }
 
 #[test]
 fn the_viewport_never_folds() {
     let mut h = harness();
     assert!(!h.state_mut().dock.fold(&Tab::Viewport), "the fold refuses the viewport");
-    // The dock's own arrow sets the flag: the fold law clears it.
+    // #5229: the view is no card, so it has no fold arrow to click.
+    assert!(h.state().dock.chrome(&Tab::Viewport, workspace::Chrome::Collapse).is_none(), "the view has no fold arrow");
     let open = width(&h, &Tab::Viewport);
-    click_fold_arrow(&mut h, &Tab::Viewport);
+    h.run_steps(3);
     assert!(!h.state().dock.is_folded(&Tab::Viewport), "the viewport stays open");
     assert!(near(width(&h, &Tab::Viewport), open), "and keeps its width");
 }
@@ -177,7 +183,7 @@ fn reset_layout_unfolds_every_pane() {
     for tab in [Tab::Browser, Tab::Properties] {
         assert!(!h.state().dock.is_folded(&tab), "{tab:?} is open after the reset");
     }
-    assert!(h.state().state.pane_folds.is_empty(), "no stored share outlives the reset");
+    assert!(h.state().dock.folds().is_empty(), "no stored width outlives the reset");
     assert!(near(width(&h, &Tab::Browser), open), "the default width: {}", width(&h, &Tab::Browser));
     assert_no_commands(&h);
 }
@@ -197,9 +203,8 @@ fn a_saved_setup_keeps_its_folds_and_their_open_width() {
     h.state_mut().state.panel_setup_ask = Some(PanelSetupAsk::Load(String::from("Folded")));
     h.run_steps(4);
     assert!(h.state().dock.is_folded(&Tab::Browser), "the load folds it again");
-    assert!(near(width(&h, &Tab::Browser), CHIP_WIDTH), "at chip width: {}", width(&h, &Tab::Browser));
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Unfold Browser").click();
-    h.run_steps(3);
+    assert!(is_strip(&h, &Tab::Browser), "folded to its strip");
+    click_fold_arrow(&mut h, &Tab::Browser);
     assert!(near(width(&h, &Tab::Browser), open), "the saved open width {open}: {}", width(&h, &Tab::Browser));
     assert_no_commands(&h);
 }
@@ -208,23 +213,44 @@ fn a_saved_setup_keeps_its_folds_and_their_open_width() {
 fn an_older_setup_loads_with_every_pane_unfolded() {
     let mut dock = Workspace::default_layout();
     assert!(dock.fold(&Tab::Browser));
-    let mut json = dock.save(&[]).expect("a dock is writable");
+    let json = dock.save().expect("an arrangement is writable");
     assert!(
         Workspace::load(&json).is_ok_and(|d| d.is_folded(&Tab::Browser)),
         "a setup of this build keeps its fold"
     );
-    // An older build wrote no fold mark: its collapsed flags did nothing.
-    Workspace::strip_fold_mark(&mut json);
-    let loaded = Workspace::load(&json).expect("an older setup loads");
+    // #5229: real setups of older builds (the old dock's form). One with the
+    // fold mark keeps its fold; one without it (before folds) had collapsed
+    // flags that did nothing, so it loads open.
+    let marked = Workspace::load(&workspace::old_setup("properties_folded")).expect("a marked old setup loads");
+    assert!(marked.is_folded(&Tab::Properties), "the fold mark keeps the fold");
+    let loaded = Workspace::load(&workspace::old_setup("old_build_collapsed_flag")).expect("an older setup loads");
     for tab in [Tab::Browser, Tab::Viewport, Tab::Properties] {
         assert!(!loaded.is_folded(&tab), "{tab:?} loads open");
     }
 }
 
+/// #5229: the engine keeps no open width for a folded card; the seam
+/// does. A card resized by hand folds and unfolds to its own width.
+#[test]
+fn a_resized_card_unfolds_to_its_own_width() {
+    let mut h = harness();
+    h.state_mut().dock.set_width(&Tab::Properties, 380.0);
+    h.run_steps(3);
+    let open = width(&h, &Tab::Properties);
+    assert!((open - 380.0).abs() < 2.0, "resized: {open}");
+    assert!(h.state_mut().dock.fold(&Tab::Properties));
+    h.run_steps(3);
+    assert_eq!(h.state().dock.fold_width(&Tab::Properties), Some(open), "the seam keeps the open width");
+    h.state_mut().dock.unfold(&Tab::Properties);
+    h.run_steps(3);
+    assert!(near(width(&h, &Tab::Properties), open), "back at {open}: {}", width(&h, &Tab::Properties));
+    assert_no_commands(&h);
+}
+
 // ------------------------------------------------ the state on the chips
 
 /// The seeded shell (Contour1, generated) at the plan's screen size.
-fn seeded() -> H {
+pub(super) fn seeded() -> H {
     let mut h = Harness::builder()
         .with_size(Vec2::new(1366.0, 768.0))
         .build_ui_state(frame, ShellUi::seeded());
@@ -234,7 +260,7 @@ fn seeded() -> H {
 
 /// Make the seed's Contour1 stale through the command queue (an edit
 /// that changes what generation read).
-fn make_stale(h: &mut H) {
+pub(super) fn make_stale(h: &mut H) {
     let edited = {
         let st = &h.state().state;
         let e = model::find_by_name(&st.world, "Contour1").expect("the seed's op");
@@ -266,14 +292,11 @@ fn seed_warnings(h: &H) -> usize {
     n
 }
 
-/// The texts painted inside the leaf of `tab`, under its tab bar.
-fn chip_texts(h: &H, tab: &Tab) -> Vec<String> {
-    let leaf = leaf_rect(&h.state().dock, tab).expect("docked");
-    super::structural::painted(h)
-        .into_iter()
-        .filter(|(_, p)| p.x >= leaf.left() - 1.0 && p.x <= leaf.right() + 1.0 && p.y > leaf.top() + 20.0)
-        .map(|(t, _)| t)
-        .collect()
+/// The texts painted on the folded pane `tab`: on its pill (the Issues
+/// card, #5503), else on its header strip (a side card, #5888).
+pub(super) fn chip_texts(h: &H, tab: &Tab) -> Vec<String> {
+    let Some(pill) = chip(h, tab.title()) else { return super::fold_card::strip_texts(h, tab) };
+    super::structural::painted(h).into_iter().filter(|(_, p)| pill.expand(1.0).contains(*p)).map(|(t, _)| t).collect()
 }
 
 #[test]
@@ -284,7 +307,7 @@ fn a_stale_operation_shows_on_the_folded_browser_chip() {
     let texts = chip_texts(&h, &Tab::Browser);
     // The seed's toolpath has warnings, which the chip counts (#4503), so
     // it is not "Up to date" and it is not stale either.
-    let want = format!("\u{26A0} {} warnings", seed_warnings(&h));
+    let want = format!("\u{26A0} 1 post refused \u{b7} {} warnings", seed_warnings(&h));
     assert!(texts.contains(&want), "a current job: {texts:?}");
     make_stale(&mut h);
     let texts = chip_texts(&h, &Tab::Browser);
@@ -300,10 +323,11 @@ fn the_folded_properties_chip_names_the_operation_state() {
     assert!(h.state_mut().dock.fold(&Tab::Properties));
     h.run_steps(3);
     let texts = chip_texts(&h, &Tab::Properties);
-    assert!(texts.iter().any(|t| t == "\u{2714} Up to date"), "the open operation is current: {texts:?}");
+    // The seed's current toolpath is refused by the post (#5488).
+    assert!(texts.iter().any(|t| t.starts_with("\u{26A0} Post refused")), "the open operation is refused: {texts:?}");
     make_stale(&mut h);
     let texts = chip_texts(&h, &Tab::Properties);
-    assert!(texts.iter().any(|t| t == "\u{26A0} Needs regenerate"), "the open operation needs work: {texts:?}");
+    assert!(texts.iter().any(|t| t == "\u{26A0} Stale"), "the open operation needs work: {texts:?}");
 }
 
 #[test]
@@ -357,7 +381,7 @@ fn a_never_generated_operation_shows_on_both_folded_chips() {
     }
     h.run_steps(3);
     let browser = chip_texts(&h, &Tab::Browser);
-    let want = format!("\u{26A0} 1 not generated \u{b7} {} warnings", seed_warnings(&h));
+    let want = format!("\u{26A0} 1 post refused \u{b7} 1 not generated \u{b7} {} warnings", seed_warnings(&h));
     assert!(browser.contains(&want), "Browser: {browser:?}");
     let props = chip_texts(&h, &Tab::Properties);
     assert!(props.iter().any(|t| t == "\u{26A0} Not generated"), "Properties: {props:?}");

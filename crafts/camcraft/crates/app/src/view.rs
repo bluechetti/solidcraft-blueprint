@@ -74,6 +74,9 @@ pub struct ViewPrefs {
     /// Default 100 %.
     #[serde(default)]
     pub ui_scale: UiScale,
+    /// #5499: the ribbon is folded to its tab row. Default open.
+    #[serde(default)]
+    pub ribbon_folded: bool,
 }
 
 /// The key of the default display mode: shaded faces with their edges.
@@ -90,6 +93,7 @@ impl Default for ViewPrefs {
             line_width: LineWidth::default(),
             antialias: Antialias::default(),
             ui_scale: UiScale::default(),
+            ribbon_folded: false,
         }
     }
 }

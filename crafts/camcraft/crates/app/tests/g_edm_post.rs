@@ -394,3 +394,22 @@ fn the_g_edm_template_refuses_a_cut_until_a_condition_is_stated() {
     let program = posted.expect("the template posts with a stated condition").program;
     assert!(code_words(&program).iter().any(|w| w == "G1"), "{program}");
 }
+
+/// #5085 (the #3265 law): a text or null `WireTaper` is refused by its own
+/// name, not as "is tapered", and the section writes no cut. Before, a
+/// hand-written `PARAM WireTaper ""` read as 0 and posted a vertical cut.
+#[test]
+fn g_edm_refuses_a_text_taper_by_name() {
+    let recs = with_param(records(), "WireTaper", json!(0.0));
+    assert!(run(&recs).warnings.is_empty(), "a stated zero taper posts clean");
+    let stream = cnc::serialize(&recs);
+    let placeholder = "PARAM WireTaper 0.000000";
+    assert!(stream.lines().any(|l| l == placeholder), "{stream}");
+    let m = post::machine::mirror(&parse_mch(FIXTURE).expect("parses"));
+    for (raw, said) in [("\"\"", "(an empty text)"), ("true", "(true)"), ("0x1A", "(0x1A)"), ("null", "(null)")] {
+        let text = stream.lines().map(|l| if l == placeholder { format!("PARAM WireTaper {raw}") } else { l.to_owned() }).collect::<Vec<_>>().join("\n");
+        let out = post::engine::run_with(cps(), &m, &text, &serde_json::Value::Null).expect("the engine runs");
+        refused(&out, &["Punch1", "PARAM WireTaper is not a finite number", said]);
+        assert!(!out.warnings.iter().any(|w| w.contains("is tapered")), "{raw}: one cause, one message: {:?}", out.warnings);
+    }
+}

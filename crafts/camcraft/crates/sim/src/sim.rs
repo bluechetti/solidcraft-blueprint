@@ -320,8 +320,12 @@ pub struct Script {
     pub segs: Vec<Seg>,
     pub cum: Vec<f64>,
     pub total: f64,
-    /// Past [`MAX_SIM_SEGS`] the build stops; the UI must say so.
+    /// Past [`MAX_SIM_SEGS`], or where the next window would take the
+    /// sum past any finite time (#5675), the build stops; the UI must
+    /// say so. The segments kept are the finite prefix.
     pub truncated: bool,
+    /// #5741: ascending `segs` indices of the connector rapids (air, no move).
+    pub connectors: Vec<usize>,
 }
 
 /// The overlay vertex budget's sibling: a pathological cache (millions
@@ -353,9 +357,10 @@ impl Script {
                 work: None,
             };
         };
-        if !t.is_finite() {
-            return self.at(self.total);
-        }
+        // A non-finite time reads as the end. No recursion: a total that
+        // is itself not finite (a hand-made script) must not loop here
+        // (#5675); it falls to the end branch or the idle tail below.
+        let t = if t.is_finite() { t } else { self.total };
         if t <= 0.0 {
             return Frame {
                 pos: first.from,
@@ -597,13 +602,82 @@ fn move_legs(m: &Move, tr: &Traverse, dabc: [f64; 3]) -> (f64, f64) {
     (pl, rl)
 }
 
+/// #5675: the one finite-duration law of the timeline. Each window and
+/// each dwell joins the running sum only while the sum stays finite;
+/// finite moves far outside any machine envelope can still add up to
+/// infinity, and an infinite total has no playhead.
+fn finite_sum(cum: f64, secs: f64) -> Option<f64> {
+    let next = cum + secs;
+    next.is_finite().then_some(next)
+}
+
+/// The build stops at the first window that would leave finite time:
+/// the finite prefix is kept, marked `truncated`, and the log names
+/// the operation. An operation is listed only while one of its
+/// windows is kept: `first_seg` is the segment count when its name was
+/// pushed, so a stop before its first window takes the name off again.
+fn stop_unbounded(sc: &mut Script, name: &str, first_seg: usize) {
+    tracing::warn!("sim: the timeline of {name} runs past any finite time; the replay stops before it");
+    if sc.segs.len() == first_seg {
+        sc.ops.pop(); // no window of it is kept
+    }
+    sc.truncated = true;
+}
+
+/// The dwell each move of `t` ends with, index-aligned with
+/// `t.moves`. A dwell rides the move that reaches its cycle bottom
+/// (the agreement law guarantees the chain got there; the fallback
+/// seats it at the group's last move, honestly). The move loop adds a
+/// move's dwell right after its travel, so the timeline meets travel
+/// and dwell in the order the machine runs them (#5675).
+fn move_dwells(t: &Toolpath) -> Vec<f64> {
+    let n = t.moves.len();
+    let mut out = vec![0.0f64; n];
+    for (ci, c) in t.cycles.iter().enumerate() {
+        if c.dwell <= 0.0 || !c.dwell.is_finite() {
+            continue;
+        }
+        let g0 = c.first_move.min(n);
+        let g1 = t
+            .cycles
+            .get(ci + 1)
+            .map_or(n, |nx| nx.first_move.max(g0).min(n));
+        if g0 >= g1 {
+            continue;
+        }
+        let anchor = t
+            .moves
+            .get(g0..g1)
+            .and_then(|s| {
+                s.iter().position(|m| {
+                    m.kind != MoveKind::Rapid && (m.to.z - c.bottom_z).abs() <= 1e-6
+                })
+            })
+            .map_or(g1 - 1, |k| g0 + k);
+        // Two finite dwells on one move can still sum past finite
+        // time; the move loop's `finite_sum` stops the build there.
+        if let Some(d) = out.get_mut(anchor) {
+            *d += c.dwell;
+        }
+    }
+    out
+}
+
 /// The timeline for a run of operations: `(name, path)` pairs in
 /// document order (the caller has walked the tree; hidden and
 /// never-generated ones are already left out).
 #[must_use]
-pub fn script<'a>(
+pub fn script<'a>(ops: impl IntoIterator<Item = (&'a str, &'a Toolpath)>, tr: &Traverse) -> Script {
+    script_capped(ops, tr, MAX_SIM_SEGS)
+}
+
+/// [`script`] with its segment cap named, so a test reaches the cap
+/// without a million moves (#5741).
+#[must_use]
+pub(crate) fn script_capped<'a>(
     ops: impl IntoIterator<Item = (&'a str, &'a Toolpath)>,
     tr: &Traverse,
+    cap: usize,
 ) -> Script {
     let mut sc = Script::default();
     let mut cum: f64 = 0.0;
@@ -622,7 +696,12 @@ pub fn script<'a>(
     // A machine without the chain never solves: the words are the
     // letters, and the timeline is the letter law bit for bit.
     let mut words = [0.0f64; 3];
-    for (name, t) in ops {
+    // The words carry their solve status with them: a pose the solve
+    // refused stays refused wherever the timeline carries the words
+    // (a repeat at the held letters, a rapid, the op connector), so
+    // the cache never dresses a refused pose in joint words again.
+    let mut words_ok = true;
+    'ops: for (name, t) in ops {
         let Some(path_start) = t.start() else {
             continue; // an empty path contributes no time and no name
         };
@@ -632,12 +711,13 @@ pub fn script<'a>(
             tracing::warn!("sim: {name} starts nowhere finite and is left out");
             continue;
         }
-        if sc.segs.len() >= MAX_SIM_SEGS {
+        if sc.segs.len() >= cap {
             sc.truncated = true;
             break;
         }
         let oi = sc.ops.len();
         sc.ops.push(name.to_owned());
+        let first_seg = sc.segs.len();
         // The connector the machine makes between programs: a rapid
         // from where the last one ended, attributed to the operation
         // it arrives for (its tool is in the spindle).
@@ -647,6 +727,11 @@ pub fn script<'a>(
             // The connector commands no angle: the head holds its
             // pose through the air (the modal law, once more).
             let secs = tr.rapid_secs(delta(prev, path_start));
+            let Some(next) = finite_sum(cum, secs) else {
+                stop_unbounded(&mut sc, name, first_seg);
+                break 'ops;
+            };
+            sc.connectors.push(sc.segs.len());
             sc.segs.push(Seg {
                 from: prev,
                 to: path_start,
@@ -658,22 +743,24 @@ pub fn script<'a>(
                 abc: (held, held),
                 pl: secs,
                 rl: 0.0,
-                rot: tr.chain.has_pair().then_some((words, words)),
+                rot: (tr.chain.has_pair() && words_ok).then_some((words, words)),
                 work: None,
             });
-            cum += secs;
+            cum = next;
             sc.cum.push(cum);
         }
-        // One seg per move, index-aligned with the move list: the
-        // dwell pass below addresses segments by move index.
-        let seg0 = sc.segs.len();
+        // One seg per move, index-aligned with the move list; each seg
+        // carries its move's dwell (#5675: travel and dwell join the
+        // sum in machine order, so a stop keeps a chronological prefix).
+        let dwells = move_dwells(t);
         // The check's held state, fresh for this program (the post's
         // engine resets it at each SECTION): each lean solves from the
         // last leaning pose of this program alone (#4500).
         let mut chain_held: Option<[f64; 2]> = None;
+        let mut warned_refusal = false;
         let mut here = path_start;
-        for m in &t.moves {
-            if sc.segs.len() >= MAX_SIM_SEGS {
+        for (k, m) in t.moves.iter().enumerate() {
+            if sc.segs.len() >= cap {
                 sc.truncated = true;
                 break;
             }
@@ -709,22 +796,40 @@ pub fn script<'a>(
             // check run over the commanded letters. A machine without a
             // tilt chain never solves, and a pose the solve refuses
             // (the post refuses the whole program there) falls back to
-            // the letters - the display invents no word and no wait.
-            // A rapid or a corrupt move commands no angle: the words
-            // hold, as the letters do.
-            let (jnext, words1) = if !m.is_finite() || m.kind == MoveKind::Rapid {
-                (tr.chain.has_pair().then_some(words), words)
+            // the letters for the leg's time, but stays REFUSED in the
+            // cache: the words carry their solve status with them, so a
+            // repeat of the refused pose never dresses it in joint
+            // words again. A rapid or a corrupt move commands no angle:
+            // the words hold, as the letters do.
+            let (jnext, words1, words1_ok) = if !m.is_finite() || m.kind == MoveKind::Rapid {
+                ((tr.chain.has_pair() && words_ok).then_some(words), words, words_ok)
             } else if m.rotary.is_some() || !tr.chain.has_pair() {
-                (None, next)
+                (None, next, words_ok)
+            } else if next == held {
+                // The words follow the letters' own modal law: a move
+                // whose letters hold holds its words too - and their
+                // solve status - so no move charges a rotary leg for a
+                // turn that no word commands (the round-5 probe: op 2's
+                // first move at the last program's lean charged 0.59049
+                // s where the letters held [10, 20]).
+                (words_ok.then_some(words), words, words_ok)
             } else {
                 match tr.chain.solve(next, chain_held, true) {
                     Ok(s) => {
                         chain_held = s.held;
-                        (Some(s.joints), s.joints)
+                        (Some(s.joints), s.joints, true)
                     }
                     Err(why) => {
-                        tracing::warn!("sim: {name}: the pose's joint angles are unsolved: {why}");
-                        (None, next)
+                        if !warned_refusal {
+                            // One line per path: a refused nest refuses
+                            // every two-turn move of it, and one move's
+                            // line says as much as each one's would.
+                            tracing::warn!(
+                                "sim: {name}: the pose's joint angles are unsolved (further refusals of this path stay silent): {why}"
+                            );
+                            warned_refusal = true;
+                        }
+                        (None, next, false)
                     }
                 }
             };
@@ -735,12 +840,26 @@ pub fn script<'a>(
                 (0.0, 0.0)
             };
             let secs = pl.max(rl);
+            let dwell = dwells.get(k).copied().unwrap_or(0.0);
+            // The window of a move is its travel, then its dwell: it
+            // joins whole or not at all, so a dwell that would leave
+            // finite time drops its move as well and nothing after it
+            // is kept.
+            let Some(next_cum) = finite_sum(cum, secs).and_then(|c| finite_sum(c, dwell)) else {
+                stop_unbounded(&mut sc, name, first_seg);
+                break 'ops;
+            };
+            // The seg turns from the held words to the reached ones:
+            // both ends are machine states only when the held ones were
+            // solved, so a turn out of a refused pose carries no words
+            // either.
+            let rot = if words_ok { jnext.map(|j| (words, j)) } else { None };
             sc.segs.push(Seg {
                 from,
                 to,
                 arc: if m.is_finite() { m.arc } else { None },
                 secs,
-                dwell: 0.0,
+                dwell,
                 feed: if m.kind == MoveKind::Rapid {
                     None
                 } else {
@@ -750,46 +869,14 @@ pub fn script<'a>(
                 abc: (held, next),
                 pl,
                 rl,
-                rot: jnext.map(|j| (words, j)),
+                rot,
                 work: None,
             });
             held = next;
             words = words1;
-            cum += secs;
+            words_ok = words1_ok;
+            cum = next_cum;
             sc.cum.push(cum);
-        }
-        // Dwells ride the move that reaches the cycle bottom (the
-        // agreement law guarantees the chain got there; the fallback
-        // seats them at the group's last move, honestly).
-        let end = sc.segs.len(); // may sit short of seg0 + moves.len() when truncated
-        for (ci, c) in t.cycles.iter().enumerate() {
-            if c.dwell <= 0.0 || !c.dwell.is_finite() {
-                continue;
-            }
-            let g0 = c.first_move.min(t.moves.len());
-            let g1 = t.cycles.get(ci + 1).map_or(t.moves.len(), |n| {
-                n.first_move.max(g0).min(t.moves.len())
-            });
-            if g0 >= g1 {
-                continue;
-            }
-            let anchor = t
-                .moves
-                .get(g0..g1)
-                .and_then(|s| {
-                    s.iter().position(|m| {
-                        m.kind != MoveKind::Rapid && (m.to.z - c.bottom_z).abs() <= 1e-6
-                    })
-                })
-                .map_or(g1 - 1, |k| g0 + k);
-            let si = seg0 + anchor;
-            if si < end {
-                sc.segs[si].dwell += c.dwell;
-                for slot in &mut sc.cum[si..] {
-                    *slot += c.dwell;
-                }
-                cum += c.dwell;
-            }
         }
         last = Some(here); // the last finite point the timeline saw
     }
@@ -1437,3 +1524,7 @@ mod tests {
 #[cfg(test)]
 #[path = "sim_tests.rs"]
 mod sim_tests;
+
+#[cfg(test)]
+#[path = "sim_finite_tests.rs"]
+mod sim_finite_tests;

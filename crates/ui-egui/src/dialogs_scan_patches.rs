@@ -5,10 +5,13 @@
 //! region's edge. The patches are fitted and drawn over the scan, with how close they come, as
 //! the layout, the control points and the smoothing change; OK keeps them as a surface body.
 
+// Some of the calls are in its tests alone.
+#[cfg_attr(not(test), allow(unused_imports))]
+use cad_geom::det::DetMath as _;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::cmd::scan::patches::fitted;
 
@@ -192,8 +195,11 @@ fn compute(s: &solidcraft_engine::Session, p: &Value) -> Computed {
 
 /// The dialog's rows (after the click).
 pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut FitPatches, inputs: &[SelInput]) -> bool {
-    let layouts = [tr("ui.scan_patches_grid"), tr("ui.scan_patches_blocks"), tr("ui.scan_patches_quads")];
-    choice_row(ui, tr("ui.scan_patches_layout"), "scan_patches_layout", &mut k.layout, &layouts);
+    // The layouts under Fit Surface's Layout, one surface first (`dialogs_scan_surface_modes`).
+    let picked = crate::dialogs_scan_surface_modes::fit_layout_row(ui, k.layout.min(2) + 1);
+    if picked > 0 {
+        k.layout = picked - 1;
+    }
     crate::scan_area::row(app, ui, "scan_patches_area", &mut k.area);
     if k.layout == 1 {
         form_row(ui, tr("ui.scan_patches_rows"), |ui| ui_kit::number_field(ui, &mut k.rows, 1..=8, 0.1, ""));
@@ -326,7 +332,7 @@ pub(crate) mod tests {
     fn bent_stl() -> String {
         let at = |i: u32, j: u32| {
             let a = f64::from(i) / 20.0 * 2.1 - 1.05;
-            [20.0 * a.sin(), f64::from(j) * 1.5, 20.0 * (1.0 - a.cos())]
+            [20.0 * a.det_sin(), f64::from(j) * 1.5, 20.0 * (1.0 - a.det_cos())]
         };
         let mut out = String::from("solid s\n");
         for j in 0..20 {
@@ -384,8 +390,10 @@ pub(crate) mod tests {
         let expected = solidcraft_engine::cmd::scan::tolerance::for_noise(noise);
         assert!(expected > 0.15, "a noisy scan: {noise} → {expected}");
         h.app.preferences.scan_tolerance_from_noise = false;
+        crate::prefs::sync_scan_tolerance(&mut h.app);
         assert_eq!(crate::scan_fidelity::of(&h.app, Some(&scan)), 0.1, "off: as before");
         h.app.preferences.scan_tolerance_from_noise = true;
+        crate::prefs::sync_scan_tolerance(&mut h.app);
         assert_eq!(crate::scan_fidelity::of(&h.app, Some(&scan)), expected);
         h.app.run("select.clear", json!({})).unwrap();
         h.app.start("scan.fit_patches");

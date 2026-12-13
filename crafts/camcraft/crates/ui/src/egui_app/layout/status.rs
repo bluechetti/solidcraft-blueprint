@@ -10,6 +10,9 @@
 
 use egui::{Align, Button, Color32, Label, Layout, RichText, Ui, Vec2};
 
+/// Width of the status band's accent bar (#655).
+pub(crate) const BAND_BAR_W: f32 = 3.0;
+
 /// How a status banner reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -31,7 +34,7 @@ pub fn status_banner(ui: &mut Ui, id: &str, line: &str, ink: Color32, details: &
 /// on it returns `Some(i)` - the caller decides what it shows. A
 /// missing `links` entry is plain text.
 pub fn status_banner_located(ui: &mut Ui, id: &str, line: &str, ink: Color32, details: &[String], links: &[bool]) -> Option<usize> {
-    let key = ui.make_persistent_id(("camcraft.banner", id));
+    let key = banner_key(ui, id);
     let mut open: bool = ui.ctx().data(|d| d.get_temp(key)).unwrap_or(false);
     let arrow = if details.is_empty() {
         ""
@@ -41,7 +44,19 @@ pub fn status_banner_located(ui: &mut Ui, id: &str, line: &str, ink: Color32, de
         "> "
     };
     let text = RichText::new(format!("{arrow}{line}")).color(ink).strong();
-    let r = ui.add(Label::new(text).sense(egui::Sense::click()).truncate());
+    // #655: SolidCraft's slim status band - a short accent bar in the
+    // tone's ink left of the line, no box or card around it.
+    let r = ui
+        .horizontal(|ui| {
+            ui.add_space(BAND_BAR_W + ui.spacing().item_spacing.x);
+            ui.add(Label::new(text).sense(egui::Sense::click()).truncate())
+        })
+        .inner;
+    let bar = egui::Rect::from_min_size(
+        egui::pos2(r.rect.left() - BAND_BAR_W - ui.spacing().item_spacing.x, r.rect.top()),
+        Vec2::new(BAND_BAR_W, r.rect.height()),
+    );
+    ui.painter().rect_filled(bar, 1.0, ink);
     if !details.is_empty() && r.clicked() {
         open = !open;
         ui.ctx().data_mut(|d| d.insert_temp(key, open));
@@ -49,21 +64,34 @@ pub fn status_banner_located(ui: &mut Ui, id: &str, line: &str, ink: Color32, de
     if !details.is_empty() {
         r.on_hover_text(if open { "hide the details" } else { "show the details" });
     }
+    if open { banner_details(ui, key, details, links) } else { None }
+}
+
+/// The key of a status banner's open flag (view state). The banner and the
+/// operation page's status band (#5502) build it the same way, but in
+/// different parents, so they do not share the flag in practice; the band's
+/// flag is one for all operations.
+pub fn banner_key(ui: &Ui, id: &str) -> egui::Id {
+    ui.make_persistent_id(("camcraft.banner", id))
+}
+
+/// The expanded detail list of a status banner, indented under `key`: a
+/// detail `i` with `links[i]` true reads as a link and a click on it
+/// returns `Some(i)`. The caller owns the open flag.
+pub fn banner_details(ui: &mut Ui, key: egui::Id, details: &[String], links: &[bool]) -> Option<usize> {
     let mut hit = None;
-    if open {
-        ui.indent(key, |ui| {
-            for (i, d) in details.iter().enumerate() {
-                if links.get(i).copied().unwrap_or(false) {
-                    let r = ui.add(Label::new(RichText::new(d).small().underline()).sense(egui::Sense::click()).wrap());
-                    if r.on_hover_text("show this move in the viewport").clicked() {
-                        hit = Some(i);
-                    }
-                } else {
-                    ui.add(Label::new(RichText::new(d).small()).wrap());
+    ui.indent(key, |ui| {
+        for (i, d) in details.iter().enumerate() {
+            if links.get(i).copied().unwrap_or(false) {
+                let r = ui.add(Label::new(RichText::new(d).small().underline()).sense(egui::Sense::click()).wrap());
+                if r.on_hover_text("show this move in the viewport").clicked() {
+                    hit = Some(i);
                 }
+            } else {
+                ui.add(Label::new(RichText::new(d).small()).wrap());
             }
-        });
-    }
+        }
+    });
     hit
 }
 
@@ -131,8 +159,12 @@ pub fn action_bar(ui: &mut Ui, actions: &[Action<'_>], inks: &BarInks) -> Option
     // #4835: with no destructive action there is no right-hand row. An
     // empty right-to-left row still takes space, and in an auto-sized
     // window (the guides) it moved the content between frames.
+    // The row is one button high: a right-to-left layout over the whole
+    // remaining height centred the button in it, so the bar took all of
+    // the room under it and could not be measured (UX review 4 Dec).
     if actions.iter().any(|a| a.kind == ActionKind::Destructive) {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let row = Vec2::new(ui.available_width(), ui.spacing().interact_size.y.max(24.0));
+        ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
             for (i, a) in actions.iter().enumerate().filter(|(_, a)| a.kind == ActionKind::Destructive) {
                 draw(ui, i, a, &mut clicked);
             }

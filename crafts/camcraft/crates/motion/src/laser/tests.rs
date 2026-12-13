@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::cl::MoveKind;
+use crate::waterjet::waterjet_profile;
 
 fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Loop {
     Loop::new(vec![Point2::new(x0, y0), Point2::new(x1, y0), Point2::new(x1, y1), Point2::new(x0, y1)]).unwrap()
@@ -33,6 +34,8 @@ fn params() -> LaserParams {
         clearance_z: 5.0,
         cut_z: 0.0,
         model_excess: 0.0,
+        finish: Default::default(),
+        leads: Default::default(),
     }
 }
 
@@ -48,7 +51,7 @@ fn the_laser_cuts_what_the_waterjet_cuts_and_speaks_as_the_laser() {
     assert!(path.notes.iter().all(|n| n.starts_with("laser: ")), "{:?}", path.notes);
     assert!(!path.notes.iter().any(|n| n.contains("abrasive") || n.contains("jet ")), "{:?}", path.notes);
     assert!(path.notes.iter().any(|n| n.contains("2 contour(s) cut inner first (1 hole(s), 0 tab(s)), 2 pierce(s), kerf 0.200 mm")), "{:?}", path.notes);
-    assert!(path.notes.iter().any(|n| n.contains("pierce time 0.30 s at each pierce; beam and dwell records")), "{:?}", path.notes);
+    assert!(path.notes.iter().any(|n| n.ends_with("requested pierce time 0.30 s at each pierce")), "{:?}", path.notes);
     assert!(path.notes.iter().any(|n| n.contains("requested power 80.0 %")), "{:?}", path.notes);
 }
 

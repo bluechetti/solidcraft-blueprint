@@ -64,6 +64,11 @@ impl ArcStart {
         self.probed = true;
     }
 
+    /// The modal Z available to a rotary move that omits its Z word.
+    pub fn known_z(&self) -> Option<f64> {
+        self.pos[2]
+    }
+
     /// The start of the next motion, if all three axes are known.
     pub fn start(&self) -> Option<[f64; 3]> {
         match self.pos {

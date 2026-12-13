@@ -25,6 +25,7 @@ pub mod face_split;
 pub mod features;
 pub mod formats;
 pub mod linked;
+pub mod instances;
 pub mod partition;
 pub mod sample;
 #[cfg(feature = "scripts")]
@@ -37,6 +38,7 @@ pub mod virtual_faces;
 pub use design::{DESIGN_FORMAT, Design, FeatureError, MAX_DESIGN_BYTES, design_file_limit, is_exchange_file, open_design, open_geometry};
 pub use edges::{EDGE_TOLERANCE, Edge, Vertex};
 pub use features::{BodyFeatures, Curve, FeatureNode, ProfileGeometry, SketchGeometry};
+pub use fieldcraft_model::PartInstance;
 pub use partition::{Cut, CutReport};
 pub use virtual_faces::Merge;
 pub mod tagged_mesh;
@@ -61,6 +63,17 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+// BluePrint port (SolidCraft v0.62): the in-tree kernel no longer converts tessellation errors
+// itself; map them as its own `tess_error` does.
+fn tess_error(e: solidcore_tess::TessError) -> KernelError {
+    match e {
+        solidcore_tess::TessError::Invalid(m) => KernelError::Invalid(m),
+        solidcore_tess::TessError::Failed(m) => KernelError::Failed(m),
+        solidcore_tess::TessError::Internal(m) => KernelError::Internal(m),
+        e @ solidcore_tess::TessError::TooManyVertices { .. } => KernelError::TooLarge(e.to_string()),
+    }
+}
 
 impl From<KernelError> for Error {
     fn from(e: KernelError) -> Self {
@@ -343,7 +356,7 @@ impl Shape {
         let record = self.body.record();
         let spec = solidcore_tess::MeshSpec { chord: tolerance, size: None, min_angle: TESS_MIN_ANGLE };
         let size = self.body.size();
-        let (plan, stats) = guard("tessellate", || solidcore_tess::mesh(record, &spec, size, None).map_err(KernelError::from))?;
+        let (plan, stats) = guard("tessellate", || solidcore_tess::mesh(record, &spec, size, None).map_err(tess_error))?;
         let name = |face: usize| {
             let v = if self.face_map.is_empty() { Some(face) } else { self.face_map.get(face).map(|&v| v as usize) };
             v.and_then(|v| self.faces.get(v)).map_or_else(|| format!("#{face}"), |f| format!("`{}`", f.name))
@@ -373,7 +386,7 @@ impl Shape {
                 name(f.face),
             )));
         }
-        let (m, refused) = guard("tessellate", || plan.welded().map_err(KernelError::from))?;
+        let (m, refused) = guard("tessellate", || plan.welded().map_err(tess_error))?;
         if let Some(f) = refused.first() {
             return Err(Error::Failed(format!(
                 "SolidCraft could not triangulate {} of the faces of body `{}` (face {} first: {})",
@@ -418,7 +431,7 @@ impl Shape {
             return Ok((self.tessellate(tolerance.chord)?, Vec::new()));
         }
         let record = self.body.record();
-        let (plan, _) = guard("tessellate", || solidcore_tess::plan(record, &tolerance, size).map_err(KernelError::from))?;
+        let (plan, _) = guard("tessellate", || solidcore_tess::plan(record, &tolerance, size).map_err(tess_error))?;
         // A face the planner or the evaluator refuses is left out of the picture: the rest of the
         // body is still drawn, as SolidCraft draws it.
         let (m, _) = plan.evaluate();

@@ -232,6 +232,7 @@ fn clean_contour_verifies_silent() {
             blend_turns: false, blend_radius: None,
             links: camcraft_app::links::Links::PLANAR,
             picks: Default::default(),
+            stock_footprint: None,
         },
     )
     .unwrap();

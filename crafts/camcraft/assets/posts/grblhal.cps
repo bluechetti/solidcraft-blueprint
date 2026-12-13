@@ -1,4 +1,4 @@
-// grblHAL 3-axis milling post (#710). Provenance: the G-code set grblHAL
+// grblHAL milling post (#710, #714). Provenance: the G-code set grblHAL
 // documents as supported in its public core README ("Supported G-Codes",
 // github.com/grblHAL/core - behavior only; no grblHAL source read, it is
 // GPL) and the public LinuxCNC G-code reference (linuxcnc.org/docs, the
@@ -18,6 +18,7 @@ extension = "nc";
 setCodePage = "utf-8";
 capabilities = 1; // reference contract: integer feature mask (bit 1 = milling)
 axisInversion = true; // verified on the engine's mirrored stream for a flipped WCS X/Y and an inverted machine X/Y (#2475): trace equivalence test + golden
+uprightReturn = true; // #714: every section on the A table starts with a machine-Z retract and an absolute index
 workOffsetIndex = true; // reads the 1-based WorkOffset number (#1385)
 workOffsetMax = 6;      // G54..G59, per the public control documentation cited above
 coolantModes = true; // reads PARAM Coolant (#112/#150)
@@ -159,7 +160,11 @@ function writeHeaderExtras() {
     }
   }
 }
-function xyz(p) { return [wo("X", p.X, orgX), wo("Y", p.Y, orgY), wo("Z", p.Z, orgZ)]; }
+function xyz(p) {
+  if (!sectionA) return [wo("X", p.X, orgX), wo("Y", p.Y, orgY), wo("Z", p.Z, orgZ)];
+  var q = indexedTip(p.X, p.Y, p.Z);
+  return [w("X", q[0]), w("Y", q[1]), w("Z", q[2])];
+}
 function wo(letter, v, o) { return has(v) ? letter + fu(v - o) : ""; }  // axis word, origin-relative
 function arcWord(k, v) { return wo(k, v, k === "X" ? orgX : (k === "Y" ? orgY : orgZ)); }  // #3442: a position word as written, for arcFate
 function msg(s) {  // counted warning where the host offers message()
@@ -190,10 +195,81 @@ function spindleStopped(what) {  // true: refused, nothing is posted
 }
 var tapRefused = false;   // the tapping refusal, once per program
 var tiltRefused = false;  // one named refusal per program, not per line
-function tiltOk(p) {  // this post is 3-axis: a tilted record is refused
-  if (!has(p.A)) return true;
-  if (!tiltRefused) { tiltRefused = true; msg("tilted move - grblHAL post has no RTCP output"); }
+var indexMachine = false;
+var sectionA = null;  // degrees commanded in the current section
+var statedStart = {}; // the engine also supplies StartXYZ from its modal position
+var sectionMode = "";
+var wcsYaw = 0;
+var indexFailed = false;
+function indexRefuse(s) {
+  if (!indexFailed) msg(coolantWho() + s);
+  indexFailed = true;
   return false;
+}
+function angleWord(a) { return trim(a.toFixed(3)); }
+// The stream's axis is Rz(C) Ry(B) Rx(A) Z. A single X table can stand
+// (0,-sin(a),cos(a)) upright, including the canonical A0 B180 underside.
+function indexAngle(p) {
+  var rad = Math.PI / 180, a = (p.A || 0) * rad, b = (p.B || 0) * rad;
+  if (!p.B && !p.C) return p.A || 0; // preserve the direction of an explicit A-180
+  if ((p.C || 0) !== 0 || Math.abs(Math.cos(a) * Math.sin(b)) > 1e-9) return null;
+  var t = Math.atan2(Math.sin(a), Math.cos(a) * Math.cos(b)) / rad;
+  return t <= -180 + 1e-9 ? 180 : t;
+}
+function indexedTip(x, y, z) {
+  var a = sectionA * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+  y -= orgY; z -= orgZ;
+  return [x - orgX, c * y + s * z, -s * y + c * z];
+}
+function indexFor(p, kind) {
+  var pose = has(p.A) || has(p.B) || has(p.C);
+  if (!indexMachine) {
+    if (!pose) return true;
+    if (!tiltRefused) { tiltRefused = true; msg("tilted move - grblHAL post has no RTCP output"); }
+    return false;
+  }
+  if (indexFailed) return false;
+  if (sectionMode === "simultaneous 5-axis") return indexRefuse("simultaneous rotary motion - grblHAL wrapping has no verified coordinate and feed contract");
+  if (sectionMode === "3+2 indexed" && sectionA === null && !pose) {
+    return indexRefuse("indexed move without a starting angle - grblHAL needs the section's A pose");
+  }
+  if (Math.abs(p.A || 0) > 180 || Math.abs(p.B || 0) > 180 || Math.abs(p.C || 0) > 180) {
+    return indexRefuse("wrapped absolute rotary angle A" + (p.A || 0) + " B" + (p.B || 0) + " C" + (p.C || 0) + " - grblHAL indexing accepts only -180 to 180 degrees");
+  }
+  var a = pose ? indexAngle(p) : (sectionA || 0);
+  if (a === null) return indexRefuse("tilt A" + (p.A || 0) + " B" + (p.B || 0) + " C" + (p.C || 0) + " - the A table about X cannot reach this tilt");
+  a = Number(angleWord(a)); // use the same millidegrees for travel, the index and its frame
+  if (sectionMode === "3-axis" && a !== 0) return indexRefuse("tilted move in a 3-axis section - the stated modes disagree");
+  if (sectionA !== null && a !== sectionA) return indexRefuse("simultaneous rotary motion - A changes inside the section; grblHAL wrapping has no verified coordinate and feed contract");
+  if (a && kind) return indexRefuse("indexed " + kind + " - grblHAL indexes straight milling moves only");
+  if (a && !(has(p.X) && has(p.Y) && has(p.Z))) return indexRefuse("indexed move without X Y Z - the grblHAL post needs the whole tool tip");
+  if (sectionA !== null) return true;
+  if (wcsFlip || wcsYaw || (machine.invertedAxes && machine.invertedAxes.length)) {
+    return indexRefuse("grblHAL A indexing requires unflipped, unrotated work axes and uninverted machine axes");
+  }
+  var r = machine.rotaries.length === 1 ? machine.rotaries[0] : null;
+  var d = r && r.direction;
+  if (!r || r.name !== "A" || r.turnsPart !== true || !d || !(d[0] > 0) || d[1] !== 0 || d[2] !== 0 ||
+      r.signConvention !== "tool_rh" || r.parent || r.pivot || r.offset || r.zeroOffset || r.rollover !== false || machine.rtcp) {
+    return indexRefuse("grblHAL 4-axis requires a single work-turning A about +X, tool_rh, zero angular offset, no trunnion offsets, no rollover and no RTCP");
+  }
+  var travel = r.travel;
+  if (!travel || !has(travel[0]) || !has(travel[1]) || a < travel[0] || a > travel[1]) {
+    return indexRefuse("A" + angleWord(a) + " is outside the stated grblHAL A travel or the travel is missing");
+  }
+  var step = r.resolution;
+  if (!(has(step) && step > 0)) return indexRefuse("grblHAL indexing requires a stated positive A resolution in degrees");
+  var steps = Math.round(a / step);
+  if (!Number.isSafeInteger(steps) || Math.abs(steps * step - a) > 1e-9) {
+    return indexRefuse("A" + angleWord(a) + " cannot be indexed at the stated A resolution of " + step + " degrees");
+  }
+  var z = machineSafeZ();
+  if (z === null) return indexRefuse("grblHAL A indexing requires a homed machine Z safe_retract");
+  block(["G53", "G0", "Z" + fu(z)]);
+  block(["G0", "A" + angleWord(a)]);
+  sectionA = a;
+  xyUnknown = true;
+  return true;
 }
 
 // ------------------------------------------------------------ coolant
@@ -272,14 +348,26 @@ function centerWords(p) {
 // the operator reading the program - never a word the control moves on.
 // User text is cleaned for this dialect: a parenthesis would end the
 // comment early (grbl-family comments do not nest), % is the tape's end
-// mark and ; opens a line comment, so all three become spaces; printable
-// ASCII only, capped at 40 characters (grbl-family controls read a
-// bounded line buffer).
+// mark, ; opens a line comment, and ! (feed hold) and ~ (cycle start) are
+// real-time commands that Grbl takes out of the stream anywhere, a comment
+// included (#5421: Grbl v1.1 wiki, "Commands"), so all become spaces;
+// printable ASCII only, capped at 40 characters (a bounded line buffer).
 var setupName = "", setupSaid = "", opName = "", opKind = "";
-var toolName = "", toolKind = "", toolDia = 0, toolCr = 0;
+var toolName = "", toolKind = "", toolDia = 0, toolCr = 0, toolTip = "", toolTipDia = 0, toolForm = "";
+// Grbl takes `?` (status report), `!` (feed hold), `~` (cycle start) and
+// each byte from 0x80 up (the extended real-time commands) out of the
+// serial stream at any position, also inside a comment (Grbl v1.1 wiki,
+// "Grbl v1.1 Commands", section "Real-time commands",
+// https://github.com/gnea/grbl/wiki/Grbl-v1.1-Commands). So text that a
+// comment writes loses `?`, `!` and `~` (each becomes a space), and each
+// character outside printable ASCII becomes `_`, never `?` (#5444).
+function rtFree(s) {
+  return String(s === null || s === undefined ? "" : s)
+    .replace(/[?!~\s]/g, " ").replace(/[^\x20-\x7E]/g, "_");
+}
 function clean(s) {
   var t = String(s === null || s === undefined ? "" : s);
-  t = t.replace(/[()%;]/g, " ").replace(/[^\x20-\x7E]/g, "?").replace(/\s+/g, " ").trim();
+  t = rtFree(t).replace(/[()%;]/g, " ").replace(/\s+/g, " ").trim();
   return t.length > 40 ? t.substring(0, 40).trim() : t;
 }
 function joinDash(parts) {  // the non-empty parts, " - " between
@@ -293,9 +381,9 @@ function joinDash(parts) {  // the non-empty parts, " - " between
 // "Messages"). A comment whose text would open with one is led by "- ",
 // so user text stays inert.
 var ACTIVE = /^\s*(MSG|DEBUG|PRINT|LOG|LOGOPEN|LOGAPPEND|LOGCLOSE|PROBEOPEN|PROBECLOSE|ABORT|AXIS|PY|PYRUN)\b/i;
-function note(s) { block(["(" + (ACTIVE.test(s) ? "- " + s : s) + ")"]); }
+function note(s) { s = rtFree(s); block(["(" + (ACTIVE.test(s) ? "- " + s : s) + ")"]); }
 // Program notes use this dialect without truncating the stated bound.
-function onComment(s) { note(commentText(s)); }
+function onComment(s) { note(commentText(rtFree(s))); }
 function commentParam(name, value) {
   if (name === "SetupName") setupName = clean(value);
   else if (name === "OperationName") opName = clean(value);
@@ -303,6 +391,9 @@ function commentParam(name, value) {
   else if (name === "ToolKind") { toolKind = clean(value).toUpperCase(); kindProbe = toolKind === "TOUCH PROBE"; }
   else if (name === "ToolDiameter" && has(value)) toolDia = Number(value);
   else if (name === "ToolCornerRadius" && has(value)) toolCr = Number(value);
+  else if (name === "ToolTipForm") toolTip = clean(value).toUpperCase();
+  else if (name === "ToolTipDiameter" && has(value)) toolTipDia = Number(value);
+  else if (name === "ToolFormPreset") toolForm = clean(value).toUpperCase();
 }
 function opNotes() {  // at the section's preamble: the setup once, the op each time
   if (setupName && setupName !== setupSaid) { note("SETUP: " + setupName); setupSaid = setupName; }
@@ -313,9 +404,11 @@ function toolNote() {  // just before the tool change it describes
   var desc = [];
   if (toolKind) desc.push(toolKind);
   if (toolDia > 0) desc.push("D" + fu(toolDia));
+  if (toolTip) desc.push(toolTip + " TIP" + (toolTipDia > 0 ? " D" + fu(toolTipDia) : ""));
   if (toolCr > 0) desc.push("R" + fu(toolCr));
+  if (toolForm) desc.push("FORM " + toolForm);
   note(joinDash(["T" + ni(tNo) + (toolName ? " " + toolName : ""), desc.join(" ")]));
-  toolKind = ""; toolCr = 0;
+  toolKind = ""; toolCr = 0; toolTip = ""; toolTipDia = 0; toolForm = "";
 }
 
 // -------------------------------------------------------------- header
@@ -332,11 +425,17 @@ function toolNote() {  // just before the tool change it describes
 // post cannot know a length to restate - so it never touches the offset.
 function onOpen() {
   inch = typeof postOptions !== "undefined" && postOptions && postOptions.Units === "inch"; // #902: the document's unit, never the machine file's
-  var nm = (typeof machine !== "undefined" && machine.name) || "CAMCRAFT";
+  indexMachine = typeof machine !== "undefined" && machine.model === "grblHAL 4-axis";
+  var nm = (typeof machine !== "undefined" && machine.name) || (indexMachine ? machine.model : "CAMCRAFT");
   note(clean(nm) || "CAMCRAFT");
+  if (indexMachine) {
+    note("START HOMED AT UPRIGHT A0 - A MUST INDEX AND HOLD AUTOMATICALLY");
+    note("EFFECTIVE WORK ZERO: A0 UPRIGHT, Y0 Z0 ON THE A CENTERLINE");
+  }
   invertedNotes();
   writeHeaderExtras();
   block([inch ? "G20" : "G21", "G17", "G90", "G91.1", "G94", "G40", "G80", optBool("clearG92", false) ? "G92.1" : ""]);  // #4292
+  if (indexMachine) block(["G61"]); // finish the retract, index and XY traverse at their endpoints
 }
 // The machine's inverted linear axes (#375): the engine has mirrored the
 // stream into the controller's frame, and the header says so, one note
@@ -400,6 +499,11 @@ function workOffsetName(n) { return "G" + (53 + n); }
 
 function onParameter(name, value) {
   commentParam(name, value);
+  if (name === "StartX" || name === "StartY" || name === "StartZ") {
+    statedStart[name] = typeof value === "number" && isFinite(value);
+  }
+  if (name === "SectionMode") sectionMode = String(value);
+  if (name === "WcsYaw") wcsYaw = Number(value);
   if (name === "OperationName") { coolantOp = String(value || ""); spinRev = false; }
   if (name === "MillSpindle") { spinRev = String(value || "") === "reverse"; return; }  // #4292
   if (name === "Coolant") { coolantAsk = String(value || "flood"); return; }
@@ -463,8 +567,14 @@ function startPreamble() {
   if (wcsFlip) note("WCS " + wcsFlip.split("").join(" AND ") + " FLIPPED - PROGRAM MIRRORED");
   block(["G17", "G90", wcsWord, "G40", "G80"]);
   planeG = 17;              // the preamble states the plane
+  // A touch probe states 0 rpm: no spindle start and no cutting fluid.
+  var touchProbe = spindleWait && !(sRpm > 0);
+  // #574 / #6552: a probe states its spindle stopped before its first
+  // move: right after T M6, or before the lift when the tool stays.
+  var stopped = false;
   if (toolWait) {
     toolNote();
+    if (touchProbe && loadedTool === tNo) { block(["M5"]); stopped = true; }
     retract();
     // #3445: a tool this program loaded, with no stop since, is still in
     // the spindle: no M6 (a pause and maybe a probe run on grblHAL).
@@ -477,8 +587,7 @@ function startPreamble() {
     xyUnknown = true;        // a manual change may have jogged X and Y
     toolWait = false;
   }
-  // A touch probe states 0 rpm: no spindle start and no cutting fluid.
-  var touchProbe = spindleWait && !(sRpm > 0);
+  if (touchProbe && !stopped) block(["M5"]);
   if (spindleWait && sRpm > 0) { block(["S" + ni(sRpm), spinRev ? "M4" : "M3"]); spindleOn = true; }
   probeSection = touchProbe && kindProbe;
   spindleWait = false;
@@ -514,6 +623,10 @@ function afterOp() {
 
 function endPreamble() {
   if (!sectionOpen) return;
+  sectionA = null;
+  statedStart = {};
+  sectionMode = "";
+  wcsYaw = 0;
   restorePlane();            // the plane never leaks past its section
   sectionOpen = false;
   smoothOff();
@@ -566,6 +679,13 @@ function traverseZ(z) {
 function xyFirst(x, y, z) {
   if (!xyUnknown || !has(x) || !has(y)) return true;
   traversedAt = null;
+  if (sectionA !== null) {
+    // Stay at the machine Z established by indexFor for the traverse.
+    var q = indexedTip(x, y, z);
+    block(["G0", w("X", q[0]), w("Y", q[1])]);
+    xyUnknown = false;
+    return true;
+  }
   var tz = traverseZ(z);
   if (tz === null) {
     if (!traverseRefused) {
@@ -588,6 +708,17 @@ function xyFirst(x, y, z) {
 // the feed runs only the stretch it planned.
 function startXY(p) {  // false: refused (#1682), the caller writes nothing
   if (!xyUnknown) return true;
+  if (sectionA !== null) {
+    if (!(statedStart.StartX && statedStart.StartY && statedStart.StartZ)) {
+      return indexRefuse("first indexed feed requires the section's stated StartX, StartY and StartZ");
+    }
+    if (!(p.FeedRate > 0)) return indexRefuse("first indexed feed without a positive feed rate");
+    if (!xyFirst(p.StartX, p.StartY, p.StartZ)) return false;
+    var start = indexedTip(p.StartX, p.StartY, p.StartZ);
+    // Feed down to the stream's start. A first cut may start at depth.
+    block(["G1", w("Z", start[2]), fw(p.FeedRate)]);
+    return true;
+  }
   var ok = (has(p.StartX) && has(p.StartY)) ? xyFirst(p.StartX, p.StartY, p.StartZ) : xyFirst(p.X, p.Y, p.Z);
   if (!ok) return false;
   // #1616: not when the stated traverse height already is it.
@@ -610,7 +741,7 @@ function endCycle() {
 function onRapid() {
   startPreamble();
   seeZ(properties.Z);
-  if (!tiltOk(properties)) return;
+  if (!indexFor(properties, "")) return;
   if (inCycle && onHole(properties)) return;
   endCycle();
   if (!xyFirst(properties.X, properties.Y, properties.Z)) return;  // #1682: refused - the move is not written
@@ -619,7 +750,7 @@ function onRapid() {
 function onLinear() {
   startPreamble();
   seeZ(properties.Z); seeZ(properties.StartZ);
-  if (!tiltOk(properties)) return;
+  if (!indexFor(properties, "")) return;
   if (inCycle) {
     if (!onHole(properties)) msg("a cutting move leaves its hole inside a canned-cycle group");
     return;
@@ -630,10 +761,10 @@ function onLinear() {
 }
 function onCircular() {
   startPreamble();
+  if (!indexFor(properties, "arc")) return;
   // #3442: an arc whose written ends coincide is no arc block (arcFate, PRELUDE).
   var fate = arcFate(arcWord, arcIncOf(fu));  // #3474: I J K are increments from the start
   if (fate !== "arc") { if (fate === "linear") onLinear(); return; }
-  if (!tiltOk(properties)) return;
   if (inCycle) { msg("an arc cannot be part of a canned-cycle hole chain"); return; }
   if (spindleStopped("arc move " + (properties.CircularDirection === "CW" ? "G2" : "G3"))) return;
   var p = properties;
@@ -756,6 +887,7 @@ function cycleSeat(p) {
 }
 function onCycle() {
   startPreamble();
+  if (!indexFor(properties, "canned cycle")) return;
   restorePlane();            // a cycle drills along G17's Z
   var p = properties;
   seeZ(p.R);

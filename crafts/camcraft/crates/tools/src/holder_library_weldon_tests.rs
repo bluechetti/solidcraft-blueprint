@@ -11,7 +11,7 @@ fn weldon_rows() -> Vec<(String, Vec<f64>)> {
         .into_iter()
         .filter_map(|r| match &r {
             PickerRow::Weldon { bores, .. } => Some((r.name(), bores.clone())),
-            PickerRow::Entry(_) | PickerRow::Shrink { .. } => None,
+            PickerRow::Entry(_) | PickerRow::Shrink { .. } | PickerRow::Hydraulic { .. } => None,
         })
         .collect()
 }

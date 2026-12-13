@@ -31,6 +31,7 @@ fn ruled(rules: PathRules) -> Toolpath {
         rules,
         tabs: None,
         leads: Default::default(),
+        finish: Default::default(),
     };
     plasma_profile(&loops, &[], &part, &p).unwrap()
 }

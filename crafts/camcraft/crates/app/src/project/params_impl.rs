@@ -70,13 +70,15 @@ fn legacy_picks(picks: &PathPicksDto, links: Option<&LinksDto>) -> crate::path_p
 }
 
 impl ParamsDto {
-    pub(super) fn from_params(p: &OpParams) -> Self {
+    pub(crate) fn from_params(p: &OpParams) -> Self {
         match p {
             OpParams::Probe { .. } => ParamsDto::Probe(ProbeDto::from_params(p)),
             OpParams::PlasmaProfile(op) => ParamsDto::PlasmaProfile(PlasmaDto::from_op(op)),
             OpParams::WaterjetProfile(op) => ParamsDto::WaterjetProfile(WaterjetDto::from_op(op)),
             OpParams::LaserProfile(op) => ParamsDto::LaserProfile(LaserDto::from_op(op)),
             OpParams::CenterPunch(op) => ParamsDto::CenterPunch(CenterPunchDto::from_op(op)),
+            // #6462: the guided passes' keys (`rotary_guided_dto`).
+            OpParams::RotaryGuided { .. } => ParamsDto::RotaryGuided(RotaryGuidedDto::from_op(p)),
             OpParams::WireContour(op) => ParamsDto::WireContour(WireContourDto::from_op(op)),
             OpParams::SinkerBurn(op) => ParamsDto::SinkerBurn(SinkerDto::from_op(op)),
             OpParams::SinkerSideBurn(op) => ParamsDto::SinkerSideBurn(SinkerSideDto::from_op(op)),
@@ -131,6 +133,7 @@ impl ParamsDto {
             }
             OpParams::TrochoidalSlot { .. } => ParamsDto::TrochoidalSlot(TrochoidDto::from_params(p)),
             OpParams::Face {
+                floor_stock,
                 stepover,
                 clearance_z,
                 cut_z,
@@ -144,6 +147,7 @@ impl ParamsDto {
                 tilt,
                 picks,
             } => ParamsDto::Face {
+                floor_stock: *floor_stock,
                 stepover: *stepover,
                 clearance_z: (*clearance_z).into(),
                 cut_z: (*cut_z).into(),
@@ -158,6 +162,7 @@ impl ParamsDto {
                 picks: PathPicksDto::from_picks(picks),
             },
             OpParams::Contour {
+                floor_stock,
                 stock_to_leave,
                 clearance_z,
                 retract_z,
@@ -183,6 +188,7 @@ impl ParamsDto {
                 finish_feed,
                 picks,
             } => ParamsDto::Contour {
+                floor_stock: *floor_stock,
                 stock_to_leave: *stock_to_leave,
                 clearance_z: (*clearance_z).into(),
                 retract_z: (*retract_z).into(),
@@ -221,20 +227,13 @@ impl ParamsDto {
                 ramp_angle: contour_links_dto(links).1,
                 links: contour_links_dto(links).2,
                 tilt: (*tilt).map(Into::into),
-                chain_overrides: chain_overrides
-                    .iter()
-                    .map(|o| ChainOverrideDto {
-                        entity: o.entity.clone(),
-                        chain: ChainIdDto(o.chain),
-                        side: o.side.map(chain_side_dto),
-                        reverse: o.reverse,
-                    })
-                    .collect(),
+                chain_overrides: chain_overrides.iter().map(ChainOverrideDto::from_op).collect(),
                 finish: finish.map(Into::into),
                 finish_feed: *finish_feed,
                 picks: PathPicksDto::from_picks(picks),
             },
             OpParams::Pocket {
+                floor_stock,
                 links,
                 stepover,
                 stock_to_leave,
@@ -258,6 +257,7 @@ impl ParamsDto {
                 pass_start,
                 picks,
             } => ParamsDto::Pocket {
+                floor_stock: *floor_stock,
                 links: links_to_dto(links, &p.default_links()),
                 stepover: *stepover,
                 stock_to_leave: *stock_to_leave,
@@ -480,6 +480,7 @@ impl ParamsDto {
                 max_tilt_deg,
                 stated_axis,
                 link_style,
+                lateral_shift,
             } => ParamsDto::RotaryFlow {
                 tolerance: *tolerance,
                 stepover: *stepover,
@@ -493,6 +494,8 @@ impl ParamsDto {
                 max_tilt_deg: *max_tilt_deg,
                 stated_axis: *stated_axis,
                 link_style: (*link_style).into(),
+                // #6037: 0 stays off the file (every older file's read).
+                lateral_shift: (*lateral_shift != 0.0).then_some(*lateral_shift),
             },
             OpParams::Chamfer2D {
                 width,
@@ -655,6 +658,7 @@ impl ParamsDto {
                 fill_openings,
                 gap_link,
                 waterlines,
+                stepdown,
                 pass_start,
                 picks,
             } => ParamsDto::Finish3D {
@@ -679,6 +683,7 @@ impl ParamsDto {
                 fill_openings: *fill_openings,
                 gap_link: (*gap_link).into(),
                 waterlines: *waterlines,
+                stepdown: *stepdown,
                 pass_start: (*pass_start).into(),
                 picks: PathPicksDto::from_picks(picks),
             },
@@ -1626,6 +1631,7 @@ impl ParamsDto {
             ParamsDto::PlasmaProfile(d) => d.to_params(),
             ParamsDto::WaterjetProfile(d) => d.to_params(),
             ParamsDto::LaserProfile(d) => d.to_params(),
+            ParamsDto::RotaryGuided(d) => d.to_params(),
             ParamsDto::CenterPunch(d) => d.to_params(),
             ParamsDto::WireContour(d) => d.to_params(),
             ParamsDto::SinkerBurn(d) => d.to_params(),
@@ -1637,6 +1643,7 @@ impl ParamsDto {
             // single-level face, byte-exact; present ones land on the
             // domain as staged facing.
             ParamsDto::Face {
+                floor_stock,
                 stepover,
                 clearance_z,
                 cut_z,
@@ -1650,6 +1657,7 @@ impl ParamsDto {
                 tilt,
                 picks,
             } => OpParams::Face {
+                floor_stock: *floor_stock,
                 stepover: *stepover,
                 clearance_z: (*clearance_z).into(),
                 cut_z: (*cut_z).into(),
@@ -1664,6 +1672,7 @@ impl ParamsDto {
                 picks: picks.to_picks(),
             },
             ParamsDto::Contour {
+                floor_stock,
                 stock_to_leave,
                 clearance_z,
                 retract_z,
@@ -1691,6 +1700,7 @@ impl ParamsDto {
                 finish_feed,
                 picks,
             } => OpParams::Contour {
+                floor_stock: *floor_stock,
                 stock_to_leave: *stock_to_leave,
                 clearance_z: (*clearance_z).into(),
                 retract_z: (*retract_z).into(),
@@ -1731,20 +1741,13 @@ impl ParamsDto {
                 // over them.
                 links: contour_links(*level_link, *ramp_angle, links.as_ref()),
                 tilt: (*tilt).map(Into::into),
-                chain_overrides: chain_overrides
-                    .iter()
-                    .map(|o| crate::operation::ChainOverride {
-                        entity: o.entity.clone(),
-                        chain: o.chain.0,
-                        side: o.side.map(chain_side_of),
-                        reverse: o.reverse,
-                    })
-                    .collect(),
+                chain_overrides: chain_overrides.iter().map(ChainOverrideDto::to_op).collect(),
                 finish: finish.map(Into::into),
                 finish_feed: *finish_feed,
                 picks: legacy_picks(picks, links.as_ref()),
             },
             ParamsDto::Pocket {
+                floor_stock,
                 links,
                 stepover,
                 stock_to_leave,
@@ -1769,6 +1772,7 @@ impl ParamsDto {
                 pass_start,
                 picks,
             } => OpParams::Pocket {
+                floor_stock: *floor_stock,
                 links: links_from_dto(links.as_ref(), crate::links::Links::PLANAR),
                 stepover: *stepover,
                 stock_to_leave: *stock_to_leave,
@@ -1992,6 +1996,7 @@ impl ParamsDto {
                 max_tilt_deg,
                 stated_axis,
                 link_style,
+                lateral_shift,
             } => OpParams::RotaryFlow {
                 tolerance: *tolerance,
                 stepover: *stepover,
@@ -2005,6 +2010,7 @@ impl ParamsDto {
                 max_tilt_deg: *max_tilt_deg,
                 stated_axis: *stated_axis,
                 link_style: (*link_style).into(),
+                lateral_shift: lateral_shift.unwrap_or(0.0),
             },
             ParamsDto::Chamfer2D {
                 width,
@@ -2167,6 +2173,7 @@ impl ParamsDto {
                 fill_openings,
                 gap_link,
                 waterlines,
+                stepdown,
                 pass_start,
                 picks,
             } => OpParams::Finish3D {
@@ -2191,6 +2198,7 @@ impl ParamsDto {
                 fill_openings: *fill_openings,
                 gap_link: (*gap_link).into(),
                 waterlines: *waterlines,
+                stepdown: *stepdown,
                 pass_start: (*pass_start).into(),
                 picks: picks.to_picks(),
             },
@@ -3132,41 +3140,6 @@ pub(super) fn settle_drill_break_through(entities: &mut [EntityDto]) {
 }
 
 #[cfg(test)]
-mod face_holes_law {
-    use super::*;
-
-    use crate::machining2d::FaceHoles;
-    use crate::operation::Height;
-
-    fn face(holes: FaceHoles) -> OpParams {
-        OpParams::Face {
-            holes,
-            blend_turns: false, blend_radius: None,
-            tilt: None,
-            stepover: 3.0,
-            clearance_z: Height::fixed(25.0),
-            cut_z: Height::fixed(4.5),
-            top_z: None,
-            stepdown: None,
-            feed: 1200.0,
-            plunge_feed: 300.0,
-            climb: true,
-            picks: Default::default(),
-        }
-    }
-
-    /// M13.11: the hole law rides the file only away from its default,
-    /// so every earlier save stays byte-identical and reads as `lift`.
-    #[test]
-    fn the_file_carries_the_hole_law_only_away_from_its_default() {
-        let s = serde_json::to_string(&ParamsDto::from_params(&face(FaceHoles::Lift))).expect("json");
-        assert!(!s.contains("holes"), "{s}");
-        let back: ParamsDto = serde_json::from_str(&s).expect("read");
-        assert!(matches!(back.to_params(), OpParams::Face { holes: FaceHoles::Lift, .. }));
-        let s = serde_json::to_string(&ParamsDto::from_params(&face(FaceHoles::CutAir))).expect("json");
-        assert!(s.contains("\"holes\":\"cut_air\""), "{s}");
-        let back: ParamsDto = serde_json::from_str(&s).expect("read");
-        assert!(matches!(back.to_params(), OpParams::Face { holes: FaceHoles::CutAir, .. }));
-    }
-}
+#[path = "params_impl_face_holes_tests.rs"]
+mod face_holes_law;
 

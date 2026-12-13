@@ -35,10 +35,26 @@ pub(crate) fn navigation(
     last: bool,
     blocked: Option<&str>,
 ) -> Option<Direction> {
-    let t = super::super::theme::current();
     if let Some(why) = blocked {
-        ui.add(Label::new(RichText::new(why).color(t.text_dim)).wrap());
+        hint(ui, why);
     }
+    navigation_bar(ui, first, last, blocked)
+}
+
+/// The neutral "not yet" reason above the buttons.
+pub(crate) fn hint(ui: &mut Ui, why: &str) {
+    let t = super::super::theme::current();
+    ui.add(Label::new(RichText::new(why).color(t.text_dim)).wrap());
+}
+
+/// The action bar alone, for a guide that reserves its own hint area (#5393).
+pub(crate) fn navigation_bar(
+    ui: &mut Ui,
+    first: bool,
+    last: bool,
+    blocked: Option<&str>,
+) -> Option<Direction> {
+    let t = super::super::theme::current();
     let forward = if last { "Finish" } else { "Next" };
     let actions = [
         super::Action {
