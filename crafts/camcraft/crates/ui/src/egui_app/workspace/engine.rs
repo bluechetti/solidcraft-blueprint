@@ -135,7 +135,10 @@ impl PanelController for Pane {
         Ok(())
     }
     fn presentation(&self) -> PanelPresentation {
-        PanelPresentation { title: self.title.to_owned(), icon: "list".into(), status: None, attention: false, actions: Vec::new(), menu_heading: None }
+        // BluePrint: hosted, the Browser's View rows sit in its card's menu (`host_browser`).
+        let actions = if self.title == Tab::Browser.title() { super::host_browser::rows() } else { Vec::new() };
+        let menu_heading = (!actions.is_empty()).then(|| "View".to_owned());
+        PanelPresentation { title: self.title.to_owned(), icon: "list".into(), status: None, attention: false, actions, menu_heading }
     }
     fn prepare_lifecycle(&self, _event: &LifecycleEvent) -> PanelResult<()> {
         Ok(())
@@ -144,7 +147,8 @@ impl PanelController for Pane {
     fn render(&mut self, _slot: ContentSlot, _ui: &mut egui::Ui, _context: &PanelContext, _services: &mut ContentServices<'_>) -> PanelResult<()> {
         Ok(())
     }
-    fn action(&mut self, _owner: &ContentOwner, _action: &ControlId, _services: &mut ContentServices<'_>) -> PanelResult<()> {
+    fn action(&mut self, _owner: &ContentOwner, action: &ControlId, _services: &mut ContentServices<'_>) -> PanelResult<()> {
+        super::host_browser::picked(action);
         Ok(())
     }
 }

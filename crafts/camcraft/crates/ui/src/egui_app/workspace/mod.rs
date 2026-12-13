@@ -20,6 +20,7 @@ mod engine;
 pub(crate) use engine::{bind_weights, weights_bound};
 mod fold;
 mod fold_header;
+pub(crate) mod host_browser;
 pub(crate) mod fold_state;
 mod issues_fold;
 pub(crate) mod issues_tip;
@@ -248,6 +249,7 @@ impl Workspace {
     /// its checkmarks are current) and after (so a click lands before the
     /// cards lay out this same frame).
     pub(crate) fn settle(&mut self, state: &mut State) {
+        host_browser::frame(state);
         if let Some(req) = state.layout_request.take() {
             self.apply(req);
         }

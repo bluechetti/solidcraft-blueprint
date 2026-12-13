@@ -33,35 +33,37 @@ pub fn browser(ui: &mut Ui, state: &mut State, pal: &Tokens, icons: Option<&Icon
     // One compact chrome row: the view
     // switches behind a door, and the two whole-tree gestures beside
     // it. The tree starts right under it instead of under five rows
-    // of checkboxes.
-    egui::Frame::NONE
-        .fill(pal.strip_fill())
-        .inner_margin(egui::Margin::symmetric(
-            clamp::range(pal.tree_pad_x, clamp::SPACING).round() as i8,
-            clamp::range(pal.tree_pad_y, clamp::SPACING).round() as i8,
-        ))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let _ = egui::containers::menu::MenuButton::new("View")
-                    .ui(ui, |ui| view_menu(ui, state));
-                ui.separator();
-                if ui
-                    .button("Expand all")
-                    .on_hover_text("Open the Setup, Models and Tools sections")
-                    .clicked()
-                {
-                    state.set_browser_open(true);
-                }
-                if ui
-                    .button("Collapse all")
-                    .on_hover_text("Close the Setup, Models and Tools sections")
-                    .clicked()
-                {
-                    state.set_browser_open(false);
-                }
+    // of checkboxes. BluePrint: hosted, these are the card's own menu rows.
+    if !super::workspace::host_browser::in_card() {
+        egui::Frame::NONE
+            .fill(pal.strip_fill())
+            .inner_margin(egui::Margin::symmetric(
+                clamp::range(pal.tree_pad_x, clamp::SPACING).round() as i8,
+                clamp::range(pal.tree_pad_y, clamp::SPACING).round() as i8,
+            ))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let _ = egui::containers::menu::MenuButton::new("View")
+                        .ui(ui, |ui| view_menu(ui, state));
+                    ui.separator();
+                    if ui
+                        .button("Expand all")
+                        .on_hover_text("Open the Setup, Models and Tools sections")
+                        .clicked()
+                    {
+                        state.set_browser_open(true);
+                    }
+                    if ui
+                        .button("Collapse all")
+                        .on_hover_text("Close the Setup, Models and Tools sections")
+                        .clicked()
+                    {
+                        state.set_browser_open(false);
+                    }
+                });
             });
-        });
-    ui.add_space(2.0);
+        ui.add_space(2.0);
+    }
     let (rows, leaves) = browser_rows(state);
     let setups = op_setups(state, &leaves);
     // The kit's menus read the state while the kit holds the Browser's own
