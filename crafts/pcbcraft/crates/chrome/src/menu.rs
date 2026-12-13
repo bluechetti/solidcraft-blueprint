@@ -413,7 +413,9 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(text, ["Save Project (Ctrl+S)"], "enabled={enabled}, parent_enabled={parent_enabled}");
+            // BluePrint: the shortcut as the platform names it (Cmd+S on macOS), as the menus show it.
+            let expected = format!("Save Project ({})", solidcraft_ui_kit::chord_label("Ctrl+S"));
+            assert_eq!(text, [expected.as_str()], "enabled={enabled}, parent_enabled={parent_enabled}");
             let target = crate::automation::targets(&ctx).into_iter().find(|target| target.name == "button:Save Project");
             assert_eq!(target.map(|target| target.enabled), Some(enabled && parent_enabled));
         }
