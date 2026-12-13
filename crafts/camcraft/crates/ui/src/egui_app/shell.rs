@@ -70,23 +70,6 @@ impl Tab {
     }
 }
 
-thread_local! {
-    /// BluePrint: the host app draws the menu bar, the ribbon and the status (BluePrint
-    /// Edition's Manufacture).
-    static HOST_CHROME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// BluePrint: leave the menu bar, the ribbon and the status to the host app, which shows them in
-/// its own chrome from `panes::host` (on), or draw them (off, the default).
-pub(crate) fn set_host_chrome(on: bool) {
-    HOST_CHROME.with(|h| h.set(on));
-}
-
-/// BluePrint: whether the host app draws the chrome ([`set_host_chrome`]).
-pub(crate) fn host_chrome() -> bool {
-    HOST_CHROME.with(std::cell::Cell::get)
-}
-
 /// The whole shell for one egui pass: keyboard shortcuts, the ribbon and
 /// status strips, and the three-leaf dock. Shared by the live frame (draw)
 /// and the frame tests (tests.rs) so the two can never disagree about
@@ -108,11 +91,8 @@ pub(crate) fn shell_layout(
     // clone and an equality test; the parse and the style swap happen
     // only on the change edge, before `current()` is read below.
     state.sync_theme(ui.ctx());
-    // #5268: the kit's widget registry holds one frame (no growth). BluePrint: a host app
-    // starts the frame itself; clearing here would drop what it published before CamCraft drew.
-    if !host_chrome() {
-        super::layout::kit_frame_start();
-    }
+    // #5268: the kit's widget registry holds one frame (no growth). BluePrint: a host starts it.
+    if !host_chrome() { super::layout::kit_frame_start(); }
     // Ephemeral hover clears every frame before anything recomputes it (the
     // imgui App::draw law); the viewport's update_hover and the property-page
     // chip hovers then own it until the pointer moves on.
@@ -134,8 +114,7 @@ pub(crate) fn shell_layout(
     dock.settle(state);
     // #4484: the menus over the ribbon, read from the same command table;
     // #5232: in the kit's application bar.
-    // BluePrint: a host that draws the chrome (`set_host_chrome`) shows the menus, the ribbon
-    // and the status in its own, from `panes::host` and `EmbeddedShell::host_take_status`.
+    // BluePrint: a host that draws the chrome shows these in its own (`panes::host`).
     if !host_chrome() {
         egui::Panel::top("menu_bar")
             .frame(egui::Frame::NONE)
@@ -457,18 +436,7 @@ fn viewport_panel(
     // The crop is the frame's one lens decision (`State::view_cut`), the
     // same one the 3D pass draws by: the part shown is the part drawn.
     let uv = super::view_lens::crop_of(state);
-    // BluePrint: hosted, the host's view background under the transparent 3D image.
-    if super::hosted() {
-        let t = solidcraft_theme::Tokens::view();
-        let mut mesh = egui::Mesh::default();
-        mesh.colored_vertex(at.left_top(), t.viewport_top);
-        mesh.colored_vertex(at.right_top(), t.viewport_top);
-        mesh.colored_vertex(at.right_bottom(), t.viewport_bottom);
-        mesh.colored_vertex(at.left_bottom(), t.viewport_bottom);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        ui.painter().add(egui::Shape::mesh(mesh));
-    }
+    host_view::background(ui, at);
     let resp = ui.put(
         at,
         egui::Image::from_texture(egui::load::SizedTexture::new(tex, avail))
@@ -611,14 +579,8 @@ fn viewport_panel(
                 if mid_press {
                     state.drag = Some(DragMode::Orbit);
                 }
-                if right_press {
-                    if host_chrome() {
-                        // BluePrint: hosted, a right click opens the view's menu and a right
-                        // drag pans, as in the host's own view: the pan waits for the travel.
-                        ui.data_mut(|d| d.insert_temp(host_right_id(resp.id), parr(p)));
-                    } else {
-                        state.drag = Some(DragMode::Pan);
-                    }
+                if right_press && !host_view::hold_right_press(ui, resp.id, p) {
+                    state.drag = Some(DragMode::Pan);
                 }
                 // #1198 b: a press on a move ball starts the body drag and is
                 // never remembered as a pick/orbit press - the ball wins.
@@ -700,13 +662,7 @@ fn viewport_panel(
     if !touch_frame.active && other_released && state.drag.is_some() {
         state.drag = None;
     }
-    // BluePrint: a hosted right press released where it landed opens the view's menu there.
-    if ui.input(|i| i.pointer.button_released(egui::PointerButton::Secondary))
-        && let Some(q) = ui.data_mut(|d| d.remove_temp::<[f32; 2]>(host_right_id(resp.id)))
-        && let Some(p) = pos.filter(|p| p.distance(egui::pos2(q[0], q[1])) <= interact::CLICK_TRAVEL_PX)
-    {
-        ui.data_mut(|d| d.insert_temp(host_right_id(resp.id).with("menu"), (p, true)));
-    }
+    host_view::release_right(ui, resp.id, pos);
 
     // Motion: drags move the camera; a held-but-not-yet-dragging left
     // button promotes to orbit past the travel threshold. Hover recomputes
@@ -727,16 +683,7 @@ fn viewport_panel(
             Some(DragMode::Orbit) => state.cam.orbit(motion.x, motion.y),
             Some(DragMode::Pan) => state.cam.pan(motion.x, motion.y),
             Some(DragMode::Zoom) => state.cam.zoom(-motion.y * 0.05),
-            // BluePrint: a hosted right drag past the travel pans from here on.
-            None if ui
-                .data(|d| d.get_temp::<[f32; 2]>(host_right_id(resp.id)))
-                .zip(pos)
-                .is_some_and(|(q, p)| p.distance(egui::pos2(q[0], q[1])) > interact::CLICK_TRAVEL_PX) =>
-            {
-                ui.data_mut(|d| d.remove::<[f32; 2]>(host_right_id(resp.id)));
-                state.drag = Some(DragMode::Pan);
-                state.cam.pan(motion.x, motion.y);
-            }
+            None if host_view::right_travelled(ui, resp.id, pos) => host_view::pan(state, motion),
             None => {
                 if let Some(b) = state.pick_box.as_mut()
                     && let Some(p) = pos
@@ -756,9 +703,7 @@ fn viewport_panel(
             }
         }
     }
-    if host_chrome() {
-        view_menu(ui, state, host_right_id(resp.id).with("menu"));
-    }
+    host_view::menu(ui, state, resp.id);
     if !touch_frame.active && let Some(p) = pos {
         crate::frame_cost::time("ui/viewport.hover", || interact::update_hover(state, parr(p), left_press.is_some() || state.body_drag.is_some() || state.body_turn.is_some()));
     }
@@ -1067,7 +1012,9 @@ fn viewport_panel(
     }
 }
 
+mod host_view;
 mod simulation;
+pub(crate) use host_view::{host_chrome, set_host_chrome};
 pub(crate) use simulation::{cached_script, gcode_segment, sim_marker_pose, sim_place};
 #[cfg(test)]
 pub(crate) use simulation::sim_script;
@@ -1277,47 +1224,5 @@ pub(crate) mod headless {
             ));
         }
         Ok((state, op_ok))
-    }
-}
-
-/// BluePrint: where a hosted right press in the view landed, until it pans or opens the menu.
-fn host_right_id(view: egui::Id) -> egui::Id {
-    view.with("host_right_press")
-}
-
-/// BluePrint: the view's menu when a host draws CamCraft: Frame all, the grid, the origin axes
-/// and every toolpath, and the projection, in the kit's menu. Open where a right click landed
-/// until a row is picked, a press lands elsewhere, or Escape.
-fn view_menu(ui: &mut egui::Ui, state: &mut State, id: egui::Id) {
-    use crate::viewport::ProjectionMode;
-    use solidcraft_ui_kit::menu::{Item, Menu, MenuAnchor};
-    let Some((at, fresh)) = ui.data(|d| d.get_temp::<(egui::Pos2, bool)>(id)) else { return };
-    let perspective = state.cam.projection == ProjectionMode::Perspective;
-    let items = [
-        Item::action("frame", "Frame all", "fit"),
-        Item::sep(),
-        Item::action("grid", "Grid", "").checked(state.show_grid),
-        Item::action("axes", "Origin axes", "").checked(state.show_world_axes),
-        Item::action("paths", "All toolpaths", "").checked(state.show_all_paths),
-        Item::sep(),
-        Item::action("perspective", "Perspective", "").checked(perspective),
-        Item::action("orthographic", "Orthographic", "").checked(!perspective),
-    ];
-    let out = Menu::popup(ui.ctx(), id.with("popup"), MenuAnchor::Point(at), &items, fresh);
-    if let Some(item) = &out.picked {
-        match item.id.as_str() {
-            "frame" => crate::actions::frame_all(state),
-            "grid" => state.show_grid = !state.show_grid,
-            "axes" => state.show_world_axes = !state.show_world_axes,
-            "paths" => state.toggle_all_toolpaths(),
-            "perspective" => state.cam.projection = ProjectionMode::Perspective,
-            "orthographic" => state.cam.projection = ProjectionMode::Orthographic,
-            _ => {}
-        }
-    }
-    if out.picked.is_some() || out.close {
-        ui.data_mut(|d| d.remove::<(egui::Pos2, bool)>(id));
-    } else if fresh {
-        ui.data_mut(|d| d.insert_temp(id, (at, false)));
     }
 }

@@ -210,10 +210,11 @@ pub(crate) fn path_shown(state: &State, name: &str, entity: &Entity) -> bool {
         && (state.show_all_paths || model::is_selected(&state.world, entity) || none_selected(state))
 }
 
-/// BluePrint: with no operation selected (straight after Generate, say) every path draws at full
-/// ink, so the work just made shows without a click. Selecting one brings back the one-path view.
+/// BluePrint: hosted, with no operation selected (straight after Generate, say) every path draws
+/// at full ink, so the work just made shows without a click. Selecting one brings back the
+/// one-path view. Standalone CamCraft keeps its own law: nothing shows until a pick.
 fn none_selected(state: &State) -> bool {
-    state.selected_operation().is_none()
+    crate::egui_app::shell::host_chrome() && state.selected_operation().is_none()
 }
 
 /// The move kinds of the paths the viewport draws now, in the key's order
