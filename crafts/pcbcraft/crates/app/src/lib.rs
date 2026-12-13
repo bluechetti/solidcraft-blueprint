@@ -2366,7 +2366,18 @@ impl PcbApp {
             // BluePrint: embedded, the host shows the notes and the pointer; the grid and units are
             // the navigation bar's Grid menu (`canvas_navigation::show_with_grid`).
             let pointer = pointer.map(|point| format!("X {}  Y {}", units::readout(point.x_nm, unit), units::readout(point.y_nm, unit)));
-            cancel_pour = self.host_notes.take_cancel();
+            // Upstream's Reset filters and Place next section ride with the notes onto the canvas.
+            if filter_hint.is_some() {
+                notes.reset_filters();
+            }
+            if let Some((_, can_place)) = route_action_view {
+                notes.place_next(can_place);
+            }
+            let clicked = self.host_notes.take_clicked();
+            cancel_pour = clicked.cancel_pour;
+            add_reference = clicked.add_reference;
+            reset_filters = clicked.reset_filters;
+            place_next_section = clicked.place_next;
             self.host_notes.replace(notes, pointer);
         } else {
             shell::status_bar(

@@ -18,8 +18,13 @@ enum Note {
     Warning(&'static str, String),
     Truncated(RichText),
     CancelPour,
-    /// Upstream's "Add as reference" for a refused driving dimension; in PCBCraft's own bar only.
+    /// Upstream's "Add as reference" for a refused driving dimension.
     AddReference,
+    /// Upstream's "Reset filters" while a selection filter hides items; embedded only (PCBCraft's
+    /// own bar lays it out with its right end).
+    ResetFilters,
+    /// Upstream's "Place next section" while routing (whether it can place now); embedded only.
+    PlaceNext(bool),
 }
 
 /// What was clicked in PCBCraft's own bar ([`Notes::show`]).
@@ -27,6 +32,8 @@ enum Note {
 pub(crate) struct Clicked {
     pub(crate) cancel_pour: bool,
     pub(crate) add_reference: bool,
+    pub(crate) reset_filters: bool,
+    pub(crate) place_next: bool,
 }
 
 /// The bar's left end, in order.
@@ -37,8 +44,8 @@ pub(crate) struct Notes {
     pointer: Option<String>,
     /// The host's status bar shows the notes ([`crate::PcbApp::set_host_status_bar`]).
     pub(crate) on_host_bar: bool,
-    /// Cancel pour was clicked on the canvas; the next frame cancels it.
-    cancel: bool,
+    /// What was clicked on the canvas; the next frame acts on it.
+    clicked: Clicked,
 }
 
 impl Notes {
@@ -75,14 +82,23 @@ impl Notes {
         self.notes.push(Note::CancelPour);
     }
 
+    pub(crate) fn reset_filters(&mut self) {
+        self.notes.push(Note::ResetFilters);
+    }
+
+    pub(crate) fn place_next(&mut self, can_place: bool) {
+        self.notes.push(Note::PlaceNext(can_place));
+    }
+
     /// Keep this frame's `notes` and the pointer's coordinates; the host bar's switch stays.
     pub(crate) fn replace(&mut self, notes: Notes, pointer: Option<String>) {
         self.notes = notes.notes;
         self.pointer = pointer;
     }
 
-    pub(crate) fn take_cancel(&mut self) -> bool {
-        std::mem::take(&mut self.cancel)
+    /// What was clicked on the canvas since the last frame ([`Self::paint`]).
+    pub(crate) fn take_clicked(&mut self) -> Clicked {
+        std::mem::take(&mut self.clicked)
     }
 
     /// Draw the notes in PCBCraft's own bar; what was clicked there.
@@ -98,6 +114,7 @@ impl Notes {
                 Note::CancelPour if cancelable => clicked.cancel_pour = pcbcraft_chrome::controls::small_button(ui, "Cancel pour").clicked(),
                 Note::CancelPour => {}
                 Note::AddReference => clicked.add_reference = pcbcraft_chrome::controls::small_button(ui, "Add as reference").clicked(),
+                Note::ResetFilters | Note::PlaceNext(_) => {}
             }
         }
         clicked
@@ -111,7 +128,7 @@ impl Notes {
             .filter_map(|note| match note {
                 Note::Text(text) | Note::Truncated(text) => Some((text.text().to_owned(), false)),
                 Note::Error(text) | Note::Warning(_, text) => Some((text.clone(), true)),
-                Note::Name(..) | Note::CancelPour | Note::AddReference => None,
+                Note::Name(..) | Note::CancelPour | Note::AddReference | Note::ResetFilters | Note::PlaceNext(_) => None,
             })
             .collect()
     }
@@ -122,13 +139,30 @@ impl Notes {
 
     /// Paint the notes along the bottom-left of the canvas's free `area`, level with the
     /// navigation bar `bar` (or its row when there is none), in SolidCraft's dim view text and
-    /// rules; what does not fit before the bar is left out. Cancel pour is a kit button there
-    /// even while the host's bar shows the texts.
+    /// rules; what does not fit before the bar is left out. The bar's actions (Cancel pour, Add
+    /// as reference, Reset filters, Place next section) are kit buttons there even while the
+    /// host's bar shows the texts.
     pub(crate) fn paint(&mut self, ui: &mut Ui, area: egui::Rect, bar: Option<egui::Rect>) {
         let texts = if self.on_host_bar { Vec::new() } else { self.texts() };
-        let cancel = self.notes.iter().any(|note| matches!(note, Note::CancelPour));
-        if pcbcraft_chrome::shell::canvas_notes(ui, area, bar, &texts, cancel) {
-            self.cancel = true;
+        let actions: Vec<(&Note, &str, bool)> = self
+            .notes
+            .iter()
+            .filter_map(|note| match note {
+                Note::CancelPour => Some((note, "Cancel pour", true)),
+                Note::AddReference => Some((note, "Add as reference", true)),
+                Note::ResetFilters => Some((note, "Reset filters", true)),
+                Note::PlaceNext(can) => Some((note, "Place next section", *can)),
+                _ => None,
+            })
+            .collect();
+        let buttons: Vec<(&str, bool)> = actions.iter().map(|(_, label, on)| (*label, *on)).collect();
+        let picked = pcbcraft_chrome::shell::canvas_notes(ui, area, bar, &texts, &buttons);
+        match picked.and_then(|i| actions.get(i)).map(|(note, ..)| *note) {
+            Some(Note::CancelPour) => self.clicked.cancel_pour = true,
+            Some(Note::AddReference) => self.clicked.add_reference = true,
+            Some(Note::ResetFilters) => self.clicked.reset_filters = true,
+            Some(Note::PlaceNext(_)) => self.clicked.place_next = true,
+            _ => {}
         }
     }
 }

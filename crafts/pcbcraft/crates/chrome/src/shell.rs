@@ -480,12 +480,12 @@ mod tests {
 
 /// BluePrint: embedded in BluePrint Edition, the status bar's notes along the bottom-left of the canvas's
 /// free `area`, level with the navigation bar `bar` (or its row when there is none): each text
-/// (in the error colour when flagged) in SolidCraft's dim view text, ruled apart, and a Cancel
-/// pour button after them when `cancel`. What does not fit before the bar is left out. Whether
-/// Cancel pour was clicked.
-pub fn canvas_notes(ui: &mut Ui, area: egui::Rect, bar: Option<egui::Rect>, texts: &[(String, bool)], cancel: bool) -> bool {
+/// (in the error colour when flagged) in SolidCraft's dim view text, ruled apart, and the
+/// `buttons` (label, enabled) after them as kit buttons. What does not fit before the bar is left
+/// out. Which button was clicked.
+pub fn canvas_notes(ui: &mut Ui, area: egui::Rect, bar: Option<egui::Rect>, texts: &[(String, bool)], buttons: &[(&str, bool)]) -> Option<usize> {
     if !area.is_positive() {
-        return false;
+        return None;
     }
     let t = solidcraft_theme::Tokens::get();
     let row = t.control_height;
@@ -509,10 +509,17 @@ pub fn canvas_notes(ui: &mut Ui, area: egui::Rect, bar: Option<egui::Rect>, text
         painter.galley(egui::pos2(x, centre - galley.size().y / 2.0 - rise), galley.clone(), colour);
         x += galley.size().x;
     }
-    if !cancel {
-        return false;
+    if buttons.is_empty() {
+        return None;
     }
     let at = egui::Rect::from_min_size(egui::pos2(x + t.space_8, centre - row / 2.0), egui::vec2((right - x - t.space_8).max(0.0), row));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    solidcraft_ui_kit::button(&mut child, "Cancel pour", solidcraft_ui_kit::Button::Normal).clicked()
+    let mut picked = None;
+    for (i, (label, enabled)) in buttons.iter().enumerate() {
+        let clicked = child.add_enabled_ui(*enabled, |ui| solidcraft_ui_kit::button(ui, *label, solidcraft_ui_kit::Button::Normal)).inner.clicked();
+        if clicked {
+            picked = Some(i);
+        }
+    }
+    picked
 }
