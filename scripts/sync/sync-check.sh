@@ -247,7 +247,44 @@ gate() {  # $1 name, rest = command
   else GATES="$GATES$name FAIL
 "; GATE_FAIL=1; fi
 }
-craft_tests() { (cd "$WT/crafts/$1" && shift && cargo test --config "$OUT/bp-patch.toml" "$@"); }
+# A Craft's patch file: BluePrint's [patch] blocks, with eframe and egui-winit pointed at the
+# Craft's own vendored copies where it carries them (PCBCraft's hold test seams core's lack; two
+# egui-winit 0.37 sources cannot share one lockfile).
+craft_patch() {
+  local c=$1 p=$OUT/bp-patch-$1.toml k
+  cp "$OUT/bp-patch.toml" "$p"
+  for k in eframe egui-winit; do
+    [ -f "$WT/crafts/$c/vendor/$k/Cargo.toml" ] &&
+      sed -i '' -E "s#^$k = \{ path = \"[^\"]*\" \}#$k = { path = \"$WT/crafts/$c/vendor/$k\" }#" "$p"
+  done
+  echo "$p"
+}
+# Cargo leaves a patch unused while the Craft's lockfile holds another version of the package, so
+# the SolidCraft crates its pin locked are updated onto the in-tree ones first (the lockfile is
+# restored after the gates).
+craft_resolve() {  # $1 craft, $2 patch file
+  (cd "$WT/crafts/$1" && cargo tree --config "$2" -e normal --prefix none 2>/dev/null |
+    grep -oE '^solidcraft-[a-z0-9-]+ v[0-9.]+ \(https://github.com/tangency-labs' | awk '{print $1}' | sort -u |
+    xargs cargo update --config "$2")
+}
+craft_tests() { local c=$1 p; shift; p=$(craft_patch "$c"); craft_resolve "$c" "$p" && (cd "$WT/crafts/$c" && cargo test --config "$p" "$@"); }
+# A Craft whose own SolidCraft pin cannot take the in-tree core (after craft_resolve cargo still
+# uses none of the solidcraft-* patches) is skipped, with the reason in the report.
+craft_gate() {  # $1 gate name, $2 craft, rest = cargo test args
+  local name=$1 c=$2 p in_tree; shift 2
+  if grep -q 'tangency-labs/solidcraft' "$WT/crafts/$c/Cargo.toml"; then
+    p=$(craft_patch "$c")
+    craft_resolve "$c" "$p" > /dev/null 2>&1
+    in_tree=$(cd "$WT/crafts/$c" && cargo tree --config "$p" -e normal 2>/dev/null | grep -c "^.*solidcraft-[a-z-]* v[0-9.]* ($WT/crates")
+    (cd "$WT/crafts/$c" && git checkout -q -- Cargo.lock 2>/dev/null)
+    if [ "$in_tree" = 0 ]; then
+      GATES="$GATES$name SKIP (its SolidCraft pin cannot take the in-tree core; the Craft builds in G1)
+"
+      return
+    fi
+  fi
+  gate "$name" craft_tests "$c" "$@"
+}
 if [ "$MODE" != predict ] && [ -z "$SKIP" ]; then
   gate G1-build cargo check -p solidcraft -p blueprint-crafts --all-targets
   if [ "$MODE" = full ]; then
@@ -260,10 +297,10 @@ if [ "$MODE" != predict ] && [ -z "$SKIP" ]; then
     # G4: each Craft's own tests on the in-tree core (BluePrint's [patch] blocks as cargo config).
     awk -v root="$WT" '/^\[/ {inpatch = ($0 ~ /^\[patch/)} inpatch {gsub(/path = "/, "path = \"" root "/"); print}' \
       "$WT/Cargo.toml" > "$OUT/bp-patch.toml"
-    gate G4-dutchman   craft_tests dutchman   -p dutchman-solidcraft
-    gate G4-fieldcraft craft_tests fieldcraft -p fieldcraft-engine -p fieldcraft-io -p fieldcraft-geometry -p fieldcraft-ui-egui
-    gate G4-camcraft   craft_tests camcraft   -p camcraft-ui -p camcraft-kernel -p camcraft-geometry
-    gate G4-pcbcraft   craft_tests pcbcraft   -p pcbcraft-app -p pcbcraft-chrome
+    craft_gate G4-dutchman dutchman   -p dutchman-solidcraft
+    craft_gate G4-fieldcraft fieldcraft -p fieldcraft-engine -p fieldcraft-io -p fieldcraft-geometry -p fieldcraft-ui-egui
+    craft_gate G4-camcraft camcraft   -p camcraft-ui -p camcraft-kernel -p camcraft-geometry
+    craft_gate G4-pcbcraft pcbcraft   -p pcbcraft-app -p pcbcraft-chrome
     git checkout -q -- 'crafts/*/Cargo.lock' 2>/dev/null
     gate G6-bundle cargo xtask bundle-plugins
   fi
