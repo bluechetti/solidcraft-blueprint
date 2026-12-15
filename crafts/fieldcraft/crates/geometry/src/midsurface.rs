@@ -163,7 +163,11 @@ fn analyze(source: &Shape, max_thickness: Option<f64>) -> Result<(mid::Analysis,
     let limit = match max_thickness {
         Some(t) if t > 0.0 && t.is_finite() => t,
         Some(_) => return Err(Error::Invalid("the largest thickness must be a positive length".into())),
-        None => guard("midsurface", || Ok(kernel(mid::suggested_max_thickness(body))?.unwrap_or_else(|| mid::probe_max_thickness(body))))?,
+        // BluePrint port (SolidCraft v0.64): the probe takes the scan's least thickness; FieldCraft
+        // scans with the default Options, whose least thickness is the floor it always had.
+        None => guard("midsurface", || {
+            Ok(kernel(mid::suggested_max_thickness(body, mid::Options::default().min_thickness))?.unwrap_or_else(|| mid::probe_max_thickness(body)))
+        })?,
     };
     fieldcraft_model::progress::check()?;
     let options = mid::Options { max_thickness: limit, ..mid::Options::default() };
