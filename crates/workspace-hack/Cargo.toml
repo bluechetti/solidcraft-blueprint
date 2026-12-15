@@ -48,6 +48,7 @@ icu_provider = { version = "2", default-features = false, features = ["alloc", "
 image = { version = "0.25", default-features = false, features = ["gif", "hdr", "ico", "jpeg", "tiff", "webp"] }
 indexmap = { version = "2", features = ["serde"] }
 kurbo = { version = "0.13" }
+lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 libc = { version = "0.2" }
 litemap = { version = "0.8", default-features = false, features = ["alloc"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
@@ -151,6 +152,7 @@ icu_provider = { version = "2", default-features = false, features = ["alloc", "
 image = { version = "0.25", default-features = false, features = ["gif", "hdr", "ico", "jpeg", "tiff", "webp"] }
 indexmap = { version = "2", features = ["serde"] }
 kurbo = { version = "0.13" }
+lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 libc = { version = "0.2" }
 litemap = { version = "0.8", default-features = false, features = ["alloc"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
