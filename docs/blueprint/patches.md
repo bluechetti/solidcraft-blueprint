@@ -34,7 +34,7 @@ patch is split.
 | CAM7 | hook | Posts and machines found in an FHS install (`<prefix>/lib/<exe>/assets`, the Linux packages) | `crafts/camcraft/crates/post/src/data_dir.rs`, `crafts/camcraft/crates/post/src/data_dir_tests.rs` | P16 | — | carried |
 | CAM8 | BluePrint-only | The Post dialog's declared options read once per post body (memoized), so it opens at once | `crafts/camcraft/crates/post/src/post/options_parse.rs` | P16 | — | carried |
 | CAM9 | hook | `fit_stock` about named part models (`models`), for the setup the host makes for one body | `crafts/camcraft/crates/app/src/stock_fit.rs`, `crafts/camcraft/crates/app/src/mcp/stock_fit_tools.rs` | P17 | — | carried |
-| CAM10 | port | SolidCraft v0.64 under CamCraft's solidcore pin: the kernel's `solidcore::Vec3` and the record's `solidcore_record::Vec3` are distinct types now; the projection takes the record's, the surface derivatives are the record's | `crafts/camcraft/crates/kernel/src/mesh_bound.rs`, `crafts/camcraft/crates/kernel/src/mesh_pole.rs` | — | — | carried; drops when CamCraft pins a solidcore with the split |
+| CAM10 | port | SolidCraft v0.64 under CamCraft's solidcore pin: the kernel's `solidcore::Vec3` and the record's `solidcore_record::Vec3` are distinct types now; the projection takes the record's, the surface derivatives are the record's, and the evaluator's surfaces in the kernel's tests are built with it | `crafts/camcraft/crates/kernel/src/mesh_bound.rs`, `crafts/camcraft/crates/kernel/src/mesh_pole.rs`, `crafts/camcraft/crates/kernel/src/mesh_bound_spline.rs`, `crafts/camcraft/crates/kernel/tests/machining_mesh_bounds.rs` | — | — | carried; drops when CamCraft pins a solidcore with the split |
 
 ## PCBCraft (`crafts/pcbcraft`, tangency-labs/pcbcraft `main`)
 

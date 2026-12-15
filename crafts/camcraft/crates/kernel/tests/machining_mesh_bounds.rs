@@ -13,7 +13,8 @@ use camcraft_kernel::machining_mesh::machining_mesh;
 use camcraft_kernel::mesh_deviation;
 use camcraft_kernel::solidcore_impl::SolidcoreKernel;
 use camcraft_kernel::solidcore_step::{StepSolid, import_step};
-use solidcore::Vec3 as EvalVec3;
+// BluePrint port (SolidCraft v0.64): the evaluator's surfaces take the record's Vec3.
+use solidcore_record::Vec3 as EvalVec3;
 use solidcore::eval::plan::EvalSurface;
 use solidcore::kernel::CancelToken;
 use solidcore_record::Vec3;
