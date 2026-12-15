@@ -42,3 +42,8 @@ fieldcraft-spacemouse = { workspace = true }
 fontdb = { workspace = true }
 skrifa = { workspace = true }
 fieldcraft-spacemouse-hid = { workspace = true }
+
+[dev-dependencies]
+# BluePrint (FLD6): the SolidCraft core this tree builds looks its command families up only after
+# `solidcraft_engine_app::install()`, which its `test-support` feature runs when a test binary loads.
+solidcraft-engine-app = { path = "../../../../crates/engine-app", features = ["test-support"] }

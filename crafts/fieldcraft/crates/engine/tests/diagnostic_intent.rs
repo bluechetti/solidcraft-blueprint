@@ -1,5 +1,7 @@
 //! The engine as a dependency (not cfg(test)): a session no host gave a folder records no solver
 //! diagnostic, wherever the environment points the crash folder.
+// Links engine-app so its start-up hook installs the command families (BluePrint FLD6).
+use solidcraft_engine_app as _;
 use fieldcraft_engine::{EngineError, Session};
 use serde_json::json;
 

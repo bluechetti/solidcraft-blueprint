@@ -17,6 +17,11 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+// Names engine-app so the test binary links it and its start-up hook installs every command
+// family (BluePrint FLD6).
+#[cfg(test)]
+use solidcraft_engine_app as _;
+
 pub mod check;
 pub mod defeature;
 mod design;

@@ -26,6 +26,11 @@
 // session and wait for jobs directly.
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_types))]
 
+// Names engine-app so the test binary links it and its start-up hook installs every command
+// family (BluePrint FLD6).
+#[cfg(test)]
+use solidcraft_engine_app as _;
+
 pub mod appbar;
 pub mod browser;
 pub mod capture;

@@ -8,6 +8,8 @@
 //! new; 2874e78's bracketed derived names: 54 renamed; docs/architecture.md, "SolidCraft pin").
 #![cfg(feature = "scripts")]
 
+// Links engine-app so its start-up hook installs the command families (BluePrint FLD6).
+use solidcraft_engine_app as _;
 use std::path::PathBuf;
 
 use fieldcraft_geometry::{open_design, script_design};
