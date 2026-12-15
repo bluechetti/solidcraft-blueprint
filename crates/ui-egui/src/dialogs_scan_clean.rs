@@ -132,6 +132,24 @@ pub fn refill(kind: &mut Kind, step: &CleanStep) {
     }
 }
 
+/// The dialog `d` set to the Scan Clean `step` of the scan `body` being edited, for the steps that
+/// keep a place on it (Split Mesh's cutter, Mirror Fill's plane): kept in the scan's own frame,
+/// shown in the world where the scan's component puts it, as the commands turn them.
+pub fn refill_placed(app: &SolveApp, d: &mut crate::dialogs::Dialog, body: &str, step: &CleanStep) {
+    let frame = solidcraft_engine::cmd::scan::scan_frame(&app.session, body);
+    match (&mut d.kind, step) {
+        (Kind::ScanSplit(k), CleanStep::Split { .. }) => crate::dialogs_scan_split::refill(k, step, frame.as_ref()),
+        (Kind::ScanSymmetry(k), CleanStep::MirrorFill { .. }) => {
+            crate::dialogs_scan::refill(k, step, frame.as_ref());
+            // On the step's own scan, whatever else is selected.
+            if let Some(scan) = d.inputs.get_mut(1) {
+                scan.items = vec![solidcraft_engine::Sel::Body { name: body.to_owned() }];
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The smallest share the Remove Floating slider shows, in percent.
 const MIN_PERCENT: f64 = 0.01;
 
@@ -837,10 +855,10 @@ pub fn reduce_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut Reduce, inputs: &[
     let ways = [tr("ui.scan_reduce_to_tolerance"), tr("ui.scan_reduce_to_share")];
     ui_kit::choice_row(ui, tr("ui.scan_reduce_to"), "scan_reduce_to", &mut k.to, &ways);
     if k.to == TO_TOLERANCE {
-        let (units, decimals) = (app.session.doc.units.clone(), app.preferences.length_decimals);
         let start = reduce_tolerance(app, k, 0.0);
         let mut value = reduce_tolerance(app, k, k.within);
-        form_row(ui, tr("ui.scan_reduce_within"), |ui| ui_kit::length_field(ui, &mut value, &units, decimals.max(3)));
+        // The tool's own value, as every tool's Fit within is: Tolerance is the scan's alone.
+        crate::scan_fidelity::fit_within_row(app, ui, &mut value);
         if !(value.is_finite() && value > 0.0) {
             value = start;
         }
@@ -959,11 +977,14 @@ pub fn reduce_commands(app: &SolveApp, k: &Reduce, inputs: &[crate::selection::S
     Ok(vec![("scan.reduce".into(), p)])
 }
 
-/// The clean tools that add a Scan Clean step, or write the scan back with `in_place`.
+/// The clean tools that add a Scan Clean step (Clean Up one for each tool it runs), or write the
+/// scan back with `in_place`.
 pub(crate) fn is_clean_step(id: &str) -> bool {
     matches!(
         id,
-        "scan.remove_floating"
+        "scan.clean_up"
+            | "scan.remove_markers"
+            | "scan.remove_floating"
             | "scan.fill_holes"
             | "scan.reduce"
             | "scan.repair"
@@ -1042,6 +1063,52 @@ mod tests {
         let state = h.app.session.model.state();
         let (positions, _) = state.bodies.iter().find(|b| b.body.is_mesh()).and_then(|b| b.body.triangle_mesh()).unwrap();
         assert!(positions.iter().all(|p| p.x <= 30.0), "the speck is gone");
+    }
+
+    /// Clean Up's OK honours the preference to clean scans in place, as the tools it runs do on
+    /// their own: off (the default) taking the speck off adds a step; on, the scan is written
+    /// back into its Insert Mesh with no step (controls audit 2026-12-10: Clean Up added steps
+    /// either way).
+    #[test]
+    fn clean_up_cleans_in_place_with_the_preference() {
+        for on in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.scan_clean_in_place = on;
+            let path = h.dir.join("specked.stl");
+            let stl =
+                format!("solid s\n{}{}endsolid s\n", box_facets([0.0; 3], [30.0, 20.0, 10.0], 12), box_facets([50.0, 0.0, 0.0], [51.0, 1.0, 1.0], 1));
+            std::fs::write(&path, stl).unwrap();
+            h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+            let features = h.app.session.doc.features.len();
+            h.app.start("scan.clean_up");
+            h.settle();
+            h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+            // Clean Up's OK works beside the window: wait for it to land, however busy the machine.
+            let began = std::time::Instant::now();
+            while h.app.dialog.is_some() && began.elapsed() < std::time::Duration::from_secs(120) {
+                h.settle();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                h.app.dialog.is_none(),
+                "in place {on}: {:?}, applying {}, computing {:?}, status {:?}, ok {:?}",
+                h.app.dialog.as_ref().map(|d| d.error.clone()),
+                h.app.applying.is_some(),
+                h.app.computing_command(),
+                h.app.status.as_ref().map(|s| s.0.clone()),
+                crate::scenario::count_of("dialog:ok:enabled")
+            );
+            let state = h.app.session.model.state();
+            let (positions, _) = state.bodies.iter().find(|b| b.body.is_mesh()).and_then(|b| b.body.triangle_mesh()).unwrap();
+            assert!(positions.iter().all(|p| p.x <= 30.0), "in place {on}: the speck is gone");
+            let added = h.app.session.doc.features.len() - features;
+            assert_eq!(added, usize::from(!on), "in place {on}: a step for the speck only with the preference off");
+        }
+        // The preference's note names the two that missed it before.
+        let note = solidcraft_ui_text::tr("prefs.scan_clean_in_place_note");
+        for tool in ["cmd.scan_clean_up", "cmd.scan_remove_markers"] {
+            assert!(note.contains(solidcraft_ui_text::tr(tool)), "{note}");
+        }
     }
 
     /// A click on the speck keeps it: nothing is left to take off; a click on the block marks
@@ -1179,9 +1246,14 @@ mod tests {
         h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
         h.app.start("scan.reduce");
         h.frames(2);
-        // It opens on a tolerance: a quarter of the scan's (0.1 mm for a scan with none kept),
-        // or the one typed.
-        assert!(crate::scenario::rect_of("dialog:row:Stay within").is_some(), "the tolerance");
+        // It opens on a distance to fit within: a quarter of the scan's tolerance (0.1 mm for a
+        // scan with none kept), or the one typed. It is the tool's own value, so its row is the
+        // shared Fit within, and the word tolerance is left for the scan's own.
+        assert!(crate::scenario::rect_of("dialog:row:Fit within").is_some(), "the distance");
+        for old in ["Stay within", "To a tolerance", "Tolerance"] {
+            assert!(h.widget(old).is_none(), "no {old}");
+        }
+        assert!(h.widget("To a distance").is_some(), "the way");
         assert!(crate::scenario::rect_of("dialog:row:Keep").is_none(), "no share while to a tolerance");
         let Some(d) = h.app.dialog.as_ref() else { panic!("open") };
         let Kind::ScanReduce(k) = &d.kind else { panic!("the Reduce Mesh dialog") };
@@ -1203,7 +1275,7 @@ mod tests {
             k.to = super::TO_SHARE;
         }
         h.frames(2);
-        assert!(crate::scenario::rect_of("dialog:row:Stay within").is_none(), "no tolerance while to a share");
+        assert!(crate::scenario::rect_of("dialog:row:Fit within").is_none(), "no distance while to a share");
         assert!(crate::scenario::rect_of("dialog:row:Error limit").is_some(), "the choice");
         assert!(crate::scenario::rect_of("dialog:row:Most error").is_none(), "no length while None");
         if let Some(Kind::ScanReduce(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {

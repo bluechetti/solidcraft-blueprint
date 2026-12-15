@@ -126,8 +126,9 @@ still to finish.
 
 **Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
 Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
-those. In Extrude, Revolve, Sweep and Loft it starts with the body the profile is sketched on (or
-whose face it uses) as soon as you pick it, for all three operations. A profile on no body, and
+those. In Extrude, Revolve, Sweep and Loft a Join starts with the body the profile is sketched
+on (or whose face it uses) as soon as you pick it. A Cut or Intersect starts at All, so a cut
+sketched on one body's face still goes through every body it meets. A profile on no body, and
 the other features, leave it empty. Until you pick or remove a body there, the box follows your
 other choices; after that it keeps yours. Left empty, the box says **All**: a Join joins every
 body the feature touches or intersects, a Cut cuts every body it intersects, and an Intersect
@@ -651,7 +652,9 @@ made. With `color`, the faces that hold a region turn
 red where only `a` has material and green where only `b` has, on both bodies: the faces mostly
 beyond the tolerance (a small change on a large face leaves the face alone), or, for a region
 with none, the face with the largest share.
-That is one undo step; without `color` the command changes nothing.
+That is one undo step; without `color` the command changes nothing. The colours are face
+appearances named *Only in a* and *Only in b*, kept in the design; while a body they colour is
+shown, the key in the view's corner names them in the colours given.
 
 The bodies are meshed within a quarter of the tolerance. The kernel meshes no finer than a
 millionth of a body's size, so keep the tolerance at least twice that (0.02 mm for a part 10 m

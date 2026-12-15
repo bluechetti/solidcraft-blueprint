@@ -115,6 +115,8 @@ impl State {
                     self.doc_version += 1;
                     *self.status = String::from("post settings applied");
                 }
+                // Valid settings (also an empty edit): the area worked.
+                self.clear_reason("Post settings");
                 if self.feedback.as_ref().is_some_and(|(s, _)| *s == ErrorScope::Setup) {
                     self.feedback = None;
                 }
@@ -123,16 +125,16 @@ impl State {
                     self.post_program_folder_named(dir, &program);
                     if self.status.starts_with("Post refused") {
                         if let Some(d) = self.post_dialog.as_mut() {
-                            d.error = Some(self.status.clone());
+                            d.error = Some(crate::status_reasons::word_line("Post refused"));
                         }
                     } else {
                         self.post_dialog = None;
                     }
                 } else if let Some(path) = post_path {
                     self.post_program_path(path);
-                    if let Some(refusal) = &self.post_refusal {
+                    if self.post_refusal.is_some() {
                         if let Some(d) = self.post_dialog.as_mut() {
-                            d.error = Some(refusal.reason.clone());
+                            d.error = Some(crate::status_reasons::word_line("Post refused"));
                         }
                     } else {
                         self.post_dialog = None;
@@ -142,11 +144,10 @@ impl State {
                 }
             }
             Err(err) => {
-                let msg = format!("post settings not applied: {err}");
                 if let Some(d) = self.post_dialog.as_mut() {
-                    d.error = Some(msg.clone());
+                    d.error = Some(crate::status_reasons::word_line("post settings not applied"));
                 }
-                self.refuse(ErrorScope::Setup, msg);
+                self.fail("Post settings", "post settings not applied", err.to_string());
             }
         }
     }
@@ -237,8 +238,11 @@ impl State {
             let text = tool_list_export::csv(&self.world, setup.as_deref());
             let count = tool_list_export::rows(&self.world, setup.as_deref()).len();
             match crate::browser_files::offer(&name, text.as_bytes(), "text/csv") {
-                Ok(()) => *self.status = format!("tool list ({count} tool(s)) saved as {name} (downloaded)"),
-                Err(err) => *self.status = format!("tool list download failed: {err}"),
+                Ok(()) => {
+                self.clear_reason("Export");
+                *self.status = format!("tool list ({count} tool(s)) saved as {name} (downloaded)");
+            }
+                Err(err) => self.fail("Export", "tool list download failed", err.to_string()),
             }
             return;
         }
@@ -259,8 +263,11 @@ impl State {
         let text = tool_list_export::for_path(&self.world, setup, path);
         let count = tool_list_export::rows(&self.world, setup).len();
         match std::fs::write(path, text) {
-            Ok(()) => *self.status = format!("tool list ({count} tool(s)) written to {}", path.display()),
-            Err(err) => *self.status = format!("tool list write failed: {err}"),
+            Ok(()) => {
+                self.clear_reason("Export");
+                *self.status = format!("tool list ({count} tool(s)) written to {}", path.display());
+            }
+            Err(err) => self.fail("Export", "tool list write failed", err.to_string()),
         }
     }
 
@@ -295,8 +302,15 @@ impl State {
         let format = sheet_report::Format::of_path(path);
         let text = sheet_report::render(&self.world, setup, format);
         match std::fs::write(path, text) {
-            Ok(()) => *self.status = format!("job report written to {}", path.display()),
-            Err(err) => *self.status = format!("job report write failed: {err}"),
+            Ok(()) => {
+                self.clear_reason("Export");
+                *self.status = format!("job report written to {}", path.display());
+            }
+            Err(err) => self.fail("Export", "job report write failed", err.to_string()),
         }
     }
 }
+
+#[cfg(test)]
+#[path = "state_setup_post_options_tests.rs"]
+mod reasons_tests;

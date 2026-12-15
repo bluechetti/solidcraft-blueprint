@@ -45,11 +45,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ScanRemeshResult>)
         .params("body?: the scan (default: the selected or only one); with?: [other passes, laid on it] fused in; cell?: length (default the scan's typical edge: the new mesh's edge); sharp?: bool (default false: each vertex where the planes of its cell meet, so sharp edges and corners stay sharp); offset?: length or expression (default 0: the surface made that far off the scan, positive the way its faces point, negative into it, following the design's parameters: a liner, a socket, a nest's clearance; the whole scan only; made as a body of its own, `<scan> Offset`, the scan left as it is); shell?: length or expression (a hollow part that thick: the surface at the offset and, inside it, one that much farther in, facing into the hollow, joined along the scan's open rims, closed and printable: a socket, a liner, a cover; the whole scan only; a body of its own, `<scan> Shell`, the scan left as it is); area: point?: [x,y,z] with grow?: true|degrees or radius?: mm, saved?: kept selection, selected?: true, or area?: {triangles, runs} (default the whole scan; within an area its triangles are made again as even triangles of about cell on the scan, the rest and the area's edge kept, sharp keeping its sharp edges; not with `with`): the scan made again as one even surface from the signed distances of the scans in a narrow band of a grid (overlaps averaged), kept as a Scan Clean step in the timeline (its settings only; in_place?: bool writes the scan back instead), one undo step → body, made? (the offset's or shell's body), with, before, triangles, vertices, cell, sharp, new_rms, new_max, scan_rms, scan_p95, uncovered, feature"),
     CommandSpec::new("scan.register", "Align to Scan", crate::checked!("scan.register", register_scan))
-    .at("SCAN", "ALIGN")
     .icon("align")
     .contract(&REGISTER_CONTRACT)
     .output(output_schema_for::<ScanRegisterResult>)
-    .params("body?: the scan to move (default: the selected mesh body, else with two scans the one inserted last); to?: the scan to lay it on (default: the other, when there are two); search?: bool (default true: from the ways their principal axes and matched surface features lie on each other too, not only from where it lies); ignored?: share 0–0.6 (default 0.2: how much of it may have nothing under it): laid on the other by point-to-plane ICP both ways, trimmed and robust, one undo step kept as a Move → body, to, moved, rms_before, rms_after, matched, start, converged, rival?, feature"),
+    .params("the first scan picked stays put and the next one picked moves onto it, as in scan.align_all and scan.combine (before 2026-12 the first picked moved); body?: the scan to move (default: the second scan selected; with one selected and two scans, the other; with none selected, of two scans the one inserted last); to?: the scan that stays put, the one it is laid on (default: the first scan selected, else of two scans the one inserted first); search?: bool (default true: from the ways their principal axes and matched surface features lie on each other too, not only from where it lies); ignored?: share 0–0.6 (default 0.2: how much of it may have nothing under it): laid on the other by point-to-plane ICP both ways, trimmed and robust, one undo step kept as a Move → body, to, moved, rms_before, rms_after, matched, start, converged, rival?, feature"),
 ];
 
 fn reply<T: serde::Serialize>(r: T) -> Result<Value> {
@@ -61,33 +60,55 @@ fn scans(s: &Session) -> Vec<String> {
     s.model.state().bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect()
 }
 
-/// The scan to move and the scan to lay it on.
+/// The scan to move and the scan it is laid on, which stays put. The first scan picked stays put
+/// and the next one picked moves onto it, as Align All Scans and Combine Scans hold the first
+/// (controls audit 2026-12-10, step 5: the user's choice; the first picked moved before). With
+/// none picked, of two scans the one inserted last moves onto the other. A `body` or `to` named
+/// is taken as named.
 fn pair(s: &Session, p: &Value, cmd: &str) -> Result<(String, String)> {
     let all = scans(s);
     let named = |k: &str| str_(p, k).filter(|b| !b.trim().is_empty()).map(str::to_owned);
-    let selected: Vec<String> = s
-        .selection
-        .iter()
-        .filter_map(|x| match x {
-            Sel::Body { name } | Sel::Face { body: name, .. } | Sel::Edge { body: name, .. } => Some(name.clone()),
+    let mut picked: Vec<String> = Vec::new();
+    for x in &s.selection {
+        if let Sel::Body { name } | Sel::Face { body: name, .. } | Sel::Edge { body: name, .. } = x
+            && all.contains(name)
+            && !picked.contains(name)
+        {
+            picked.push(name.clone());
+        }
+    }
+    match all.as_slice() {
+        [] => return Err(bad(cmd, "the design has no scan: insert two passes with Insert Mesh")),
+        [_] if named("to").is_none() => return Err(bad(cmd, "the design has one scan: insert the other pass to lay it on")),
+        _ => {}
+    }
+    // The one other than `not`, when there is just one.
+    let only_other = |not: &str| -> Option<String> {
+        match all.iter().filter(|n| *n != not).collect::<Vec<_>>().as_slice() {
+            [one] => Some((*one).clone()),
             _ => None,
-        })
-        .filter(|n| all.contains(n))
-        .collect();
-    let moving = match (named("body"), selected.first(), all.as_slice()) {
-        (Some(body), _, _) => body,
-        (None, Some(one), _) => one.clone(),
-        (None, None, [only]) => only.clone(),
-        (None, None, [_, second]) => second.clone(),
-        (None, None, []) => return Err(bad(cmd, "the design has no scan: insert two passes with Insert Mesh")),
-        (None, None, _) => return Err(bad(cmd, "select the scan to move onto another")),
+        }
     };
-    let others: Vec<&String> = all.iter().filter(|n| **n != moving).collect();
-    let to = match (named("to"), others.as_slice()) {
+    let body = named("body");
+    let to = match (named("to"), &body) {
         (Some(to), _) => to,
-        (None, [one]) => (*one).clone(),
-        (None, []) => return Err(bad(cmd, "the design has one scan: insert the other pass to lay it on")),
-        (None, _) => return Err(bad(cmd, "name the scan to lay it on with `to`")),
+        (None, Some(body)) => {
+            picked.iter().find(|n| *n != body).cloned().or_else(|| only_other(body)).ok_or_else(|| bad(cmd, "name the scan to lay it on with `to`"))?
+        }
+        (None, None) => match (picked.first(), all.as_slice()) {
+            (Some(first), _) => first.clone(),
+            (None, [first, _]) => first.clone(),
+            _ => return Err(bad(cmd, "select the scan that stays put, then the one to move onto it")),
+        },
+    };
+    let moving = match body {
+        Some(body) => body,
+        None => picked
+            .iter()
+            .find(|n| **n != to)
+            .cloned()
+            .or_else(|| only_other(&to))
+            .ok_or_else(|| bad(cmd, "select the scan to move after the one that stays put"))?,
     };
     if to == moving {
         return Err(bad(cmd, "a scan cannot be laid onto itself"));
@@ -205,7 +226,7 @@ pub(super) fn remesh_scan(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `wanted`, or with a number after it when a body has that name.
-fn free_body_name(s: &Session, wanted: &str) -> String {
+pub(super) fn free_body_name(s: &Session, wanted: &str) -> String {
     let state = s.model.state();
     (1..).map(|i| if i == 1 { wanted.to_owned() } else { format!("{wanted} {i}") }).find(|n| state.body(n).is_none()).unwrap_or_default()
 }
@@ -308,11 +329,13 @@ pub(super) fn mesh_from_points(s: &mut Session, p: &Value) -> Result<Value> {
     if !(0.0..=1.0).contains(&trim) {
         return Err(bad(cmd, "`trim` is a share from 0 to 1"));
     }
+    let read = solidcraft_profile::span("scan", "mesh from points: the cloud read");
     let spacing = poisson::typical_spacing(&points);
     let thickness = poisson::layer_thickness(&points, spacing);
     let layered = thickness > poisson::LAYERED * spacing;
     // Passes lying millimetres apart, which the layer's thickness cannot see.
     let sheets = normals.as_deref().and_then(|normals| poisson::sheets_apart(&points, normals, spacing));
+    drop(read);
     let asked = p.get("depth").filter(|v| !v.is_null()).is_some();
     let depth = match p.get("depth").filter(|v| !v.is_null()) {
         Some(v) => {

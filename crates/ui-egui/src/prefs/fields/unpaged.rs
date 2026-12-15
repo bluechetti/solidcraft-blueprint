@@ -38,8 +38,23 @@ macro_rules! unpaged_preferences {
             /// Imported theme files (`theme_files`), kept here so they also work in the browser.
             #[serde(deserialize_with = "themes_that_read")]
             custom_themes: Vec<crate::theme_files::ThemeFile> = Vec::new();
+            /// Command dialogs docked beside the navigation bar: per dialog title, "left" or "right" of
+            /// the bar. Set by dropping a dialog by its title next to the bar, removed by dragging it
+            /// away; no Preferences page shows or resets it, like a panel's place.
+            dialog_dock: std::collections::BTreeMap<String, String> = Default::default();
             /// The user has agreed to Open with EasyPrint uploading a model to Printables' servers.
             easyprint_consent: bool = false;
+            /// Retired: Edit Surface put a dragged point onto the scan with the rest held. A saved
+            /// value is folded into `edit_surface_start` once ([`migrate`]) and this is emptied.
+            edit_surface_drags_onto_scan: Option<bool> = None;
+            /// Retired: off, Edit Surface opened on the control net with snapping off. A saved value is
+            /// folded into `edit_surface_start` once ([`migrate`]) and this is emptied.
+            edit_surface_on_surface: Option<bool> = None;
+            /// How Edit Surface starts (controls audit 2026-12-10): its handles, whether a dragged point
+            /// goes onto the scan and what the points round it do. A choice in its options, kept for
+            /// the next time, across restarts too; no Preferences page shows or resets it. The default
+            /// puts a dragged point onto the scan under the pointer, the points round it following.
+            edit_surface_start: crate::dialogs_scan_surface::EditSurfaceStart = Default::default();
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
             /// defaults are restored.
             extrude_last_distance: String = String::new();
@@ -135,6 +150,11 @@ macro_rules! unpaged_preferences {
             /// the arc's centre. Off (the default): the tool is as it always was, its point snaps on the curve and
             /// shows only the pointer's coordinates.
             sketch_arc_tangent_snap: bool = false;
+            /// A new sketch starts with its Sketch Grid off (#28838): the choice made last in an open sketch,
+            /// in the Sketch Palette or with the Display menu's Grid. Each sketch saves its own option, so one
+            /// that is already there keeps it; no Preferences page shows or resets this. Off (the default): a
+            /// new sketch shows its grid.
+            sketch_grid_hidden: bool = false;
             /// While a sketch is edited, clicks, tool picks, snaps and Select Other in the view find only
             /// that sketch's own curves, points and profiles, and an origin axis that is its own x or y
             /// axis (#29459). Project, Intersect, Include 3D Geometry, Project To Surface, Intersection
@@ -208,6 +228,11 @@ macro_rules! unpaged_preferences {
             /// the environment or the organization turns them off. A build without the `usage-stats`
             /// feature keeps the value and does nothing with it.
             usage_statistics: bool = true;
+            /// The side of the navigation bar a command's value box is docked to (#25568): "left",
+            /// "right" or "inward" (above a bar at the bottom, below one at the top); empty: not docked,
+            /// the box opens by its handle. Set by dropping the box near the bar or away from it; no
+            /// Preferences page shows or resets it, like a panel's place.
+            value_box_dock: String = String::new();
             /// A small dot at every vertex wherever edges are drawn (#7834). Off by default: the viewport
             /// draws edges only, as it always has.
             vertex_markers: bool = false;

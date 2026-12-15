@@ -24,10 +24,15 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("scan.fit_features", "F
     .icon("curvature_map")
     .contract(&CONTRACT)
     .output(output_schema_for::<ScanFitFeaturesResult>)
-    .params("scan?: mesh body (default: the selected or only one); body?: the model built from it (default: the only solid body); seconds?: number (default 120: the most spent trying values; it stops between tries); features?: integer (default 12: the most features tried, those holding the most of the model off the scan first): each value of those features (depths, drafts, radii) moved a step each way, again while it helps, and kept only where the scan and the model agree better both ways at the scan's tolerance → scan, body, before {scan, model}, after {scan, model}, changed [{feature, parameter, from, to}], tried, seconds, note")];
+    .params("scan?: mesh body (default: the selected or only one); body?: the model built from it (default: the only solid body); tries?: integer (default 20: the most values tried, the same on every machine); seconds?: number (default 120: a cap on the time spent trying values; it stops between tries); features?: integer (default 12: the most features tried, those holding the most of the model off the scan first): each value of those features (depths, drafts, radii) moved a step each way, again while it helps, and kept only where the scan and the model agree better both ways at the scan's tolerance → scan, body, before {scan, model}, after {scan, model}, changed [{feature, parameter, from, to}], tried, seconds, note")];
 
 /// Most seconds spent, and most features tried, when not given.
 const SECONDS: f64 = 120.0;
+/// Most tries when not given: what makes the search the same on every machine (the time, a cap
+/// past it, is not: a busy machine got through fewer tries and kept other values, the bracket 308
+/// faces one run and 283 another, 2026-12-13). 20: on the bracket 40 tries gained 0.003 points
+/// of the model for 36 s more, 60 nothing more (2026-12-13).
+const TRIES: usize = 20;
 const FEATURES: usize = 12;
 /// A length is moved by this many of the scan's tolerances at a time, an angle by this many
 /// degrees.
@@ -35,10 +40,19 @@ const LENGTH_STEP: f64 = 1.0;
 const ANGLE_STEP: f64 = 0.5;
 /// Most steps one way from where a value stood.
 const MOST_STEPS: usize = 4;
-/// The search stops once a try has taken more than this share of the seconds: a part that takes
-/// that long to build again gets too few tries to gain (a car rim's 121 features, 80 s a try of
-/// 120, two tries in 167 s, none kept, 2026-12-12).
-const MOST_A_TRY: f64 = 0.25;
+/// A value is not tried where each try would build more than this many features again (those
+/// from its feature to the end of the timeline, or to where it is rolled back to): a count, not
+/// a time, so a slower machine tries the same values. A car rim's revolve has 118 after it, 33 to
+/// 80 s a try, and none kept in 167 s (2026-12-12); the bracket's tries build at most 39 rolled
+/// back and 75 for a round's radius (2026-12-13).
+const MOST_REBUILT: usize = 80;
+/// While no value has gained, a value is not tried where each try would build more than this many
+/// edges on a spline or a traced curve again ([`freeform_rebuilt`]): booleans on freeform faces
+/// are where a rebuild's time goes. A car rim's barrel builds 7,233 to 8,743 such edges again (its
+/// hub-hole cuts and patterns on the lofted spokes), 26 to 90 s a try, none kept; the bracket's
+/// tries build at most 2,258, about 1 s, several kept (2026-12-13). Half way, on a log scale,
+/// between the two.
+const MOST_FREEFORM_REBUILT: usize = 4000;
 /// A change is kept when neither side loses more than this share and the two gain at least
 /// twice it together: a sample's own scatter is about a ten-thousandth.
 const NOISE: f64 = 1e-4;
@@ -78,6 +92,26 @@ fn expression(v: f64, angle: bool) -> String {
     if angle { format!("{v} deg") } else { format!("{v} mm") }
 }
 
+/// The edges on a spline or a traced curve that building again from feature `at` makes: each
+/// feature from there that changes a solid counts every such edge of the solid it leaves. A
+/// count, read from the design as it stands, not a time.
+pub(crate) fn freeform_rebuilt(s: &Session, at: usize) -> usize {
+    let results = &s.model.results;
+    let mut edges = 0;
+    for (k, r) in results.iter().enumerate().skip(at) {
+        let before = k.checked_sub(1).and_then(|j| results.get(j));
+        for b in r.state.bodies.iter().filter(|b| !b.body.is_mesh()) {
+            if before.is_some_and(|p| p.state.bodies.iter().any(|q| q.body.same(&b.body))) {
+                continue;
+            }
+            edges += (0..b.body.edge_count())
+                .filter(|&e| matches!(b.body.edge_curve_kind(e), solidcraft_kernel::EdgeCurveKind::Spline | solidcraft_kernel::EdgeCurveKind::Other))
+                .count();
+        }
+    }
+    edges
+}
+
 /// The search over values: each stepped each way while it helps, a step kept only where both
 /// sides agree better.
 struct Search<'a> {
@@ -87,8 +121,15 @@ struct Search<'a> {
     started: std::time::Instant,
     seconds: f64,
     tried: usize,
+    /// The most tries in all.
+    most_tries: usize,
     /// The longest a try has taken, seconds.
     longest: f64,
+    /// The values not tried: each try would build too many features again ([`MOST_REBUILT`]).
+    too_big: std::collections::BTreeSet<String>,
+    /// The values not tried while none had gained, by feature: each try would build too many
+    /// freeform edges again ([`MOST_FREEFORM_REBUILT`]), with the most it would build.
+    costly: BTreeMap<String, (usize, usize)>,
     /// Features failing before any change: a change that makes more fail is never kept.
     failing: usize,
     changed: Vec<ScanFitChange>,
@@ -97,23 +138,38 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
-    /// A try has taken more than [`MOST_A_TRY`] of the time.
-    fn too_slow(&self) -> bool {
-        self.longest > MOST_A_TRY * self.seconds
-    }
 
     /// `trials` searched from `now` (the shares as the design stands); the shares it leaves.
     fn values(&mut self, s: &mut Session, trials: &[&Trial], mut now: ScanFitShares) -> ScanFitShares {
         for t in trials {
+            if s.doc.marker.unwrap_or(s.doc.features.len()).saturating_sub(t.at) > MOST_REBUILT {
+                self.too_big.insert(t.name.clone());
+                continue;
+            }
+            if self.changed.is_empty() {
+                let freeform = freeform_rebuilt(s, t.at);
+                if freeform > MOST_FREEFORM_REBUILT {
+                    let entry = self.costly.entry(t.feature.clone()).or_insert((0, 0));
+                    *entry = (entry.0 + 1, entry.1.max(freeform));
+                    continue;
+                }
+            }
             let mut out_of_time = false;
             let step = if t.angle { ANGLE_STEP } else { LENGTH_STEP * self.tolerance };
             // Where an earlier pass left it.
             let at = self.changed.iter().find(|c| c.parameter == t.name).map_or(t.value, |c| c.to);
             let (mut kept, mut set) = (at, at);
+            // The design at the kept value, with its evaluation: a try that is not kept goes back
+            // to it as it was, its results taken as they were. Setting the value again was an
+            // edit of its own, which built every feature after it again (a car rim's last value
+            // put back: 138 s).
+            let mut at_kept = s.keep_design();
             for way in [1.0, -1.0] {
                 for _ in 0..MOST_STEPS {
-                    // No try begun that would end past the time, or once one has taken too long.
-                    if self.started.elapsed().as_secs_f64() + self.longest > self.seconds || self.too_slow() {
+                    // The tries are the budget, so the same design and scan give the same values on
+                    // any machine however busy; the time is only a cap past them (no try begun that
+                    // would end past it).
+                    if self.tried >= self.most_tries || self.started.elapsed().as_secs_f64() + self.longest > self.seconds {
                         out_of_time = true;
                         break;
                     }
@@ -135,6 +191,7 @@ impl Search<'_> {
                     match measured {
                         Some(after) if better(after, now) => {
                             (kept, now) = (next, after);
+                            at_kept = s.keep_design();
                             // Said as soon as it is kept: the time can run out at the next try.
                             match self.changed.iter_mut().find(|c| c.parameter == t.name) {
                                 Some(c) => c.to = kept,
@@ -153,7 +210,7 @@ impl Search<'_> {
                 }
             }
             if set != kept {
-                let _ = run(s, "parameters.change", json!({"name": t.name, "expression": expression(kept, t.angle)}));
+                s.put_back_design(&at_kept);
             }
             if out_of_time {
                 break;
@@ -161,47 +218,42 @@ impl Search<'_> {
         }
         now
     }
-
-    /// The values changed put back one at a time, the last first, until no more features fail
-    /// than before and both sides agree better than `before`: the shares then, or `None` once
-    /// all are put back. Each try builds the whole design again.
-    fn mend(&mut self, s: &mut Session, before: ScanFitShares) -> Option<ScanFitShares> {
-        while let Some(c) = self.changed.pop() {
-            let angle = self.angles.get(&c.parameter).copied().unwrap_or(false);
-            if run(s, "parameters.change", json!({"name": c.parameter, "expression": expression(c.from, angle)})).is_err() {
-                continue;
-            }
-            if self.changed.is_empty() {
-                return None;
-            }
-            if failing(s) <= self.failing
-                && let Some(after) = shares(s, self.scan, self.body).filter(|after| better(*after, before))
-            {
-                return Some(after);
-            }
-        }
-        None
-    }
-
-    /// Every value changed put back as it was, in one change, and forgotten.
-    fn put_back(&mut self, s: &mut Session) -> Result<()> {
-        if self.changed.is_empty() {
-            return Ok(());
-        }
-        let changes: serde_json::Map<String, Value> = self
-            .changed
-            .iter()
-            .map(|c| (c.parameter.clone(), Value::String(expression(c.from, self.angles.get(&c.parameter).copied().unwrap_or(false)))))
-            .collect();
-        self.changed.clear();
-        run(s, "parameters.change", json!({"changes": changes})).map(|_| ())
-    }
 }
+
+/// The design built again from `original` (as it came) with only the values `changed` keeps, in
+/// one change: one rebuild, which also rolls a rolled-back timeline forward. Putting each tried
+/// value back by its number left a design that rebuilt otherwise than it had (a round re-picked
+/// on a changed body failed on the next full rebuild, the bracket's Fillet from Scan 14.5,
+/// 2026-12-12). Whether it held (no more features failing than `failing`; else the design is left
+/// as it came), and how many seconds it took.
+fn settle(s: &mut Session, original: &crate::KeptDesign, changed: &[ScanFitChange], angles: &BTreeMap<String, bool>, failing0: usize) -> (bool, f64) {
+    let started = std::time::Instant::now();
+    let kept: serde_json::Map<String, Value> =
+        changed.iter().map(|c| (c.parameter.clone(), Value::String(expression(c.to, angles.get(&c.parameter).copied().unwrap_or(false))))).collect();
+    // The design as it came, its results taken as they were ([`Session::put_back_design`]),
+    // then the values kept in one change.
+    s.put_back_design(original);
+    let applied = if kept.is_empty() { Ok(()) } else { run(s, "parameters.change", json!({"changes": kept})).map(|_| ()) };
+    let held = applied.is_ok() && failing(s) <= failing0;
+    if !held {
+        s.put_back_design(original);
+    }
+    (held, started.elapsed().as_secs_f64())
+}
+
+/// The values the pass before the rounds moved are built again with the last left out at most
+/// this many times more (each a rebuild of the whole design) before all are put back.
+const MOST_MENDS: usize = 3;
+
+/// The pass before the rounds leaves this share of the time for the design to be built again
+/// after it: the bracket's rebuild took 22 to 28 s of a 60 s budget (2026-12-13).
+const SETTLE_SHARE: f64 = 0.4;
 
 fn fit_features(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "scan.fit_features";
     let started = std::time::Instant::now();
     let seconds = num(p, "seconds").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(SECONDS);
+    let most_tries = p.get("tries").and_then(Value::as_u64).map_or(TRIES, |n| n as usize);
     let most = p.get("features").and_then(Value::as_u64).map_or(FEATURES, |n| n as usize);
     let (scan, body) = {
         let state = s.model.state();
@@ -234,6 +286,8 @@ fn fit_features(s: &mut Session, p: &Value) -> Result<Value> {
         (scan, body)
     };
     let before = shares(s, &scan, &body).ok_or_else(|| bad(cmd, "the model cannot be measured against the scan"))?;
+    // The design as it came: what is built again at the end with only the values kept.
+    let original = s.keep_design();
     let tolerance = super::tolerance::budget(s, &scan).tolerance;
     // The features holding the most of the model off the scan, from the verdict's own reading.
     let verdict = run(s, "scan.verdict", json!({"scan": scan, "model": body, "form": true}))?;
@@ -317,7 +371,7 @@ fn fit_features(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let mut search = Search { scan: &scan, body: &body, tolerance, started, seconds, tried: 0, longest: 0.0, failing: failing(s), changed: Vec::new(), angles: BTreeMap::new() };
+    let mut search = Search { scan: &scan, body: &body, tolerance, started, seconds, tried: 0, most_tries, longest: 0.0, too_big: std::collections::BTreeSet::new(), costly: BTreeMap::new(), failing: failing(s), changed: Vec::new(), angles: BTreeMap::new() };
     // The values before the rounds first, with the timeline rolled back to just before the first
     // round after them: a value there rebuilt the bracket's 35 rounds on every try (9 s of 11).
     // Then all of it built again and judged as a whole: kept only where both sides agree better
@@ -332,6 +386,9 @@ fn fit_features(s: &mut Session, p: &Value) -> Result<Value> {
     let mut now = before;
     let mut first_pass = String::new();
     let mut rolled_any = false;
+    let mut rebuilt = String::new();
+    // How long building the design again takes: what each pass leaves time for after it.
+    let mut rebuild = 0.0;
     if !shapes.is_empty() {
         // (A marker moved by a nested command is evaluated by the next edit only: refreshed here.)
         let rolled = first_round.is_some_and(|k| run(s, "timeline.roll_to", json!({"position": k})).is_ok());
@@ -339,52 +396,104 @@ fn fit_features(s: &mut Session, p: &Value) -> Result<Value> {
             s.refresh();
             rolled_any = true;
         }
+        // The rolled pass leaves a share of the time for the design to be built again after it.
+        let whole = search.seconds;
+        search.seconds = whole * (1.0 - SETTLE_SHARE);
         let searched = shares(s, &scan, &body).map(|at_start| search.values(s, &early, at_start));
-        if rolled {
-            run(s, "timeline.roll_to", json!({}))?;
-            s.refresh();
+        search.seconds = whole;
+        // Built again as it came with the values kept: the timeline rolled forward in the same
+        // rebuild.
+        let found = search.changed.len();
+        let (mut held, took) = settle(s, &original, &search.changed, &search.angles, search.failing);
+        rebuild = took;
+        let mut after = if held { shares(s, &scan, &body) } else { None };
+        // Where all of them together fail with the rounds, or fit worse, the last moved left out,
+        // one more each time, up to [`MOST_MENDS`] times: on the bracket 40 tries moved 4 values
+        // that together left it worse, where 20 tries moved 2 that held (2026-12-13).
+        let fits = |held: bool, after: Option<ScanFitShares>, now: ScanFitShares| held && after.is_some_and(|a| found == 0 || better(a, now));
+        let mut kept = found;
+        let mut mends = 0;
+        while !fits(held, after, now) && kept > 1 && mends < MOST_MENDS {
+            kept -= 1;
+            mends += 1;
+            held = settle(s, &original, search.changed.get(..kept).unwrap_or_default(), &search.angles, search.failing).0;
+            after = if held { shares(s, &scan, &body) } else { None };
         }
         if let Some(rolled_to) = searched {
-            let found = search.changed.len();
-            let broke = failing(s) > search.failing;
-            match shares(s, &scan, &body) {
-                // Better with the rounds, but a round now fails: the values put back the last
-                // first, until none does.
-                Some(after) if rolled && broke && better(after, now) => match search.mend(s, now) {
-                    Some(mended) => {
-                        first_pass = format!("; before the rounds {found} value(s) moved, {} kept: a round the rest left failing", search.changed.len());
-                        now = mended;
+            match after.filter(|_| fits(held, after, now)) {
+                Some(fitted) => {
+                    search.changed.truncate(kept);
+                    now = fitted;
+                    if kept < found {
+                        first_pass = format!("; before the rounds {found} value(s) moved, {kept} kept: with the rest the design fitted worse or a feature failed");
                     }
-                    None => {
-                        search.put_back(s)?;
-                        first_pass = format!("; before the rounds {found} value(s) moved, put back: each left a round failing");
-                    }
-                },
-                Some(after) if rolled && (broke || !better(after, now)) => {
-                    search.put_back(s)?;
-                    first_pass = format!(
-                        "; before the rounds {found} value(s) moved (the scan {:.1} %, the model {:.1} % without the rounds), put back: with the rounds the scan {:.1} %, the model {:.1} %{}",
-                        100.0 * rolled_to.scan,
-                        100.0 * rolled_to.model,
-                        100.0 * after.scan,
-                        100.0 * after.model,
-                        if broke { ", a round failing" } else { "" }
-                    );
                 }
-                Some(after) => now = after,
-                None => search.put_back(s)?,
+                None => {
+                    if held {
+                        s.put_back_design(&original);
+                    }
+                    search.changed.clear();
+                    first_pass = match after.filter(|_| held) {
+                        Some(after) => format!(
+                            "; before the rounds {found} value(s) moved (the scan {:.1} %, the model {:.1} % without the rounds), put back: with the rounds the scan {:.1} %, the model {:.1} %",
+                            100.0 * rolled_to.scan,
+                            100.0 * rolled_to.model,
+                            100.0 * after.scan,
+                            100.0 * after.model
+                        ),
+                        None => format!("; before the rounds {found} value(s) moved, put back: a feature failed with them"),
+                    };
+                }
             }
         }
     }
-    // Then, as time allows, the same values again with every feature built: without its rounds a
-    // part's edges stand sharp where the scan is round, and a value judged so stops short.
-    if rolled_any {
-        now = search.values(s, &shapes, now);
+    // Then, as time allows, the same values again with every feature built (without its rounds a
+    // part's edges stand sharp where the scan is round, and a value judged so stops short), and
+    // the rounds' radii; time left for one more rebuild after them.
+    search.seconds = (search.seconds - rebuild).max(0.0);
+    let tried_before = search.tried;
+    // Only what the rolled pass could not reach (built after the rounds) and the values it moved
+    // (judged without the rounds, a value stops short of where it fits with them), each try
+    // counted as long as building the design again took: a try with every round built took 22 s
+    // on the bracket, one with the timeline rolled back 3 s (2026-12-13).
+    let moved: Vec<String> = search.changed.iter().map(|c| c.parameter.clone()).collect();
+    let late: Vec<&Trial> =
+        shapes.iter().copied().filter(|t| !rolled_any || first_round.is_some_and(|k| t.at >= k) || moved.contains(&t.name)).collect();
+    let rolled_longest = search.longest;
+    search.longest = search.longest.max(rebuild);
+    if !late.is_empty() {
+        now = search.values(s, &late, now);
     }
+    // A round's radius rebuilds only from the round on: its tries are timed as they go.
+    search.longest = rolled_longest;
     if !blends.is_empty() {
         now = search.values(s, &blends, now);
     }
-    let stalled = if search.too_slow() { format!("; stopped: a try took {:.0} s, too long to try more", search.longest) } else { String::new() };
+    if search.tried > tried_before {
+        let kept = search.changed.len();
+        let (held, _) = settle(s, &original, &search.changed, &search.angles, search.failing);
+        if held {
+            now = shares(s, &scan, &body).unwrap_or(now);
+        } else {
+            if kept > 0 {
+                rebuilt = format!("; the {kept} value(s) kept put back: built again from the design as it came, a feature failed with them");
+            }
+            search.changed.clear();
+            now = before;
+        }
+    }
+    let stalled = if search.too_big.is_empty() {
+        String::new()
+    } else {
+        format!("; {} value(s) not tried: each try would build more than {MOST_REBUILT} features again", search.too_big.len())
+    };
+    let costly: String = search
+        .costly
+        .iter()
+        .map(|(feature, (values, edges))| {
+            format!("; {values} value(s) of {feature} not tried while none had gained: each try would build {edges} edges on a spline or traced curve again (more than {MOST_FREEFORM_REBUILT})")
+        })
+        .collect();
     let (changed, tried) = (search.changed, search.tried);
     let note = format!(
         "{} of {} values tried changed ({} tries in {:.0} s): the scan within the tolerance {:.1} % to {:.1} %, the model {:.1} % to {:.1} %",
@@ -397,7 +506,9 @@ fn fit_features(s: &mut Session, p: &Value) -> Result<Value> {
         100.0 * before.model,
         100.0 * now.model
     ) + first_pass.as_str()
-        + stalled.as_str();
+        + stalled.as_str()
+        + costly.as_str()
+        + rebuilt.as_str();
     serde_json::to_value(ScanFitFeaturesResult { scan: scan.clone(), body: body.clone(), before, after: now, changed, tried, seconds: started.elapsed().as_secs_f64(), note })
         .map_err(|e| EngineError::Other(e.to_string()))
 }

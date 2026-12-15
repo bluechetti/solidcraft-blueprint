@@ -115,6 +115,7 @@ pub fn handles(positions: &[Vec3], triangles: &[[u32; 3]]) -> usize {
 /// The median length of the mesh's edges (0 with none): [`DEFAULT_SIZE_EDGES`] of it is the size
 /// to close handles up to when none is given.
 pub fn median_edge(positions: &[Vec3], triangles: &[[u32; 3]]) -> f64 {
+    let _span = solidcraft_profile::span("scan", "handles: median_edge");
     let mut lengths: Vec<f64> =
         edge_counts(triangles).iter().filter_map(|((a, b), _)| Some(positions.get(*a as usize)?.dist(*positions.get(*b as usize)?))).collect();
     if lengths.is_empty() {
@@ -214,9 +215,33 @@ impl Ord for Front {
     }
 }
 
+/// A hasher for vertex numbers: one multiply, where the standard one (built to resist chosen keys)
+/// took most of a reach's time; the reach's distances do not depend on it (its result is sorted by
+/// vertex). The tunnels' ball search and seeds, 70 s of a water pump's wrap (2026-12-13).
+#[derive(Default)]
+struct VertexHasher(u64);
+
+impl std::hash::Hasher for VertexHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (u64::from(v) ^ self.0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type VertexMap<V> = HashMap<u32, V, std::hash::BuildHasherDefault<VertexHasher>>;
+
 /// The vertices within `reach` of `seed` along the edges, with their distances, sorted by vertex.
 fn reach_of(positions: &[Vec3], topo: &Topo, seed: u32, reach: f64) -> Vec<(u32, f64)> {
-    let mut dist: HashMap<u32, f64> = HashMap::new();
+    let mut dist: VertexMap<f64> = VertexMap::default();
     let mut heap = BinaryHeap::new();
     dist.insert(seed, 0.0);
     heap.push(Front(0.0, seed));
@@ -385,6 +410,7 @@ fn samples(t: [Vec3; 3], spacing: f64) -> Vec<Vec3> {
 /// triangles and positions, `Err` the candidates that failed.
 fn attempt(
     positions: &[Vec3],
+    weld: &[u32],
     triangles: &[[u32; 3]],
     cands: &[Candidate],
     live: &[bool],
@@ -400,6 +426,7 @@ fn attempt(
             owner[v as usize] = g as u32;
         }
     }
+    let _s_pre = solidcraft_profile::span("scan", "attempt: rings");
     let kept: Vec<[u32; 3]> = triangles.iter().zip(&dead).filter(|(_, d)| !**d).map(|(t, _)| *t).collect();
     // Each candidate's loops as rings, from its own triangles' boundary edges as they ran them (the
     // way a triangle closing the hole runs them).
@@ -434,9 +461,11 @@ fn attempt(
             rings.push((g, Ring { points, perimeter, rim: false }));
         }
     }
+    drop(_s_pre);
     let cut = Scan::new(positions, &kept);
     let chosen: Vec<&Ring> = rings.iter().map(|(_, r)| r).collect();
-    let Some(filled) = holes::fill_rings(&cut, &chosen, true) else { return Err((0..cands.len()).filter(|&g| live[g]).collect()) };
+    let Some(filled) = holes::fill_rings_welded(&cut, weld, &chosen, true) else { return Err((0..cands.len()).filter(|&g| live[g]).collect()) };
+    let _s_checks = solidcraft_profile::span("scan", "attempt: checks");
     let mut failed: Vec<usize> = Vec::new();
     // A ring left open: its candidate failed (left in the rings' order, each with its centre).
     for un in &filled.left {
@@ -539,11 +568,14 @@ fn splitting(n: usize, triangles: &[[u32; 3]], cands: &[Candidate], live: &[bool
 /// The scan with its handles in patches at most `settings.max_size` wide closed; `None` when the
 /// settings are out of range or nothing was closed.
 pub fn close(scan: &Scan, settings: &Settings) -> Option<Closed> {
+    let _span = solidcraft_profile::span("scan", "handles: close");
     if !(settings.max_size.is_finite() && settings.max_size > 0.0 && settings.tolerance.is_finite() && settings.tolerance > 0.0) {
         return None;
     }
     let weld = welded(scan.positions);
     let mut positions = scan.positions.to_vec();
+    // The points welded as they grow, for each fill (see [`crate::Welder`]).
+    let mut welder = crate::Welder::new(&positions);
     let mut triangles: Vec<[u32; 3]> = (0..scan.triangle_count())
         .filter_map(|t| {
             scan.corners(t)?;
@@ -551,7 +583,10 @@ pub fn close(scan: &Scan, settings: &Settings) -> Option<Closed> {
             (a != b && b != c && c != a).then_some([a, b, c])
         })
         .collect();
-    let before = handles(&positions, &triangles);
+    let before = {
+        let _s = solidcraft_profile::span("scan", "handles: count");
+        handles(&positions, &triangles)
+    };
     if before == 0 {
         return None;
     }
@@ -567,20 +602,36 @@ pub fn close(scan: &Scan, settings: &Settings) -> Option<Closed> {
         scales.push(max_size);
     }
     let (mut parts, mut closed_handles, mut removed_area) = (0usize, 0usize, 0.0);
+    // The mesh's adjacency, kept from a pass that cut nothing (the mesh is as it was) for the next.
+    let mut kept_topo: Option<Topo> = None;
     for scale in scales {
         if closed_handles >= before {
             break;
         }
         let mut idle = 0;
         for pass in 0..PASSES {
-            let topo = Topo::new(positions.len(), &triangles);
+            let topo = match kept_topo.take() {
+                Some(topo) => topo,
+                None => {
+                    let _s = solidcraft_profile::span("scan", "handles: topo");
+                    Topo::new(positions.len(), &triangles)
+                }
+            };
             let first = pass * positions.len() / PASSES;
-            let centres = seeds(&positions, &topo, 0.25 * scale, first);
+            let centres = {
+                let _s = solidcraft_profile::span("scan", "handles: seeds");
+                seeds(&positions, &topo, 0.25 * scale, first)
+            };
+            let _s_balls = solidcraft_profile::span("scan", "handles: balls");
             let found: Vec<Candidate> = crate::par::map(centres.len(), |i| ball_candidates(&positions, &triangles, &topo, centres[i], 0.5 * scale))
                 .into_iter()
                 .flatten()
                 .collect();
-            let cands = pick(&topo, found, positions.len());
+            drop(_s_balls);
+            let cands = {
+                let _s = solidcraft_profile::span("scan", "handles: pick");
+                pick(&topo, found, positions.len())
+            };
             let mut live = vec![true; cands.len()];
             for g in splitting(positions.len(), &triangles, &cands, &live) {
                 live[g] = false;
@@ -590,7 +641,8 @@ pub fn close(scan: &Scan, settings: &Settings) -> Option<Closed> {
                 if !live.iter().any(|&l| l) {
                     break;
                 }
-                match attempt(&positions, &triangles, &cands, &live, (settings.tolerance, (0.25 * scale).max(settings.tolerance))) {
+                let _s_attempt = solidcraft_profile::span("scan", "handles: attempt");
+                match attempt(&positions, &welder.weld, &triangles, &cands, &live, (settings.tolerance, (0.25 * scale).max(settings.tolerance))) {
                     Ok((p, t)) => {
                         for (_, c) in cands.iter().enumerate().filter(|(g, _)| live[*g]) {
                             parts += 1;
@@ -605,6 +657,7 @@ pub fn close(scan: &Scan, settings: &Settings) -> Option<Closed> {
                                 .sum::<f64>();
                         }
                         (positions, triangles) = (p, t);
+                        welder.extend(&positions);
                         cut = true;
                         break;
                     }
@@ -612,6 +665,7 @@ pub fn close(scan: &Scan, settings: &Settings) -> Option<Closed> {
                 }
             }
             idle = if cut { 0 } else { idle + 1 };
+            kept_topo = (!cut).then_some(topo);
             if idle >= 2 {
                 break;
             }
@@ -723,6 +777,27 @@ mod tests {
         assert_eq!(open, 0, "the result is closed");
         assert!((4.0..60.0).contains(&closed.removed_area), "removed {} mm²", closed.removed_area);
         assert!(close(&scan, &Settings { max_size: 2.0, tolerance: 0.6, edge: None }).is_none());
+    }
+
+    /// The same plate with six tunnels of three sizes through it, closed on one thread and on eight:
+    /// the same points (bit for bit) and triangles in the same order. The candidates are judged
+    /// and the fills found side by side; what is kept, and in what order it is spliced in, must not
+    /// hang on which thread ends first.
+    #[test]
+    fn closing_on_one_thread_or_many_gives_the_same_mesh() {
+        let holes = [(10, 10, 2), (30, 12, 4), (52, 10, 3), (12, 50, 4), (34, 52, 2), (56, 54, 3)];
+        let (p, t) = voxels([72, 72, 4], 0.25, |i, j, _| !holes.iter().any(|&(x, y, w)| (x..x + w).contains(&i) && (y..y + w).contains(&j)));
+        let scan = Scan::new(&p, &t);
+        let settings = Settings { max_size: 5.0, tolerance: 0.6, edge: None };
+        let on = |threads: usize| {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("a pool").install(|| close(&scan, &settings)).expect("closes")
+        };
+        let (one, many) = (on(1), on(8));
+        assert!(one.parts >= 4, "{} parts", one.parts);
+        let bits = |c: &Closed| c.positions.iter().map(|q| [q.x.to_bits(), q.y.to_bits(), q.z.to_bits()]).collect::<Vec<_>>();
+        assert_eq!(bits(&one), bits(&many));
+        assert_eq!(one.triangles, many.triangles);
+        assert_eq!((one.handles_after, one.parts, one.removed_area.to_bits()), (many.handles_after, many.parts, many.removed_area.to_bits()));
     }
 
     #[test]

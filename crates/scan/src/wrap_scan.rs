@@ -244,6 +244,7 @@ fn evenly(n: usize, most: usize) -> Vec<usize> {
 /// the budgets as given would have laid, the third how many reductions were made (the scan's own,
 /// and one for each try taken further from it).
 fn reduce_once(scan: &Scan, tree: &TriangleTree, budget: &[f64], cap: usize) -> Result<(reduce::Reduced, bool, f64, usize, usize), WrapError> {
+    let _span = solidcraft_profile::span("scan", "wrap: reduce_once");
     let held = reduce::Settings { target: 4, max_error: 0.0, keep_rim: true };
     let mut reductions = 1;
     // Patches it would lay: three to a triangle, four to each pair laid as one quad (a little
@@ -350,6 +351,7 @@ const EVEN_ROUNDS: usize = 6;
 /// triangles cannot go round closed: 66 % of that scan within the tolerance, not 58; half the
 /// patches that turn past a right angle.
 fn evened(r: &mut reduce::Reduced, under: &Under) -> Option<usize> {
+    let _span = solidcraft_profile::span("scan", "wrap: evened");
     let had = patches_laid(&r.positions, &r.triangles);
     // Only a reduction that is mostly slivers: one of well-shaped triangles lays the scan as
     // well as its number allows (a closed blob's, 6 to 12 % of them slivers, held 99.5 % of it
@@ -643,6 +645,7 @@ fn solve4(mut m: [[f64; 4]; 4], r: [Vec3; 4]) -> Option<[Vec3; 4]> {
 /// one connected piece.
 /// Bicubic nets (u fastest) as the patches' surfaces.
 fn surfaces(nets: &[[Vec3; 16]]) -> Vec<NurbsSurface> {
+    let _span = solidcraft_profile::span("scan", "wrap: surfaces");
     let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
     nets.iter().filter_map(|net| NurbsSurface::new([3, 3], [knots.clone(), knots.clone()], net, &[1.0; 16]).ok()).collect()
 }
@@ -650,6 +653,7 @@ fn surfaces(nets: &[[Vec3; 16]]) -> Vec<NurbsSurface> {
 /// The layout's quads (four layout points each, and the way the quad faces) and each one's net,
 /// its sides fitted one by one and then its inner points.
 fn layout(under: &Under, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> (Vec<([u32; 4], Vec3)>, Vec<[Vec3; 16]>) {
+    let _span = solidcraft_profile::span("scan", "wrap: layout");
     let cp = positions;
     // Layout points: the coarse corners, then each edge's midpoint, then each triangle's middle.
     let mut points: Vec<Vec3> = cp.to_vec();
@@ -975,6 +979,7 @@ fn eval_d(net: &[Vec3; 16], u: f64, v: f64) -> (Vec3, Vec3, Vec3) {
 /// Each scan point of `sampled` on the patch nearest it, and its place there moved to its foot:
 /// (patch, u, v, point). Points farther than `reach` from every patch are left out.
 fn feet(scan: &Scan, nets: &[[Vec3; 16]], sampled: &[usize], reach: f64) -> Vec<(usize, f64, f64, Vec3)> {
+    let _span = solidcraft_profile::span("scan", "wrap: feet");
     const G: usize = 6;
     let mut positions = Vec::with_capacity(nets.len() * (G + 1) * (G + 1));
     let mut triangles = Vec::with_capacity(nets.len() * G * G * 2);
@@ -1054,6 +1059,7 @@ fn solve_network(
     stiff: &[f64],
     aspect: &[[f64; 3]],
 ) -> Option<Vec<Vec3>> {
+    let _span = solidcraft_profile::span("scan", "wrap: solve_network");
     let n = ids.len();
     let mut blocks = vec![[[0.0f64; 16]; 16]; n];
     let mut rhs = vec![[Vec3::ZERO; 16]; n];
@@ -1149,6 +1155,8 @@ fn solve_network(
 /// bending. `None` when it cannot be solved. Laid from `nets` (as [`layout`] fitted them), which it
 /// starts from and is held lightly to.
 fn refit(scan: &Scan, quads: &[([u32; 4], Vec3)], nets: &[[Vec3; 16]], sampled: &[usize], tolerance: f64) -> Option<Vec<[Vec3; 16]>> {
+    let _span = solidcraft_profile::span("scan", "wrap: refit");
+    let mut answers = NetAnswers::default();
     if quads.len() != nets.len() || nets.is_empty() {
         return None;
     }
@@ -1189,7 +1197,7 @@ fn refit(scan: &Scan, quads: &[([u32; 4], Vec3)], nets: &[[Vec3; 16]], sampled: 
         } else {
             // The places are kept; the nets that fold or that the kernel's check would refuse, and
             // those round them, are made stiffer.
-            let folded: Vec<usize> = sound_nets(&current).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
+            let folded: Vec<usize> = sound_nets_known(&current, &mut answers).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
             if folded.is_empty() {
                 break;
             }
@@ -1209,7 +1217,7 @@ fn refit(scan: &Scan, quads: &[([u32; 4], Vec3)], nets: &[[Vec3; 16]], sampled: 
     // its sides made straight (they are shared: the nets beside them are checked again).
     let mut laid_coons = vec![false; nets.len()];
     for _ in 0..=MEND_ROUNDS {
-        let folded: Vec<usize> = sound_nets(&current).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
+        let folded: Vec<usize> = sound_nets_known(&current, &mut answers).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
         if folded.is_empty() {
             return Some(current);
         }
@@ -1239,7 +1247,7 @@ fn refit(scan: &Scan, quads: &[([u32; 4], Vec3)], nets: &[[Vec3; 16]], sampled: 
     // their fit (two of a wrap's 30,853 folded still, and all of it was laid unfitted).
     let mut before: Vec<usize> = Vec::new();
     for _ in 0..UNFIT_ROUNDS {
-        let folded: Vec<usize> = sound_nets(&current).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
+        let folded: Vec<usize> = sound_nets_known(&current, &mut answers).iter().enumerate().filter(|(_, ok)| !**ok).map(|(k, _)| k).collect();
         if folded.is_empty() {
             return Some(current);
         }
@@ -1259,7 +1267,7 @@ fn refit(scan: &Scan, quads: &[([u32; 4], Vec3)], nets: &[[Vec3; 16]], sampled: 
     // A net laid as before the fit that is still not sound (a layout's inner row doubling back on
     // a patch 0.06 mm across, a water pump's wrap, 2026-12-10) has its own four inner points laid
     // as the Coons net of its sides: no neighbour shares them.
-    for (k, ok) in sound_nets(&current).into_iter().enumerate() {
+    for (k, ok) in sound_nets_known(&current, &mut answers).into_iter().enumerate() {
         let (false, Some(id), Some(net)) = (ok, ids.get(k), current.get(k)) else { continue };
         let row = |a: usize| [net[a], net[a + 1], net[a + 2], net[a + 3]];
         let col = |a: usize| [net[a], net[a + 4], net[a + 8], net[a + 12]];
@@ -1269,7 +1277,7 @@ fn refit(scan: &Scan, quads: &[([u32; 4], Vec3)], nets: &[[Vec3; 16]], sampled: 
         }
     }
     current = ids.iter().map(|id| std::array::from_fn(|k| x[id[k]])).collect();
-    regular_nets(&current).iter().all(|ok| *ok).then_some(current)
+    regular_nets_known(&current, &mut answers).iter().all(|ok| *ok).then_some(current)
 }
 
 /// The most a net's bending along one direction is weighed against a square net's ([`bend_shape`]).
@@ -1330,14 +1338,11 @@ const REGULAR_BUDGET: usize = 1_000;
 /// threads. Where the kernel cannot say, a net counts as regular: sewing asks again with the
 /// kernel's whole budget, and refuses a folded patch by name.
 fn regular_nets(nets: &[[Vec3; 16]]) -> Vec<bool> {
-    const BATCH: usize = 256;
-    let batches = nets.len().div_ceil(BATCH);
-    let answers: Vec<Vec<bool>> = par::map(batches, |b| {
-        let part = nets.get(b * BATCH..((b + 1) * BATCH).min(nets.len())).unwrap_or_default();
+    let _span = solidcraft_profile::span("scan", "wrap: regular_nets");
+    in_groups(nets, |part| {
         let surfaces: Vec<solidcore_record::brep::Surface> = part.iter().map(bicubic_record).collect();
-        solidcraft_kernel::services::surface::regular_within(&surfaces, REGULAR_BUDGET).unwrap_or_else(|_| vec![true; part.len()])
-    });
-    answers.into_iter().flatten().collect()
+        solidcraft_kernel::services::surface::regular_within(&surfaces, REGULAR_BUDGET)
+    })
 }
 
 /// Two successive steps of a net's row or column of control points double back when they lean
@@ -1384,24 +1389,97 @@ const CURL: f64 = 1e-3;
 /// batches across the threads. Where the kernel cannot say, a net counts as sound, as in
 /// [`regular_nets`].
 fn uncurled_nets(nets: &[[Vec3; 16]]) -> Vec<bool> {
-    const BATCH: usize = 256;
-    let batches = nets.len().div_ceil(BATCH);
-    let answers: Vec<Vec<bool>> = par::map(batches, |b| {
-        let part = nets.get(b * BATCH..((b + 1) * BATCH).min(nets.len())).unwrap_or_default();
+    let _span = solidcraft_profile::span("scan", "wrap: uncurled_nets");
+    in_groups(nets, |part| {
         let surfaces: Vec<solidcore_record::brep::Surface> = part.iter().map(bicubic_record).collect();
         let radii: Vec<f64> = part
             .iter()
             .map(|n| CURL * [(0, 3), (3, 15), (15, 12), (12, 0)].iter().map(|&(a, b)| (n[b] - n[a]).len()).fold(f64::INFINITY, f64::min))
             .collect();
-        solidcraft_kernel::services::surface::regular_to_radius_within(&surfaces, &radii, REGULAR_BUDGET).unwrap_or_else(|_| vec![true; part.len()])
-    });
-    answers.into_iter().flatten().collect()
+        solidcraft_kernel::services::surface::regular_to_radius_within(&surfaces, &radii, REGULAR_BUDGET)
+    })
 }
+
+/// Nets asked about in groups of [`NET_GROUP`]: where the kernel cannot say for one net of a
+/// group, every net of the group counts as sound (sewing asks again with the kernel's whole
+/// budget). Each group is asked in chunks of [`NET_CHUNK`] side by side, so the threads stay busy
+/// to the end (a group of 256 as one task left half of them idle at the tail of each of a fit's
+/// 46 asks, 2026-12-13); a net's answer is its own, so the answers are those of a group asked
+/// whole.
+fn in_groups<E>(nets: &[[Vec3; 16]], ask: impl Fn(&[[Vec3; 16]]) -> Result<Vec<bool>, E> + Sync + Send) -> Vec<bool> {
+    let chunks = nets.len().div_ceil(NET_CHUNK);
+    let answers: Vec<Option<Vec<bool>>> = par::map(chunks, |c| {
+        let part = nets.get(c * NET_CHUNK..((c + 1) * NET_CHUNK).min(nets.len())).unwrap_or_default();
+        ask(part).ok().filter(|a| a.len() == part.len())
+    });
+    let per_group = NET_GROUP / NET_CHUNK;
+    let mut out = Vec::with_capacity(nets.len());
+    for (g, group) in answers.chunks(per_group).enumerate() {
+        let len = nets.len().min((g + 1) * NET_GROUP) - g * NET_GROUP;
+        if group.iter().all(Option::is_some) {
+            out.extend(group.iter().flatten().flatten().copied());
+        } else {
+            out.extend(std::iter::repeat_n(true, len));
+        }
+    }
+    out
+}
+
+/// See [`in_groups`].
+const NET_GROUP: usize = 256;
+const NET_CHUNK: usize = 32;
 
 /// Whether each net is one the fit keeps as it is: regular and not curled ([`uncurled_nets`]),
 /// and taken by the kernel's check ([`checks_out`]).
+#[cfg(test)]
 fn sound_nets(nets: &[[Vec3; 16]]) -> Vec<bool> {
-    uncurled_nets(nets).into_iter().zip(nets).map(|(sound, net)| sound && checks_out(net)).collect()
+    sound_nets_known(nets, &mut NetAnswers::default())
+}
+
+/// The kernel's answers for nets already asked about, by each net's control points bit for bit:
+/// a fit's rounds ask again of every net while only those it moved have changed (a water pump's
+/// refit asked 48 times of 12,000 nets, 74 s, 2026-12-13). A net's answer is its own (the kernel
+/// examines each within its own budget), so the answers are those asked afresh.
+#[derive(Default)]
+struct NetAnswers {
+    regular: HashMap<[u64; 48], bool>,
+    uncurled: HashMap<[u64; 48], bool>,
+}
+
+fn net_key(net: &[Vec3; 16]) -> [u64; 48] {
+    std::array::from_fn(|i| {
+        let p = net[i / 3];
+        [p.x, p.y, p.z][i % 3].to_bits()
+    })
+}
+
+/// `ask` of the nets not yet in `known` (each once, in their order), then every net's answer.
+fn known_answers(nets: &[[Vec3; 16]], known: &mut HashMap<[u64; 48], bool>, ask: impl Fn(&[[Vec3; 16]]) -> Vec<bool>) -> Vec<bool> {
+    let keys: Vec<[u64; 48]> = nets.iter().map(net_key).collect();
+    let mut fresh: Vec<usize> = Vec::new();
+    let mut seen: std::collections::HashSet<[u64; 48]> = std::collections::HashSet::new();
+    for (k, key) in keys.iter().enumerate() {
+        if !known.contains_key(key) && seen.insert(*key) {
+            fresh.push(k);
+        }
+    }
+    if !fresh.is_empty() {
+        let asked: Vec<[Vec3; 16]> = fresh.iter().map(|&k| nets[k]).collect();
+        for (&k, answer) in fresh.iter().zip(ask(&asked)) {
+            known.insert(keys[k], answer);
+        }
+    }
+    keys.iter().map(|key| known.get(key).copied().unwrap_or(true)).collect()
+}
+
+/// [`regular_nets`], asking only of nets not asked about before.
+fn regular_nets_known(nets: &[[Vec3; 16]], answers: &mut NetAnswers) -> Vec<bool> {
+    known_answers(nets, &mut answers.regular, regular_nets)
+}
+
+/// [`sound_nets`], asking only of nets not asked about before.
+fn sound_nets_known(nets: &[[Vec3; 16]], answers: &mut NetAnswers) -> Vec<bool> {
+    known_answers(nets, &mut answers.uncurled, uncurled_nets).into_iter().zip(nets).map(|(sound, net)| sound && checks_out(net)).collect()
 }
 
 /// A bicubic net (u fastest) as the record's surface: one Bézier patch on [0, 1]².
@@ -1416,6 +1494,7 @@ fn bicubic_record(net: &[Vec3; 16]) -> solidcore_record::brep::Surface {
 /// crosses a crease), both sides are made straight: the corner keeps its chords' angle, which the
 /// mesher can fill. The sides are shared, so both patches on each side see the same curve.
 fn straighten_sharp_corners(curve: &mut HashMap<(u32, u32), [Vec3; 4]>, quads: &[([u32; 4], Vec3)], placed: &[Vec3]) {
+    let _span = solidcraft_profile::span("scan", "wrap: straighten_sharp_corners");
     let at = |v: u32| placed.get(v as usize).copied().unwrap_or(Vec3::ZERO);
     let angle = |u: Vec3, v: Vec3| {
         let l = u.len() * v.len();
@@ -1475,6 +1554,7 @@ fn edge_faces(triangles: &[[u32; 3]]) -> HashMap<(u32, u32), Vec<usize>> {
 /// the longest side of each long needle left split at a point of the scan (a thin strip such as a
 /// rounded rim gets points along it). Rounds until nothing changes.
 fn tidy(positions: &mut [Vec3], triangles: &mut Vec<[u32; 3]>, under: &Under, tolerance: f64, poor_only: bool) {
+    let _span = solidcraft_profile::span("scan", "wrap: tidy");
     let poor = |c: [Vec3; 3]| shape(c) < DEGENERATE || smallest_angle(c) < MIN_ANGLE;
     let on_scan = |p: Vec3| under.tree.nearest(p).is_some_and(|(d, _)| d <= tolerance);
     let corners = |positions: &[Vec3], t: [u32; 3]| t.map(|i| positions.get(i as usize).copied().unwrap_or(Vec3::ZERO));
@@ -1582,6 +1662,7 @@ fn tidy(positions: &mut [Vec3], triangles: &mut Vec<[u32; 3]>, under: &Under, to
 /// touches turns over or grows worse in shape below [`NEEDLE`], every such face's middle lies
 /// within the tolerance of the scan, and the old place is still covered.
 fn relax(positions: &mut [Vec3], triangles: &[[u32; 3]], under: &Under, tolerance: f64) -> bool {
+    let _span = solidcraft_profile::span("scan", "wrap: relax");
     let n = positions.len();
     let mut around: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (t, tri) in triangles.iter().enumerate() {
@@ -1941,6 +2022,7 @@ fn layout_unfair(under: &Under, positions: &[Vec3], triangles: &[[u32; 3]], part
 /// most `room` triangles, so the patches stay within the most allowed. Rounds until none is unfair
 /// or [`FAIR_ROUNDS`]; how many triangles are still unfair.
 fn fair_corners(positions: &mut Vec<Vec3>, triangles: &mut Vec<[u32; 3]>, under: &Under, tolerance: f64, room: usize) -> usize {
+    let _span = solidcraft_profile::span("scan", "wrap: fair_corners");
     // The triangles splits may add: a split adds one for each face on its side (two, or one on
     // the rim), about three patches each.
     let mut room = room;
@@ -2253,6 +2335,7 @@ fn fair_corners(positions: &mut Vec<Vec3>, triangles: &mut Vec<[u32; 3]>, under:
 /// condition), no point on the open rim moves, no face is turned over or left poorer than it was,
 /// the faces it changes stay on the scan, and the old point is still covered.
 fn collapse_degenerate(positions: &[Vec3], triangles: &mut Vec<[u32; 3]>, under: &Under, tolerance: f64) -> bool {
+    let _span = solidcraft_profile::span("scan", "wrap: collapse_degenerate");
     let corners = |t: [u32; 3]| t.map(|i| positions.get(i as usize).copied().unwrap_or(Vec3::ZERO));
     let on_scan = |p: Vec3| under.tree.nearest(p).is_some_and(|(d, _)| d <= tolerance);
     let point = |v: u32| positions.get(v as usize).copied().unwrap_or(Vec3::ZERO);
@@ -2426,6 +2509,7 @@ pub fn wrap(scan: &Scan, settings: &Settings) -> Result<Wrap, WrapError> {
 /// [`wrap`] of the scan as it is, never of a reduction of it ([`thinned`]): for a caller that
 /// asked [`thinned`] itself.
 pub fn wrap_whole(scan: &Scan, settings: &Settings) -> Result<Wrap, WrapError> {
+    let _span = solidcraft_profile::span("scan", "wrap: wrap_whole");
     wrap_on(scan, scan, settings, 0)
 }
 
@@ -2455,6 +2539,7 @@ const THIN_OVER: usize = 4;
 /// of the scan within the tolerance for 42 % (99 % of it within 4.7 mm for 14.4 mm). `None`
 /// where the tolerance is within reach or nearly: that scan is wrapped as it always was.
 pub fn thinned(scan: &Scan, settings: &Settings) -> Option<Thinned> {
+    let _span = solidcraft_profile::span("scan", "wrap: thinned");
     let tol = settings.tolerance;
     if !(tol.is_finite() && tol > 0.0) || scan.triangle_count() == 0 {
         return None;
@@ -2474,6 +2559,7 @@ pub fn thinned(scan: &Scan, settings: &Settings) -> Option<Thinned> {
 /// `wanted` is about how many patches the tolerance asks for ([`Thinned::wanted`]). `None` when
 /// the most patches did not bound the wrap after all: the scan is then wrapped by [`wrap`].
 pub fn wrap_fitted(reduced: &Scan, scan: &Scan, settings: &Settings, wanted: usize) -> Result<Option<Wrap>, WrapError> {
+    let _span = solidcraft_profile::span("scan", "wrap: wrap_fitted");
     let w = wrap_on(reduced, scan, settings, wanted)?;
     Ok(w.coarse.capped.then_some(w))
 }
@@ -2502,6 +2588,7 @@ fn wrap_on(scan: &Scan, fit: &Scan, settings: &Settings, wanted_at_least: usize)
 /// first the cap is kept and the triangles go to the surface: 26,402 patches held 70.5 % of it
 /// within 0.1 mm and 99 % within 2.14 mm, where 30,853 had held 57.6 % and 8.2 mm.
 fn without_small_holes(scan: &Scan, cap: usize) -> Option<(Vec<Vec3>, Vec<[u32; 3]>, usize)> {
+    let _span = solidcraft_profile::span("scan", "wrap: without_small_holes");
     let whole: f64 = (0..scan.triangles.len()).filter_map(|t| scan.corners(t)).map(|[a, b, c]| (b - a).cross(c - a).len() / 2.0).sum();
     let triangles = (cap * 2 / 5).max(1);
     let side = (whole / triangles as f64 * 4.0 / 3f64.sqrt()).sqrt();
@@ -2525,6 +2612,7 @@ fn wrap_core(
     closed: usize,
     may_close: bool,
 ) -> Result<Wrap, WrapError> {
+    let _span = solidcraft_profile::span("scan", "wrap: wrap_core");
     let tol = settings.tolerance;
     if !(tol.is_finite() && tol > 0.0) || !(settings.share > 0.0 && settings.share <= 1.0) {
         return Err(WrapError::Input("the tolerance must be above zero and the share in (0, 1]"));
@@ -2709,6 +2797,7 @@ fn overfull_side(positions: &[Vec3], triangles: &[[u32; 3]]) -> Option<Vec3> {
 
 /// The sampled scan points' distances to the patches, each patch drawn as a 6 × 6 grid of triangles.
 fn distances(scan: &Scan, faces: &[NurbsSurface], sampled: &[usize]) -> Vec<f64> {
+    let _span = solidcraft_profile::span("scan", "wrap: distances");
     const G: usize = 6;
     let mut positions = Vec::with_capacity(faces.len() * (G + 1) * (G + 1));
     let mut triangles = Vec::with_capacity(faces.len() * G * G * 2);

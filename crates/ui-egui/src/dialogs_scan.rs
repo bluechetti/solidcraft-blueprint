@@ -70,8 +70,8 @@ struct Preview {
     dots: Arc<Vec<u8>>,
 }
 
-/// The dialogs for Stand on Base, and for Find Symmetry and Square Up (one dialog, its OK set to
-/// keep the plane or to square the scan to it).
+/// The dialogs for Stand on Base, and for Find Symmetry and Square to Symmetry (one dialog, its
+/// OK set to keep the plane or to square the scan to it).
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     match id {
         // Pressed again while the scan stands where it was put, the next base is offered.
@@ -87,13 +87,40 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             };
             // Completing is a guess that the two sides are alike: the colouring shows whether they are.
             // A plane picked is the mirror plane, used as it is.
+            // And the scan it mirrors: the one selected, else the largest (with two scans the
+            // dialog had no way to choose, controls audit 2026-12-10, problem 6).
+            let mut scan = SelInput::new("Scan", crate::selection::BODIES, false);
+            scan.items = chosen_scan(app).map(|name| Sel::Body { name }).into_iter().collect();
             Some((
                 Kind::ScanSymmetry(Symmetry { square, colour: square == COMPLETE, ..Symmetry::default() }),
-                vec![SelInput::new("Plane", PLANES, false)],
+                vec![SelInput::new("Plane", PLANES, false), scan],
             ))
         }
         _ => None,
     }
+}
+
+/// The scan a Symmetry dialog starts on: the scan selected (a body, or a face of it), else the one
+/// with the most triangles.
+fn chosen_scan(app: &SolveApp) -> Option<String> {
+    let state = app.session.model.state();
+    let is_scan = |n: &str| state.body(n).is_some_and(|b| b.body.is_mesh());
+    let selected = app.session.selection.iter().find_map(|s| match s {
+        Sel::Body { name } | Sel::Face { body: name, .. } if is_scan(name) => Some(name.clone()),
+        _ => None,
+    });
+    selected.or_else(|| {
+        state.bodies.iter().filter_map(|b| Some((b.body.kept_mesh()?.triangles.len(), &b.name))).max_by_key(|(n, _)| *n).map(|(_, name)| name.clone())
+    })
+}
+
+/// The scan the Symmetry dialog's Scan input holds, when it is one.
+fn scan_input(app: &SolveApp, inputs: &[SelInput]) -> Option<String> {
+    let state = app.session.model.state();
+    inputs.get(1)?.items.iter().rev().find_map(|x| match x {
+        Sel::Body { name } if state.body(name).is_some_and(|b| b.body.is_mesh()) => Some(name.clone()),
+        _ => None,
+    })
 }
 
 fn tr(text: &str) -> &str {
@@ -210,8 +237,8 @@ pub(crate) fn gpu_marks(app: &SolveApp) -> Option<GpuCloud> {
     })
 }
 
-/// The Symmetry dialog (Find Symmetry, Square Up): the mirror plane found is drawn as a sheet over
-/// the scan, clipped to the scan's box. With "Draw a guide" on, the next drag in the view draws a
+/// The Symmetry dialog (Find Symmetry, Square to Symmetry): the mirror plane found is drawn as a
+/// sheet over the scan, clipped to the scan's box. With "Draw a guide" on, the next drag in the view draws a
 /// line along where the plane runs (free, in the air, its ends at the depth of the scan's middle):
 /// the plane through it and the way it was seen from is searched near, as SurfaceCraft's Sketch
 /// Guide does, and the view is for turning again. OK keeps the plane or squares the scan to it.
@@ -230,12 +257,35 @@ pub struct Symmetry {
     guide: Option<[Vec3; 3]>,
     /// A guide being dragged, on the screen.
     dragging: Option<(egui::Pos2, egui::Pos2)>,
+    /// Editing a Mirror Fill step: the plane it was saved with (point, normal, in the world), used
+    /// while no plane is picked and no guide drawn.
+    pub saved: Option<(Vec3, Vec3)>,
+    /// And the reach it was saved with (mm), sent again on OK.
+    pub reach: Option<f64>,
     found: Option<Found>,
 }
 
+/// The Symmetry dialog set to the Mirror Fill step being edited: On OK completes, in the step's
+/// plane turned from the scan's own frame into the world by `frame` (where the scan's component is
+/// placed, as the command turned it the other way), with the step's reach.
+pub fn refill(k: &mut Symmetry, step: &solidcraft_engine::doc::scan_clean::CleanStep, frame: Option<&solidcraft_engine::doc::Mat>) {
+    let solidcraft_engine::doc::scan_clean::CleanStep::MirrorFill { point, normal, reach } = step else { return };
+    let (point, normal) = (Vec3::new(point[0], point[1], point[2]), Vec3::new(normal[0], normal[1], normal[2]));
+    let point = frame.map_or(point, |m| solidcraft_engine::doc::apply_point(m, point));
+    let normal = frame.map_or(normal, |m| solidcraft_engine::doc::apply_vector(m, normal));
+    k.square = COMPLETE;
+    k.colour = true;
+    k.saved = Some((point, normal.normalized().unwrap_or(normal)));
+    k.reach = *reach;
+}
+
+/// What a Symmetry search was made for: the guide, the design, the plane picked, whether OK
+/// completes, the scan, and the plane a step edited was saved with.
+type FoundKey = (Option<[[u64; 3]; 3]>, u64, Option<[[u64; 3]; 2]>, bool, Option<String>, Option<[[u64; 3]; 2]>);
+
 #[derive(Clone, Debug)]
 struct Found {
-    key: (Option<[[u64; 3]; 3]>, u64, Option<[[u64; 3]; 2]>, bool),
+    key: FoundKey,
     body: Option<(String, Vec3, Vec3)>,
     mirror: Result<ScanMirror, String>,
     /// The plane picked and used as it is, by name.
@@ -320,14 +370,24 @@ fn search(app: &SolveApp, k: &mut Symmetry, inputs: &[SelInput]) {
         .first()
         .and_then(|i| i.items.iter().rev().find_map(|x| if let Sel::Plane { name, .. } = x { Some(name.clone()) } else { None }))
         .and_then(|name| solidcraft_engine::cmd::scan::named_plane(&app.session, &name).map(|(p, n)| (name, p, n)));
-    let key = (k.guide.map(|g| g.map(bits)), app.session.revision, picked.as_ref().map(|(_, p, n)| [bits(*p), bits(*n)]), k.square == COMPLETE);
+    let scan = scan_input(app, inputs);
+    let key = (
+        k.guide.map(|g| g.map(bits)),
+        app.session.revision,
+        picked.as_ref().map(|(_, p, n)| [bits(*p), bits(*n)]),
+        k.square == COMPLETE,
+        scan.clone(),
+        k.saved.map(|(p, n)| [bits(p), bits(n)]),
+    );
     if k.found.as_ref().is_some_and(|f| f.key == key) {
         return;
     }
-    let body = scan_box(&app.session, None).ok();
+    let body = scan_box(&app.session, scan.as_deref()).ok();
     let on = body.as_ref().map(|b| b.0.as_str());
-    let mirror = match &picked {
-        Some((_, point, normal)) => solidcraft_engine::cmd::scan::mirror_preview(&app.session, on, *point, *normal, k.square == COMPLETE),
+    // A plane picked, else a guide drawn, else the plane a step edited was saved with, else found.
+    let given = picked.as_ref().map(|(_, p, n)| (*p, *n)).or(k.saved.filter(|_| k.guide.is_none()));
+    let mirror = match given {
+        Some((point, normal)) => solidcraft_engine::cmd::scan::mirror_preview(&app.session, on, point, normal, k.square == COMPLETE),
         None => symmetry_preview(&app.session, on, k.guide, k.square == COMPLETE),
     }
     .map_err(|e| e.to_string());
@@ -409,6 +469,10 @@ pub fn symmetry_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut Symmetry, inputs
     }
     // The Plane row above takes an origin or construction plane picked; until one is, say so.
     if k.found.as_ref().is_none_or(|f| f.plane.is_none()) {
+        // Editing a Mirror Fill step: say it mirrors where it did until another plane is given.
+        if k.saved.is_some() && k.guide.is_none() {
+            ui_kit::text(ui, ids("ui.scan_symmetry_saved_plane"), ui_kit::Text::Note("scan_symmetry_saved_plane"));
+        }
         ui_kit::text(ui, ids("ui.scan_symmetry_plane_hint"), ui_kit::Text::Hint("scan_symmetry_plane_hint"));
     }
     form_row(ui, ids("ui.scan_symmetry_draw"), |ui| check(ui, &mut k.drawing));
@@ -451,6 +515,10 @@ pub fn symmetry_commands(k: &Symmetry) -> Result<Vec<(String, Value)>, String> {
     }
     // The plane shown is the one OK uses, however much of the scan matches it.
     params.insert("plane".into(), json!({"point": mirror.point, "normal": mirror.normal}));
+    // A Mirror Fill step edited keeps the reach it was made with.
+    if let Some(reach) = k.reach.filter(|_| k.square == COMPLETE) {
+        params.insert("reach".into(), json!(format!("{reach} mm")));
+    }
     Ok(vec![(symmetry_command(k).into(), Value::Object(params))])
 }
 
@@ -784,7 +852,7 @@ mod tests {
 
     /// Complete by Mirroring opens Symmetry with the scan coloured by mismatch, on the plane it finds
     /// by itself; the corner the scan missed (X beyond 45, Y beyond 12) lands on nothing, and OK adds
-    /// it back from the other side as a body of its own.
+    /// it back from the other side, to the scan itself.
     #[test]
     fn complete_by_mirroring_colours_the_mismatch_and_adds_what_was_missed() {
         let mut h = crate::scenario::Harness::new();
@@ -806,9 +874,33 @@ mod tests {
         h.settle();
         assert!(h.app.dialog.is_none() && gpu_mismatch(&h.app).is_none());
         let state = h.app.session.model.state();
-        let fill = state.bodies.iter().find(|b| b.name.ends_with("Mirror Fill")).expect("the fill, a body of its own");
-        let (positions, _) = fill.body.triangle_mesh().expect("a mesh");
-        assert!(!positions.is_empty() && positions.iter().all(|p| p.x > 44.0 && p.y > 11.0), "only the corner the scan missed");
+        let scans: Vec<_> = state.bodies.iter().filter(|b| b.body.is_mesh()).collect();
+        assert_eq!(scans.len(), 1, "added to the scan, no body of its own");
+        let (positions, _) = scans[0].body.triangle_mesh().expect("a mesh");
+        assert!(positions.iter().any(|p| p.x > 59.0 && p.y > 19.0), "the corner the scan missed is there now");
+    }
+
+    /// With two scans, Symmetry starts on the one selected, in its Scan input, and works on that
+    /// one: OK names it, and the other is left alone (with two it could not choose, and failed).
+    #[test]
+    fn symmetry_works_on_the_scan_in_its_scan_input() {
+        let mut h = crate::scenario::Harness::new();
+        for (file, at) in [("a.stl", 0.0), ("b.stl", 200.0)] {
+            let path = h.dir.join(file);
+            let boxes = [([at - 40.0, -20.0, 0.0], [at + 40.0, 20.0, 30.0])];
+            std::fs::write(&path, boxes_stl_keeping(&boxes, 12, |_| true)).unwrap();
+            h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+        }
+        let scans: Vec<String> = h.app.session.model.state().bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect();
+        assert_eq!(scans.len(), 2);
+        h.app.run("select.set", json!({"items": [serde_json::to_value(Sel::Body { name: scans[1].clone() }).unwrap()]})).unwrap();
+        h.app.start("scan.symmetry");
+        let held = h.app.dialog.as_ref().map(|d| d.inputs[1].items.clone()).unwrap_or_default();
+        assert_eq!(held, vec![Sel::Body { name: scans[1].clone() }], "the Scan input holds the scan selected");
+        h.frames(3);
+        let commands = h.app.dialog.as_ref().and_then(|d| if let Kind::ScanSymmetry(k) = &d.kind { symmetry_commands(k).ok() } else { None });
+        let (_, params) = commands.and_then(|c| c.into_iter().next()).expect("OK's command: a plane found on that scan");
+        assert_eq!(params["body"], json!(scans[1]), "{params}");
     }
 
     /// A box centred on the origin mirrors in YZ and in XZ; with its end past X = 15 never scanned,
@@ -833,9 +925,51 @@ mod tests {
         h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         h.settle();
         let state = h.app.session.model.state();
-        let fill = state.bodies.iter().find(|b| b.name.ends_with("Mirror Fill")).expect("the fill");
-        let (positions, _) = fill.body.triangle_mesh().expect("a mesh");
-        assert!(positions.iter().any(|p| p.x > 35.0), "the missing end filled, out to X = 40");
+        let scans: Vec<_> = state.bodies.iter().filter(|b| b.body.is_mesh()).collect();
+        assert_eq!(scans.len(), 1, "one scan, the fill added to it");
+        let (positions, _) = scans[0].body.triangle_mesh().expect("a mesh");
+        assert!(positions.iter().any(|p| p.x > 39.0), "the missing end filled, out to X = 40");
+    }
+
+    /// Editing a Mirror Fill step from the timeline opens Symmetry on completing, in the plane and
+    /// with the reach it was saved with; OK unchanged makes the same scan again, still one step. It
+    /// opened on the plane it found by itself (XZ, which the scan matches all of), so OK refused.
+    #[test]
+    fn editing_a_mirror_fill_step_shows_its_plane_and_ok_unchanged_keeps_it() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("box.stl");
+        let boxes = [([-40.0, -20.0, 0.0], [40.0, 20.0, 30.0])];
+        std::fs::write(&path, boxes_stl_keeping(&boxes, 12, |t| t.iter().all(|p| p[0] <= 15.0))).unwrap();
+        h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+        h.app.run("scan.complete_by_mirroring", json!({"plane": {"point": [0, 0, 0], "normal": [1, 0, 0]}, "reach": 2})).unwrap();
+        let step = h.app.session.doc.features.last().map(|f| f.id).expect("a Mirror Fill step");
+        let triangles = |h: &crate::scenario::Harness| {
+            let state = h.app.session.model.state();
+            state.bodies.iter().filter_map(|b| Some(b.body.triangle_mesh().filter(|_| b.body.is_mesh())?.1.len())).collect::<Vec<_>>()
+        };
+        let (features, before) = (h.app.session.doc.features.len(), triangles(&h));
+
+        h.app.edit_feature(step);
+        h.frames(3);
+        let Some(Kind::ScanSymmetry(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("Symmetry opens") };
+        assert_eq!(k.square, COMPLETE, "on OK it completes");
+        assert_eq!(k.reach, Some(2.0), "with the reach saved");
+        let shown = k.found.as_ref().and_then(|f| f.mirror.as_ref().ok()).map(|m| Vec3::from(m.normal)).expect("the plane shown");
+        assert!(shown.x.abs() > 1.0 - 1e-9, "the YZ plane saved, not one found: {shown:?}");
+        assert!(crate::scenario::rect_of("dialog:note:scan_symmetry_saved_plane").is_some(), "the dialog says it mirrors where it did");
+
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| d.error.clone()));
+        assert_eq!(triangles(&h), before, "the same scan, as many triangles");
+        assert_eq!(h.app.session.doc.features.len(), features, "still one step");
+        assert!(matches!(
+            h.app.session.doc.feature(step).map(|f| &f.kind),
+            Some(solidcraft_engine::doc::FeatureKind::ScanClean {
+                step: solidcraft_engine::doc::scan_clean::CleanStep::MirrorFill { reach: Some(r), .. },
+                ..
+            }) if (*r - 2.0).abs() < 1e-9
+        ));
     }
 
     /// A slab with a tall post on one corner is no mirror image: Complete by Mirroring says what OK

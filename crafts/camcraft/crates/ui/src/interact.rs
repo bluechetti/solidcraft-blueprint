@@ -179,8 +179,8 @@ fn pick_model(state: &mut State, p: [f32; 2]) {
             feature: None,
         });
     let hit = hit.map(|(name, _, _)| name);
-    // Status is the feedback channel: "nothing happened" should be
-    // impossible to believe when a pick always says what it did.
+    state.remember_selection_for_undo(hit.as_deref());
+    // Status is the feedback channel: a pick always says what it did.
     *state.status = match &hit {
         Some(name) => format!("selected {name}"),
         None => String::from("no model under the cursor"),
@@ -416,8 +416,8 @@ pub(crate) struct Gizmo {
     pub rot: [f64; 4],
     /// Triad axes sit on X/Y/Z at this exact position with no rotation.
     pub world_axes: bool,
-    /// #727: whose origin this is - the work offset's entity name as the
-    /// Setup pane shows it (`G54`, `Setup2/WCS`), or `World` for the
+    /// #727, #7015: whose origin this is - the offset name of the post of
+    /// the setup that owns it (`G54`, `preset 1`), or `World` for the
     /// dimmed neutral axes. Drawn beside the origin so whose-zero is
     /// whose reads at a glance, with no hover.
     pub name: String,
@@ -528,7 +528,7 @@ pub(crate) fn gizmos(state: &State) -> Vec<Gizmo> {
             pos: [loc.pos.x, loc.pos.y, loc.pos.z],
             rot: loc.rot,
             world_axes: false,
-            name: name.clone(),
+            name: crate::gizmo_label::of_wcs(&state.world, &name),
             flip: camcraft_app::setup_wcs_flip::of_entity(&state.world, &entity),
         });
     }

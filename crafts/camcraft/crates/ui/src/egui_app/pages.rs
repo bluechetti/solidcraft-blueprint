@@ -247,8 +247,9 @@ pub(crate) fn tool_shape_editor_window(ctx: &egui::Context, state: &mut State) {
         ("", None),
         |ui| {
             // A refusal stands above the shape, never below the fold.
-            if let Some(msg) = &err {
-                super::error_text::error_text(ui, super::colorvision::text_inks(ui, &state.world).error, msg);
+            // #6300: the word only; the reason is a row of the Issues card.
+            if err.is_some() {
+                super::issues_card::tool_library_reasons::refusal_word(ui, state);
             }
             super::tool_profile_page::editor(ui, state, exists, unit);
         },

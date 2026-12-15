@@ -43,8 +43,7 @@
 //! never a silent drop. Preview and generation read the same walk, so
 //! the two cannot disagree about where that pass or that boundary runs.
 
-use std::collections::HashMap;
-use std::hash::Hasher;
+use std::{collections::HashMap, hash::Hasher};
 
 use flecs_ecs::prelude::World;
 
@@ -54,7 +53,6 @@ use crate::finishing3d::{self, DeburrParams, Finish3DParams};
 use crate::geo2d::{Loop, Point2, Region};
 use crate::geometry::Triangle;
 use crate::geometry::feature::{self, LoopKind};
-use crate::geometry::revision;
 use crate::geometry::slice::{self, SliceError};
 use crate::geometry::{Point3, transform_point};
 use crate::machining2d::{self, ChamferParams, CircularParams, ContourParams, FaceParams, GenError, Lead, PocketParams, PocketStrategy, Side, SlotParams, TraceParams};
@@ -63,6 +61,7 @@ use crate::model;
 use crate::schema::Operation;
 use crate::verify::{self, VerifyContext, Warning};
 
+pub mod selection_side;
 mod floor_stock;
 pub(crate) use floor_stock::floor_stock_depth_refusal;
 mod heights;
@@ -96,6 +95,8 @@ mod stamp;
 mod stamp_air_stock;
 mod finish_links;
 mod stamp_6124;
+mod stamp_6168;
+mod stamp_6548;
 mod stamp_deburr;
 mod stamp_tool;
 mod stamp_deburr_holder;
@@ -148,7 +149,7 @@ pub mod plasma_op;
 // #1883: the Waterjet Profile's seed and generation glue.
 pub mod waterjet_op;
 // #3047: the Waterjet Profile's cut data from the nozzle's recipe.
-mod waterjet_recipe;
+pub mod waterjet_recipe;
 // #4081: the laser profile's seed and generation glue.
 pub mod laser_op;
 // #5858: the waterjet and laser profiles' prepared geometry.
@@ -238,6 +239,7 @@ pub use boundary::AreaCtx;
 use boundary::AreaApplied;
 mod boundary_include;
 pub use boundary_include::INCLUDE_ADDS_NOTHING;
+mod boundary_reach;
 mod boundary_turn;
 use camcraft_geometry::boundary_chains;
 

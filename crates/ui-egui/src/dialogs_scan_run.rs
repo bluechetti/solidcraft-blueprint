@@ -1,9 +1,9 @@
 //! The Scan tools that work on a whole scan or surface with nothing to click on it (Remesh,
 //! Repair Mesh, Mesh from Points, Combine Scans, Align to Scan, Align All Scans, Align to Model,
-//! Close Surface, Make Flat, Refit to Scan, Reconstruct the Rest, Roll onto Scan) open this small
+//! Close Surface, Make Flat, Update from Scan, Reconstruct the Rest, Roll onto Scan) open this small
 //! dialog instead of running the moment their button is pressed. It names what the tool will work
 //! on (picked already: the selected one, else the one the command would take, highlighted and
-//! changeable with a click; for Roll onto Scan, the Flat Pattern the design keeps) and shows its
+//! changeable with a click; for Roll onto Scan, the pattern Unroll made that the design keeps) and shows its
 //! few choices; OK runs it. Nothing is guessed out of sight: OK passes what is shown, so what runs
 //! is what was seen.
 //!
@@ -154,7 +154,7 @@ pub struct ScanRun {
     pub align: bool,
     /// Close Surface: 0 the patches touch the faces round them, 1 they meet them smoothly.
     pub meet: usize,
-    /// Refit to Scan: the hand edits are dropped and the surface fitted afresh.
+    /// Update from Scan: the hand edits are dropped and the surface fitted afresh.
     pub discard: bool,
     /// Reconstruct the Rest: the most pieces it tries; Scan to CAD: the rounds after its steps (0: none).
     pub rounds: usize,
@@ -163,7 +163,7 @@ pub struct ScanRun {
     /// Scan to CAD: the kind of model wanted. 0: the best of the two (the plan's kind when it
     /// keeps one), 1: features to edit, 2: the closest copy (a wrap unless the features hold more).
     pub want: usize,
-    /// Roll onto Scan: the Flat Patterns the design keeps (sketch id and name), and the one chosen.
+    /// Roll onto Scan: the patterns Unroll made that the design keeps (sketch id and name), and the one chosen.
     pub patterns: Vec<(u64, String)>,
     pub pattern: usize,
     /// Remesh: which part of the scan (the whole scan unless another way is chosen; the click is
@@ -237,7 +237,7 @@ impl ScanRun {
             "scan.align_to_model" => "ALIGN TO MODEL",
             "scan.close_surface" => "CLOSE SURFACE",
             "scan.make_flat" => "MAKE FLAT",
-            "scan.refit" => "REFIT TO SCAN",
+            "scan.refit" => "UPDATE FROM SCAN",
             "scan.roll_onto_scan" => "ROLL ONTO SCAN",
             "scan.to_cad" => "ui.scan_to_cad_title",
             _ => "RECONSTRUCT THE REST",
@@ -270,6 +270,30 @@ fn selected(app: &SolveApp) -> Vec<String> {
         }
     }
     out
+}
+
+/// The aligning tools' two rows: the scan (or model) that stays where it is, and what moves onto it
+/// (controls audit 2026-12-10, step 5: they said Body and Target, which named neither).
+const STAYS_PUT: &str = "Stays put";
+const MOVES: &str = "Moves";
+
+/// The body the open aligning tool holds where it is, tagged Held above it in the view, so which
+/// one stays put is seen there and not only read in the dialog.
+pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
+    let Some(d) = app.dialog.as_ref() else { return };
+    let Kind::ScanRun(k) = &d.kind else { return };
+    if !PLACING.contains(&k.id) {
+        return;
+    }
+    let Some(held) = one(&d.inputs, 0) else { return };
+    let world = crate::open_meshing::shown_world(app);
+    let bounds = crate::viewport::body_bounds(app, &world);
+    let Some((_, b)) = bounds.iter().find(|(name, _)| *name == held) else { return };
+    let top = cad_values::Vec3::new(0.5 * (b.min.x + b.max.x), 0.5 * (b.min.y + b.max.y), b.max.z);
+    let Some(at) = proj.to_screen(top) else { return };
+    let t = solidcraft_theme::Tokens::get();
+    let rect = painter.text(at, egui::Align2::CENTER_BOTTOM, tr("ui.scan_held"), egui::FontId::proportional(t.font_label), t.accent);
+    crate::scenario::publish_handle(&format!("scan:held:{held}"), rect.center());
 }
 
 /// An input holding `names` to start with.
@@ -317,25 +341,29 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         // The cloud is the design's only one; there is nothing to choose yet.
         "scan.mesh_from_points" => Vec::new(),
         "scan.combine" | "scan.align_all" => {
-            vec![input("Bodies", true, if picked_scans.len() >= 2 { picked_scans } else { all })]
+            // The first scan stays put and the others move onto it (Combine Scans fuses them into it).
+            let names = if picked_scans.len() >= 2 { picked_scans } else { all };
+            let (held, moved) = names.split_first().map_or((None, Vec::new()), |(held, rest)| (Some(held.clone()), rest.to_vec()));
+            vec![input(STAYS_PUT, false, held), input(MOVES, true, moved)]
         }
         "scan.register" => {
-            // The scan moved and the one it is laid on: the two picked, else with two scans the
-            // one made last onto the other.
-            let (moved, onto) = match (picked_scans.as_slice(), all.as_slice()) {
+            // The scan that stays put and the one laid on it: the first picked stays put and the
+            // next one picked moves, as Align All Scans and Combine Scans hold the first; one picked
+            // of two stays put; none picked, of two scans the one made last moves onto the other.
+            let (held, moved) = match (picked_scans.as_slice(), all.as_slice()) {
                 ([a, b, ..], _) => (Some(a.clone()), Some(b.clone())),
                 ([a], _) => (Some(a.clone()), all.iter().find(|n| *n != a).filter(|_| all.len() == 2).cloned()),
-                ([], [a, b]) => (Some(b.clone()), Some(a.clone())),
+                ([], [a, b]) => (Some(a.clone()), Some(b.clone())),
                 _ => (None, None),
             };
-            vec![input("Body", false, moved), input("Target", false, onto)]
+            vec![input(STAYS_PUT, false, held), input(MOVES, false, moved)]
         }
         // The patterns are a choice of their own: nothing to click.
         "scan.roll_onto_scan" => Vec::new(),
         "scan.align_to_model" => {
             let others = models(app);
             let model = picked.iter().find(|n| others.contains(n)).cloned().or_else(|| (others.len() == 1).then(|| others[0].clone()));
-            vec![input("Body", false, the_scan()), input("Target", false, model)]
+            vec![input(STAYS_PUT, false, model), input(MOVES, false, the_scan())]
         }
         _ => vec![input("Surface", false, the_surface())],
     };
@@ -345,7 +373,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         k.area = crate::scan_area::Area::opening_round(app, REMOVE_RADIUS);
     }
     if id == "scan.roll_onto_scan" {
-        // Each Flat Pattern whose sketch is still there; the one being edited, else the last, first chosen.
+        // Each pattern Unroll made whose sketch is still there; the one being edited, else the last, first chosen.
         k.patterns = s.doc.scan_flat_patterns.iter().filter_map(|p| s.doc.feature(p.sketch).map(|f| (p.sketch, f.name.clone()))).collect();
         k.pattern = s.active_sketch.and_then(|a| k.patterns.iter().position(|(id, _)| *id == a)).unwrap_or(k.patterns.len().saturating_sub(1));
     }
@@ -452,9 +480,13 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut ScanRun, inputs: &[SelInp
         }
         _ => {}
     }
-    let switch = ui_kit::preview_row(ui, solidcraft_ui_text::tr_label("Preview"), preview, None);
-    crate::scenario::publish_handle("dialog:preview", switch.rect.center());
-    if *preview {
+    // A tool with no preview shows no switch: one that did nothing told the user nothing
+    // (controls audit 2026-12-10).
+    if has_preview(k.id) {
+        let switch = ui_kit::preview_row(ui, solidcraft_ui_text::tr_label("Preview"), preview, None);
+        crate::scenario::publish_handle("dialog:preview", switch.rect.center());
+    }
+    if *preview && has_preview(k.id) {
         place(app, k, inputs);
         placed_rows(app, ui, k);
     } else {
@@ -475,6 +507,13 @@ fn work_size(app: &SolveApp, inputs: &[SelInput]) -> usize {
         .filter_map(|n| state.body(&n).and_then(|b| b.body.kept_mesh()).map(|m| m.triangles.len()))
         .sum();
     if named > 0 { named } else { crate::scan_job::biggest_scan(app) }
+}
+
+/// Whether the tool shows what OK does before OK. Scan to CAD does not: the whole route takes
+/// seconds to minutes, worked out again on every change of choice, and with no Cancel on a
+/// preview it would keep a core busy. OK works it out, watched.
+fn has_preview(id: &str) -> bool {
+    id != "scan.to_cad"
 }
 
 /// What is run on the copy to show what OK does: the command OK runs; for Combine Scans past
@@ -498,9 +537,7 @@ fn preview_command(app: &SolveApp, k: &ScanRun, inputs: &[SelInput]) -> (Option<
             (laid(), large)
         }
         "scan.register" | "scan.align_all" | "scan.align_to_model" => (Some((id, p)), None),
-        // The whole route takes seconds to minutes: worked out again on every change of choice,
-        // and with no Cancel on a preview, it would keep a core busy. OK works it out, watched.
-        "scan.to_cad" => (None, None),
+        _ if !has_preview(&id) => (None, None),
         _ if large.is_some() => (None, large),
         _ => (Some((id, p)), None),
     }
@@ -885,19 +922,23 @@ pub fn commands(app: &SolveApp, k: &ScanRun, inputs: &[SelInput]) -> Result<Vec<
         }
         "scan.mesh_from_points" => json!({"trim": if k.sparse == 0 { 0.0 } else { 0.3 }}),
         "scan.combine" | "scan.align_all" => {
-            let names = items(inputs, 0).body_names();
-            if names.len() < 2 {
+            // The scan that stays put first: Align All Scans holds the first, Combine Scans fuses into it.
+            let held = need(0, "ui.scan_run_pick_two")?;
+            let moved: Vec<String> = items(inputs, 1).body_names().into_iter().filter(|n| *n != held).collect();
+            if moved.is_empty() {
                 return Err(tr("ui.scan_run_pick_two").to_owned());
             }
             if k.id == "scan.align_all" {
+                let mut names = vec![held];
+                names.extend(moved);
                 json!({"bodies": names})
             } else {
-                json!({"body": names[0], "with": names[1..], "align": k.align, "cell": cell, "sharp": k.sharp})
+                json!({"body": held, "with": moved, "align": k.align, "cell": cell, "sharp": k.sharp})
             }
         }
         "scan.register" | "scan.align_to_model" => {
-            let body = need(0, "ui.scan_run_pick_scan")?;
-            let target = need(1, "ui.scan_run_pick_target")?;
+            let target = need(0, "ui.scan_run_pick_target")?;
+            let body = need(1, "ui.scan_run_pick_scan")?;
             if body == target {
                 return Err(tr("ui.scan_run_pick_target").to_owned());
             }
@@ -960,6 +1001,23 @@ mod tests {
         let cmds = super::commands(&h.app, k, &d.inputs).unwrap();
         assert_eq!(cmds[0].0, "scan.repair");
         assert_eq!(cmds[0].1["body"], json!(body), "the scan shown is the one OK works on");
+    }
+
+    /// Scan to CAD has no preview (OK works the route out, watched), so its dialog shows no
+    /// Preview switch; Repair Mesh, which has one, shows it (controls audit 2026-12-10).
+    #[test]
+    fn scan_to_cad_shows_no_preview_switch() {
+        let mut h = crate::scenario::Harness::new();
+        box_scan(&mut h, "part", 0.0);
+        h.app.start("scan.repair");
+        h.frames(2);
+        assert!(crate::scenario::handle_at("dialog:preview").is_some(), "Repair Mesh shows the switch");
+        h.app.dialog = None;
+        h.app.start("scan.to_cad");
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::ScanRun(_))), "Scan to CAD's dialog is open");
+        h.frames(2);
+        assert!(crate::scenario::handle_at("dialog:ok").is_some(), "the dialog is drawn");
+        assert!(crate::scenario::handle_at("dialog:preview").is_none(), "no Preview switch that would do nothing");
     }
 
     /// Tidy Rim opens the same dialog: loose triangles off unless unticked, the rows and the
@@ -1276,6 +1334,42 @@ mod tests {
         assert!(super::commands(&h.app, k, &h.app.dialog.as_ref().unwrap().inputs).is_ok(), "OK still runs it");
     }
 
+    /// The aligning tools' rows say which scan stays put and which moves (they said Body and
+    /// Target), the first scan picked staying put as the commands hold it, and the view tags that
+    /// one Held (controls audit 2026-12-10, step 5: the user's choice).
+    #[test]
+    fn the_first_scan_picked_stays_put_and_the_view_tags_it_held() {
+        let mut h = crate::scenario::Harness::new();
+        box_scan(&mut h, "first", 0.0);
+        box_scan(&mut h, "second", 1.0);
+        let names: Vec<String> = h.app.session.model.state().bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect();
+        let (older, newer) = (names[0].clone(), names[1].clone());
+        // The newer picked first, then the older: the newer stays put.
+        let picks = vec![solidcraft_engine::Sel::Body { name: newer.clone() }, solidcraft_engine::Sel::Body { name: older.clone() }];
+        h.app.session.selection = picks.clone();
+        h.app.start("scan.register");
+        let Some(d) = h.app.dialog.as_ref() else { panic!("Align to Scan opens its dialog") };
+        assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Stays put", "Moves"]);
+        let Kind::ScanRun(k) = &d.kind else { panic!() };
+        let cmds = super::commands(&h.app, k, &d.inputs).unwrap();
+        assert_eq!((cmds[0].1["body"].clone(), cmds[0].1["to"].clone()), (json!(older), json!(newer)), "the first picked stays put");
+        h.frames(2);
+        assert!(crate::scenario::handle_at(&format!("scan:held:{newer}")).is_some(), "the view tags the one that stays put");
+        assert!(crate::scenario::handle_at(&format!("scan:held:{older}")).is_none(), "and only that one");
+        h.app.dialog = None;
+        // Align All Scans and Combine Scans: the same rows, the first picked stays put.
+        for id in ["scan.align_all", "scan.combine"] {
+            h.app.session.selection = picks.clone();
+            h.app.start(id);
+            let d = h.app.dialog.take().unwrap();
+            assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Stays put", "Moves"], "{id}");
+            let Kind::ScanRun(k) = &d.kind else { panic!() };
+            let p = super::commands(&h.app, k, &d.inputs).unwrap().remove(0).1;
+            let held = if id == "scan.align_all" { p["bodies"][0].clone() } else { p["body"].clone() };
+            assert_eq!(held, json!(newer), "{id}: {p}");
+        }
+    }
+
     /// With two scans, Align to Scan starts with the one made last laid onto the other, and
     /// Combine Scans with both; a surface tool with no surface says to pick one.
     #[test]
@@ -1299,7 +1393,7 @@ mod tests {
         let d = h.app.dialog.take().unwrap();
         let Kind::ScanRun(k) = &d.kind else { panic!() };
         assert!(super::commands(&h.app, k, &d.inputs).is_err(), "no surface yet: OK waits for one");
-        // No Flat Pattern in the design: Roll onto Scan says to flatten first, OK runs nothing.
+        // No unrolled pattern in the design: Roll onto Scan says to unroll first, OK runs nothing.
         h.app.start("scan.roll_onto_scan");
         let d = h.app.dialog.take().unwrap();
         let Kind::ScanRun(k) = &d.kind else { panic!() };

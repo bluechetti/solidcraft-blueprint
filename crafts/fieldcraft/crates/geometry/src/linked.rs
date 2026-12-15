@@ -67,6 +67,8 @@ pub fn linked_design(name: &str, bodies: Vec<LinkedBody>) -> Result<Design> {
         instances: Vec::new(),
         instance_warnings: Vec::new(),
         source_instances: Arc::new(Vec::new()),
+        mids: Vec::new(),
+        built: Default::default(),
     })
 }
 

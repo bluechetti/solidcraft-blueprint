@@ -33,3 +33,8 @@ scripts = ["dep:solidcraft-engine"]
 # Compiles a SolidCraft recipe into a design (tools/cooling); needs the script interpreter.
 name = "compile_recipe"
 required-features = ["scripts"]
+
+[dev-dependencies]
+# BluePrint (FLD6): the SolidCraft core this tree builds looks its command families up only after
+# `solidcraft_engine_app::install()`, which its `test-support` feature runs when a test binary loads.
+solidcraft-engine-app = { path = "../../../../crates/engine-app", features = ["test-support"] }

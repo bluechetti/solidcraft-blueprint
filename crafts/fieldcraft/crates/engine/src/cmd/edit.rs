@@ -303,10 +303,10 @@ pub(crate) fn prepare_from_start_session(s: &Session, undo_budget: Option<usize>
         && s.sources.design.is_none()
         && s.design.is_some()
         && !s.journal.iter().any(|(c, _)| c == "geometry.open")
-        && let Some(recipe) = crate::sample::SAMPLES.iter().find(|x| x.label == label).and_then(|x| x.design)
+        && let Some(sample) = crate::sample::SAMPLES.iter().find(|x| x.label == label)
+        && let Some(design) = sample.open_design()?
     {
-        let bytes = fieldcraft_geometry::script_design(recipe)?;
-        work.design = Some(Arc::new(fieldcraft_geometry::open_design(&bytes)?));
+        work.design = Some(Arc::new(design));
     }
     Ok(work)
 }
@@ -460,7 +460,12 @@ fn same_design(a: &Option<Arc<fieldcraft_geometry::Design>>, b: &Option<Arc<fiel
     match (a.as_deref(), b.as_deref()) {
         (None, None) => Ok(true),
         (Some(a), Some(b)) => {
-            if a.name != b.name || a.errors != b.errors || a.cuts != b.cuts || a.defeat_report() != b.defeat_report() {
+            if a.name != b.name
+                || a.errors != b.errors
+                || a.cuts != b.cuts
+                || a.defeat_report() != b.defeat_report()
+                || a.midsurfaces() != b.midsurfaces()
+            {
                 return Ok(false);
             }
             if !same_shapes(&a.bodies, &b.bodies)? {
@@ -1414,8 +1419,8 @@ mod tests {
     fn verify_committed_sources_refuses_changed_source_when_path_unchanged() {
         let a = fieldcraft_io::SourceFile::of("a.solidcraft", b"aaa").unwrap();
         let b = fieldcraft_io::SourceFile::of("a.solidcraft", b"bbb").unwrap();
-        let verified = fieldcraft_io::Geometry { design: Some(a), meshes: Vec::new() };
-        let committed = fieldcraft_io::Geometry { design: Some(b), meshes: Vec::new() };
+        let verified = fieldcraft_io::Geometry { design: Some(a), meshes: Vec::new(), link: None };
+        let committed = fieldcraft_io::Geometry { design: Some(b), meshes: Vec::new(), link: None };
         let journal = vec![
             ("geometry.open".to_string(), json!({"path": "a.solidcraft", "model": "keep"})),
             ("model.material.create".to_string(), json!({"name": "Steel"})),
@@ -1455,8 +1460,8 @@ mod tests {
         let m_b_changed = fieldcraft_io::SourceFile::of("b.stl", b"mesh-b-v2").unwrap();
         let journal =
             vec![("geometry.import.mesh".to_string(), json!({"path": "a.stl"})), ("geometry.import.mesh".to_string(), json!({"path": "b.stl"}))];
-        let verified = fieldcraft_io::Geometry { design: None, meshes: vec![m_a, m_b.clone()] };
-        let ok_committed = fieldcraft_io::Geometry { design: None, meshes: vec![m_c.clone(), m_b] };
+        let verified = fieldcraft_io::Geometry { design: None, meshes: vec![m_a, m_b.clone()], link: None };
+        let ok_committed = fieldcraft_io::Geometry { design: None, meshes: vec![m_c.clone(), m_b], link: None };
         assert!(
             super::verify_committed_sources(
                 &journal,
@@ -1470,7 +1475,7 @@ mod tests {
             .is_ok()
         );
 
-        let bad_committed = fieldcraft_io::Geometry { design: None, meshes: vec![m_c, m_b_changed] };
+        let bad_committed = fieldcraft_io::Geometry { design: None, meshes: vec![m_c, m_b_changed], link: None };
         let err = super::verify_committed_sources(
             &journal,
             0,
@@ -1610,14 +1615,14 @@ mod tests {
         let mut s = Session::default();
         s.embedded.insert(extra.sha256().to_string(), std::sync::Arc::new(b"extra".to_vec()));
         s.embedded.insert(real.sha256().to_string(), std::sync::Arc::new(stl.to_vec()));
-        let sources = fieldcraft_io::Geometry { design: None, meshes: vec![extra, real.clone()] };
+        let sources = fieldcraft_io::Geometry { design: None, meshes: vec![extra, real.clone()], link: None };
         let journal = vec![("geometry.import.mesh".to_string(), json!({"path": "/moved/real.stl"}))];
         s.populate_embedded_paths(&sources, &journal);
         assert!(s.embedded_mesh_bytes("/moved/real.stl").is_none());
 
         let mut s2 = Session::default();
         s2.embedded.insert(real.sha256().to_string(), std::sync::Arc::new(stl.to_vec()));
-        let sources2 = fieldcraft_io::Geometry { design: None, meshes: vec![real] };
+        let sources2 = fieldcraft_io::Geometry { design: None, meshes: vec![real], link: None };
         let mismatched = vec![("geometry.import.mesh".to_string(), json!({"path": "/moved/other.stl"}))];
         s2.populate_embedded_paths(&sources2, &mismatched);
         assert!(s2.embedded_mesh_bytes("/moved/other.stl").is_none());

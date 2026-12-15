@@ -806,7 +806,12 @@ pub const SECTIONS: &[Section] = &[
     // GD&T sits next to the dimensions (#26059); it may become its own tab once it has five tools.
     Section { tab: "DRAWING ANNOTATE", panel: "GD&T", promoted: 2, ids: &["drawing.gdt", "drawing.datum"] },
     Section { tab: "DRAWING ANNOTATE", panel: "NOTES", promoted: 2, ids: &["drawing.note", "drawing.leader", "drawing.note.chamfer"] },
-    Section { tab: "DRAWING ANNOTATE", panel: "SYMBOLS", promoted: 3, ids: &["drawing.centre_mark", "drawing.surface_texture", "drawing.weld"] },
+    Section {
+        tab: "DRAWING ANNOTATE",
+        panel: "SYMBOLS",
+        promoted: 4,
+        ids: &["drawing.centre_mark", "drawing.centre_line", "drawing.surface_texture", "drawing.weld"],
+    },
     Section {
         tab: "DRAWING ANNOTATE",
         panel: "ARRANGE",
@@ -1230,13 +1235,11 @@ pub const SECTIONS: &[Section] = &[
             // world as a reverse-engineering user does it. Stand on Base (a 3D-print idea: only
             // levelled) is in the drop-down (RE-UX research 2026-12-10).
             "scan.align_datum",
+            // The ways Align offers (Align to Own Axes, Align to Scan, Align All Scans, Align by
+            // Points, Align to Model) are reached from it and from command search, not listed again
+            // here (controls audit 2026-12-10, step 5: the user's choice).
             "scan.align_scans",
             "scan.stand_on_base",
-            // The ways Align offers, each also a command of its own.
-            "scan.quick_align",
-            "scan.register",
-            "scan.align_all",
-            "scan.align_pairs",
             "scan.combine",
             "scan.symmetry",
             "scan.square_to_symmetry",
@@ -1261,7 +1264,6 @@ pub const SECTIONS: &[Section] = &[
             "scan.fit_torus",
             // Shapes fitted to the scan and to each other: on one axis, square, a distance apart.
             "scan.fit_together",
-            "mesh.convert",
             "scan.reconstruct_selection",
             "scan.reconstruct_rest",
             "scan.fillet",
@@ -1304,14 +1306,15 @@ pub const SECTIONS: &[Section] = &[
         ids: &[
             "scan.section_sketch",
             "scan.curve_on_scan",
-            "scan.flat_template",
+            // A plain sketch takes the third button; the van tools are not every scan's work: Flat
+            // Template is in the drop-down and Furring Strips is found by command search
+            // (controls audit 2026-12-10, step 5: the user's choice).
             "sketch.create",
+            "scan.flat_template",
             "scan.sections_along_curve",
             "scan.curve_from_selection",
-            "sketch.fit_curves_to_section",
             "scan.flatten",
             "scan.roll_onto_scan",
-            "scan.furring",
         ],
     },
     Section {
@@ -1341,9 +1344,12 @@ pub const SECTIONS: &[Section] = &[
             "inspect.zebra",
             "inspect.curvature_map",
             "inspect.section",
-            "inspect.compare",
         ],
     },
+    // Convert Mesh (for clean STL parts; Reconstruct is the route for scans), Fit Curves to Mesh
+    // Section (Section to Sketch does it on a scan) and Compare Bodies (solid to solid) stay on
+    // their home tabs, Surface, Sketch and Inspect, not the Scan tab (controls audit 2026-12-10,
+    // step 5: the user's choice).
 ];
 
 const LEGACY_SURFACE_CREATE: Section =
@@ -1404,6 +1410,12 @@ const LEGACY_RENDER_SECTIONS: &[Section] = &[
     },
     Section { tab: "RENDER", panel: "BATCH", promoted: 1, ids: &["render.batch"] },
 ];
+
+/// Tools whose ribbon button says the tool's own name, on two lines where it is long, not a
+/// second, shorter one (the user's choice, 2026-12-14): a name learnt from the button is the one
+/// command search, the guides and the dialog use.
+pub const FULL_NAMES_ON_RIBBON: &[&str] =
+    &["scan.align_to_model", "scan.flat_template", "scan.reconstruct", "scan.section_sketch", "scan.square_to_symmetry"];
 
 /// Compact source labels for painted big buttons only. Menus, search and tooltips
 /// retain the engine label. Route these through `tr_label`, like other UI labels.
@@ -1505,20 +1517,15 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("pointcloud.insert", "Point Clouds"),
     ("render.scene", "Scene"),
     ("scan.align_datum", "3-2-1 Align"),
-    ("scan.align_to_model", "Align to CAD"),
     ("scan.center", "Center"),
     ("scan.complete_by_mirroring", "Mirror Fill"),
     ("scan.curve_on_scan", "Curve on Scan"),
     ("scan.deviation", "Deviation"),
-    ("scan.flat_template", "Template"),
     ("scan.free_form", "Free Form"),
-    ("scan.reconstruct", "Rebuild"),
     ("scan.register", "Align Scans"),
     ("scan.remove_floating", "Floating"),
-    ("scan.section_sketch", "Cut to Sketch"),
     ("scan.select", "Select"),
     ("scan.select_inside_curve", "Inside Curve"),
-    ("scan.square_to_symmetry", "Square Up"),
     ("scan.stand_on_base", "Stand on Base"),
     ("scan.symmetry", "Symmetry"),
     ("scan.verdict", "Model Check"),
@@ -1547,6 +1554,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("surface.extrude", "Extrude"),
     ("surface.revolve", "Revolve"),
     ("surface.sweep", "Sweep"),
+    ("surface.loft", "Loft"),
     ("timeline.dependents", "Dependents"),
     ("view.apply", "Restore View"),
     ("view.save", "Save View"),
@@ -2888,6 +2896,10 @@ mod tests {
                 if section.tab == "SKETCH" && section.panel == "CONSTRAIN" && CONSTRAINT_GALLERY.contains(&command.id) {
                     continue;
                 }
+                if FULL_NAMES_ON_RIBBON.contains(&command.id) {
+                    assert!(!RIBBON_LABELS.iter().any(|(id, _)| *id == command.id), "{} shows its own name", command.id);
+                    continue;
+                }
                 if command.label.chars().count() > 12 || command.label.split_whitespace().any(|word| word.chars().count() > 9) {
                     assert!(RIBBON_LABELS.iter().any(|(id, _)| *id == command.id), "missing compact label for {}", command.id);
                 }
@@ -2903,6 +2915,13 @@ mod tests {
         let construction = crate::sketch_families::family("sketch.construction_line").unwrap();
         assert_eq!(ribbon_family_label(construction), "X-Lines");
         assert_eq!(construction.label, "Construction Line");
+    }
+
+    #[test]
+    fn surface_loft_has_compact_ribbon_label() {
+        let command = solidcraft_engine_app::find_command("surface.loft").unwrap();
+        assert_eq!(ribbon_button_label(command), "Loft");
+        assert_eq!(command.label, "Surface Loft");
     }
 
     /// Make Group sits in Sketch › Modify and in Sketch › Constrain (#4069).

@@ -564,6 +564,9 @@ pub enum OpParams {
         /// 3+2 index; see [`OpParams::Face`]'s field.
         tilt: Option<Tilt>,
         picks: crate::path_picks::PathPicks,
+        /// #6509: ride the picked 3D edges with a control point; `None`
+        /// is the planar trace.
+        edge: Option<super::EdgeFollow>,
     },
     /// Hole machining. The hole list is params data - recognized from the
     /// model by an action in the panel, or typed - so it is undoable,
@@ -1613,11 +1616,12 @@ pub enum OpParams {
         picks: crate::path_picks::PathPicks,
     },
     /// Probing (#108): a spindle touch probe finds a face, an edge, an
-    /// outside corner or a bore / boss centre, then sets a work offset
-    /// or stops for the operator (see [`crate::probing`]). It cuts
-    /// nothing: every move is a protected probe move. `target` is the
-    /// expected contact (face), the picked edge point / vertex (edge /
-    /// corner) or the circle centre at its rim (bore / boss).
+    /// outside corner, a bore / boss centre or a rectangular boss /
+    /// pocket centre and size (#6144), then sets a work offset or stops
+    /// for the operator (see [`crate::probing`]). It cuts nothing: every
+    /// move is a protected probe move. `target` is the expected contact
+    /// (face), the picked edge point / vertex (edge / corner) or the
+    /// feature centre at its top (bore / boss / rectangle).
     Probe {
         clearance_z: Height,
         mode: crate::probing::ProbeMode,
@@ -1625,6 +1629,9 @@ pub enum OpParams {
         dir_y: crate::probing::ProbeDir,
         target: [f64; 3],
         radius: f64,
+        /// Rectangular boss / pocket (#6144): the nominal size in X and
+        /// in Y, mm; 0 skips that axis (a web or a slot).
+        size: [f64; 2],
         approach: f64,
         overtravel: f64,
         backoff: f64,
@@ -2178,24 +2185,9 @@ impl OpParams {
     }
 
     // (the world-feeding stamp_with stays in the parent module)
-
-    /// Per-chain side and direction overrides for operations supporting DXF
-    /// sketch chain overrides (`Contour` and `PlasmaProfile`).
-    #[must_use]
-    pub fn chain_overrides(&self) -> &[super::sel::ChainOverride] {
-        match self {
-            OpParams::Contour { chain_overrides, .. } => chain_overrides,
-            OpParams::PlasmaProfile(op) => &op.chain_overrides,
-            _ => &[],
-        }
-    }
-
-    /// Mutable access to per-chain overrides on `Contour` and `PlasmaProfile`.
-    pub fn chain_overrides_mut(&mut self) -> Option<&mut Vec<super::sel::ChainOverride>> {
-        match self {
-            OpParams::Contour { chain_overrides, .. } => Some(chain_overrides),
-            OpParams::PlasmaProfile(op) => Some(&mut op.chain_overrides),
-            _ => None,
-        }
-    }
 }
+
+// #6509 review: the per-chain override doors live in their own file (the
+// 400-line law).
+#[path = "params_chains.rs"]
+mod chains;

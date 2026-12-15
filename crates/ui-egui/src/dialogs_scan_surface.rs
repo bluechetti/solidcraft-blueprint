@@ -12,8 +12,8 @@
 //!
 //! - Points on the surface (the default): a dot on the surface for each control point, spread
 //!   evenly over its face. A dot dragged takes the surface through where it is let go: in the
-//!   plane of the screen, lifted off the scan (the default), or onto the scan under the pointer
-//!   with Snap to scan on. The dots round it go with it smoothly (Neighbours set to Follow, the
+//!   plane of the screen, lifted off the scan with Snap to scan off, or onto the scan under the
+//!   pointer (the default). Starts with chooses how it opens next time ([`EditSurfaceStart`]). The dots round it go with it smoothly (Neighbours set to Follow, the
 //!   default), or stay where they are (the surface still runs through them). Faces that share a side move together and stay tangent where they met
 //!   smoothly. Snap All to Scan puts every dot on the scan; Fit to Scan fits every face to it.
 //! - Lines: a click on a line of the grid chooses the points at its ends, a double-click the
@@ -23,6 +23,8 @@
 //! - Control net: a handle at each control point, moved in the plane of the screen or onto the
 //!   scan, with Refit, a Falloff (a soft selection) and Slide along the surface, and the net tools
 //!   on a row or column of one face.
+//! - Grow from Edge: with it on, a dot of an open edge dragged pulls a new face out of that edge,
+//!   tangent to the face it grows from.
 //! - Add Face: click an open edge, then the new face's two far corners (a click near a point of
 //!   the Free Form is that point): the face shares the edge, meets the face it grows from
 //!   tangentially and is fitted to the scan. Corners other than a grid's (red
@@ -95,6 +97,68 @@ pub const HANDLES_NET: usize = 1;
 /// What the dots round one dragged do: stay where they are, or follow it smoothly.
 pub const NEIGHBOURS_HOLD: usize = 0;
 pub const NEIGHBOURS_FOLLOW: usize = 1;
+
+/// How Edit Surface starts (`edit_surface_start`), a choice in its options kept for the next
+/// time: what its handles are, whether a dragged point goes onto the scan, and what the points
+/// round it do. The dialog's own rows change each of these while it is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditSurfaceStart {
+    /// Points on the surface, a dragged one onto the scan under the pointer and the rest held.
+    OnScanHeld,
+    /// Points on the surface, a dragged one lifted off the scan in the plane of the screen and
+    /// the points round it following.
+    Lifted,
+    /// The control net, snapping off.
+    ControlNet,
+    /// Points on the surface, a dragged one onto the scan under the pointer and the points round
+    /// it following, as scan-to-surface tools commonly drag (the default, first in the choice; a
+    /// saved value this version doesn't know reads as this).
+    #[default]
+    #[serde(other)]
+    OnScanFollowing,
+}
+
+impl EditSurfaceStart {
+    pub const ALL: [Self; 4] = [Self::OnScanFollowing, Self::OnScanHeld, Self::Lifted, Self::ControlNet];
+
+    /// The message id of the choice's label.
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::OnScanFollowing => "ui.scan_edit_start_on_scan_following",
+            Self::OnScanHeld => "ui.scan_edit_start_on_scan_held",
+            Self::Lifted => "ui.scan_edit_start_lifted",
+            Self::ControlNet => "ui.scan_edit_start_control_net",
+        }
+    }
+
+    /// The starting state from the retired preferences, when a saved file still has them:
+    /// `edit_surface_on_surface` off opened on the control net, and `edit_surface_drags_onto_scan`
+    /// on put a dragged point onto the scan with the rest held. Neither changed (on, off) was
+    /// the old default, which reads as the new one. `None` when neither is in the file.
+    pub fn from_retired(on_surface: Option<bool>, onto_scan: Option<bool>) -> Option<Self> {
+        match (on_surface, onto_scan) {
+            (None, None) => None,
+            (Some(false), _) => Some(Self::ControlNet),
+            (_, Some(true)) => Some(Self::OnScanHeld),
+            _ => Some(Self::OnScanFollowing),
+        }
+    }
+
+    /// Put this start's handles, snap, neighbours and refit in `k`.
+    fn apply(self, k: &mut EditSurface) {
+        let (handles, snap, neighbours, refit) = match self {
+            Self::OnScanFollowing => (HANDLES_DOTS, SNAP_POINTER, NEIGHBOURS_FOLLOW, 0),
+            Self::OnScanHeld => (HANDLES_DOTS, SNAP_POINTER, NEIGHBOURS_HOLD, REFIT_AROUND),
+            Self::Lifted => (HANDLES_DOTS, SNAP_OFF, NEIGHBOURS_FOLLOW, 0),
+            Self::ControlNet => (HANDLES_NET, SNAP_OFF, NEIGHBOURS_HOLD, REFIT_AROUND),
+        };
+        k.handles = handles;
+        k.snap = snap;
+        k.neighbours = neighbours;
+        k.refit = refit;
+    }
+}
 
 /// How many tolerances out the deviation colours are deepest.
 pub(crate) const DEEPEST: f64 = 8.0;
@@ -203,6 +267,9 @@ pub struct EditSurface {
     /// The Smoothing Brush is on: a drag evens out the points under its circle, and a stroke is
     /// going (one step of Undo Last Change for the whole stroke).
     brushing: bool,
+    /// Grow from Edge is on: a dot of an open edge dragged pulls a new face out of that edge
+    /// (controls audit 2026-12-10: it was Alt-drag, and Alt also takes points off the choice).
+    growing: bool,
     stroke: bool,
     /// The last crease click: the edge, and how many edits the history had after it (a
     /// double-click on it takes it back and creases its whole chain instead).
@@ -264,8 +331,8 @@ impl Default for EditSurface {
             shade_ms: 0.0,
             shade_at: f64::NEG_INFINITY,
             handles: HANDLES_DOTS,
-            // A dragged point lifts off the scan, the points round it following; the preference
-            // `edit_surface_drags_onto_scan` puts it onto the scan with the rest held, as before.
+            // Lifted off the scan, the points round it following: Edit Surface opens as its
+            // Starts with choice says ([`EditSurfaceStart`]).
             snap: SNAP_OFF,
             snap_reach: 0.0,
             neighbours: NEIGHBOURS_FOLLOW,
@@ -302,6 +369,7 @@ impl Default for EditSurface {
             deleting: false,
             creasing: None,
             brushing: false,
+            growing: false,
             stroke: false,
             last_crease: None,
             brush_size: BRUSH_SIZE,
@@ -376,8 +444,8 @@ struct Drag {
     /// Where every dot (or network point) was when the drag began: a soft selection moves those
     /// near the points dragged from there.
     start: Arc<Vec<Vec3>>,
-    /// Alt-dragging a dot on an open edge: the open edges it is on (a face grows from the one the
-    /// drag leaves most squarely), and where the pointer has taken it.
+    /// A dot on an open edge dragged with Grow from Edge on: the open edges it is on (a face grows
+    /// from the one the drag leaves most squarely), and where the pointer has taken it.
     grow: Vec<(usize, Side)>,
     to: Option<Vec3>,
     /// A corner on the network's edge dragged over another such corner: that corner, which it is
@@ -407,16 +475,9 @@ pub const SNAP_NEAREST: usize = 2;
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::SelInput>)> {
     match id {
         "scan.edit_surface" => {
-            // The preference `edit_surface_on_surface` off opens on the control net with snapping
-            // off, as Edit Surface did before its points moved onto the surface.
-            let k = if !app.preferences.edit_surface_on_surface {
-                EditSurface { handles: HANDLES_NET, snap: SNAP_OFF, neighbours: NEIGHBOURS_HOLD, refit: REFIT_AROUND, ..EditSurface::default() }
-            } else if app.preferences.edit_surface_drags_onto_scan {
-                // As before: a dragged point onto the scan under the pointer, the rest held.
-                EditSurface { snap: SNAP_POINTER, neighbours: NEIGHBOURS_HOLD, refit: REFIT_AROUND, ..EditSurface::default() }
-            } else {
-                EditSurface::default()
-            };
+            // As the Starts with choice in its options was left.
+            let mut k = EditSurface::default();
+            app.preferences.edit_surface_start.apply(&mut k);
             Some((Kind::ScanEditSurface(k), Vec::new()))
         }
         "scan.fit_surface" => {
@@ -424,9 +485,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
             let radius = solidcraft_engine::cmd::scan::default_surface_radius(&app.session, None).unwrap_or(0.0);
             // Part of a scan selected first: that part is fitted.
             let selected = solidcraft_engine::cmd::scan::select::selected(&app.session).is_some_and(|k| k.count > 0);
-            let area = if selected { AREA_SELECTED } else { AREA_ROUND };
+            let way = if selected { crate::scan_area::SELECTED } else { crate::scan_area::ROUND };
+            let area = crate::scan_area::Area { way, radius, whole: false };
             Some((
-                Kind::ScanFitSurface(FitSurface { radius, area, ..FitSurface::default() }),
+                Kind::ScanFitSurface(FitSurface { area, ..FitSurface::default() }),
                 vec![crate::selection::SelInput::new("Point", crate::selection::FACES, false)],
             ))
         }
@@ -444,11 +506,11 @@ thread_local! {
 /// The Fit Surface dialog's values (the point clicked is its selection input).
 #[derive(Clone, Debug)]
 pub struct FitSurface {
-    /// [`AREA_ROUND`] (within `radius` of the point), [`AREA_FACE`] (the whole face round it) or
-    /// [`AREA_SELECTED`] (what is selected on the scan, fitted as it is).
-    pub area: usize,
-    /// The radius of the area round the point, in mm; 0 until the scan's own default is known.
-    pub radius: f64,
+    /// The Area row every scan tool shares ([`crate::scan_area`]), with the ways of [`AREA_WAYS`]:
+    /// Round the click (within its radius, in mm; 0 until the scan's own default is known), Grow
+    /// from the click (the whole face round it, until the surface turns away: `whole_face`) or What
+    /// is selected (fitted as it is).
+    pub area: crate::scan_area::Area,
     /// [`DETAIL_AUTO`] (control points chosen for the tolerance) or [`DETAIL_SET`] (`controls`).
     pub detail: usize,
     pub controls: usize,
@@ -462,23 +524,53 @@ pub struct FitSurface {
     /// OK trims the surface to the area's outline.
     pub trim: bool,
     shown: Option<FitShown>,
+    /// The surface being fitted beside the window (a large scan), the last one staying drawn
+    /// meanwhile.
+    pending: Option<Arc<crate::scan_job::Job<FitKey, FitMade>>>,
 }
 
-/// Fit Surface's area: within the radius of the point, or the whole face round it (until the
-/// surface turns away).
-pub const AREA_ROUND: usize = 0;
-pub const AREA_FACE: usize = 1;
-pub const AREA_SELECTED: usize = 2;
+/// What a fit was for: the point (or the selection's stamp), the reach, the control points asked
+/// for, the smoothing, the tolerance and the design's revision.
+type FitKey = ([u64; 3], u64, Option<usize>, u64, u64, u64);
 
-/// Fit Surface's detail: chosen for the tolerance, or the control points set.
-pub const DETAIL_AUTO: usize = 0;
-pub const DETAIL_SET: usize = 1;
+/// A fit and the area it fitted to, as dots to mark on the scan; or why not.
+type FitMade = Result<(solidcraft_engine::cmd::scan::SurfacePreview, Arc<Vec<u8>>), String>;
+
+/// What Fit Surface fits on `s`: the surface round `point` on `body` within `reach` (or, with no
+/// point, to what is selected), and the area as dots in `rgb`.
+fn fitted(
+    s: &solidcraft_engine::Session,
+    picked: Option<(&str, Vec3, f64)>,
+    asked: Option<usize>,
+    smoothing: f64,
+    within: f64,
+    rgb: [u8; 3],
+) -> FitMade {
+    let preview = match picked {
+        None => solidcraft_engine::cmd::scan::surface_preview_selected(s, asked, smoothing, within),
+        Some((body, point, reach)) => solidcraft_engine::cmd::scan::surface_preview(s, Some(body), point, reach, asked, smoothing, within),
+    };
+    preview.map_err(|e| e.to_string()).map(|found| {
+        let mut dots = Vec::with_capacity(found.marked.len() * crate::scan_dots::DOT_SIZE);
+        for at in &found.marked {
+            crate::scan_dots::cloud_dot(&mut dots, &crate::scan_dots::Dot { at: *at, rgb, ..crate::scan_dots::Dot::default() });
+        }
+        (found, Arc::new(dots))
+    })
+}
+
+/// The ways of the Area row Fit Surface offers (it has no whole piece; its growing way, named Whole
+/// face, is the whole face round the point, until the surface turns away).
+pub const AREA_WAYS: [usize; 3] = [crate::scan_area::GROW, crate::scan_area::ROUND, crate::scan_area::SELECTED];
+
+/// Fit Surface's detail: chosen for the tolerance, or the control points set (the Detail row's ways).
+pub const DETAIL_AUTO: usize = crate::scan_detail::AUTO;
+pub const DETAIL_SET: usize = crate::scan_detail::SET;
 
 impl Default for FitSurface {
     fn default() -> Self {
         FitSurface {
-            area: AREA_ROUND,
-            radius: 0.0,
+            area: crate::scan_area::Area { way: crate::scan_area::ROUND, radius: 0.0, whole: false },
             detail: DETAIL_AUTO,
             controls: 8,
             smoothing: 0.1,
@@ -488,6 +580,7 @@ impl Default for FitSurface {
             keep_for_scan: false,
             trim: true,
             shown: None,
+            pending: None,
         }
     }
 }
@@ -500,7 +593,12 @@ impl FitSurface {
 
     /// The reach the area is grown to: the radius, or none for the whole face.
     fn reach(&self) -> f64 {
-        if self.area == AREA_FACE { f64::INFINITY } else { self.radius }
+        if self.area.way == crate::scan_area::GROW { f64::INFINITY } else { self.area.radius }
+    }
+
+    /// Whether what is selected on the scan is fitted, with no point.
+    fn selected(&self) -> bool {
+        self.area.way == crate::scan_area::SELECTED
     }
 }
 
@@ -508,7 +606,7 @@ impl FitSurface {
 struct FitShown {
     /// The point, the radius, the control points asked for, the smoothing, the tolerance and the
     /// design's revision fitted for.
-    key: ([u64; 3], u64, Option<usize>, u64, u64, u64),
+    key: FitKey,
     result: Result<(solidcraft_engine::cmd::scan::SurfacePreview, u64, Arc<Vec<u8>>), String>,
 }
 
@@ -520,47 +618,46 @@ fn clicked(inputs: &[crate::selection::SelInput]) -> Option<(String, Vec3)> {
     })
 }
 
-/// Fit again when the point, the settings or the design have changed.
+/// Fit again when the point, the settings or the design have changed: beside the window on a
+/// large scan, the last surface staying drawn until the new one is there.
 fn fit(app: &SolveApp, k: &mut FitSurface, inputs: &[crate::selection::SelInput]) {
     let selection = solidcraft_engine::cmd::scan::select::selected(&app.session).filter(|s| s.count > 0);
-    let found = if k.area == AREA_SELECTED { selection.as_ref().map(|s| (s.scan.clone(), Vec3::ZERO)) } else { clicked(inputs) };
+    let found = if k.selected() { selection.as_ref().map(|s| (s.scan.clone(), Vec3::ZERO)) } else { clicked(inputs) };
     let Some((body, point)) = found else {
         k.shown = None;
+        k.pending = None;
         return;
     };
-    if !(k.radius > 0.0) {
-        k.radius = solidcraft_engine::cmd::scan::default_surface_radius(&app.session, Some(&body)).unwrap_or(10.0);
+    if !(k.area.radius > 0.0) {
+        k.area.radius = solidcraft_engine::cmd::scan::default_surface_radius(&app.session, Some(&body)).unwrap_or(10.0);
     }
     // Before the Tolerance row has drawn: the scan's own.
     if !(k.within > 0.0) {
         k.within = crate::scan_fidelity::effective(app, Some(&body), k.tolerance);
     }
     // What is selected stands in the key by its stamp (it is not in the revision).
-    let picked = if k.area == AREA_SELECTED {
+    let picked = if k.selected() {
         [selection.as_ref().map_or(0, |s| s.stamp), u64::MAX, u64::MAX]
     } else {
         [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()]
     };
     let key = (picked, k.reach().to_bits(), k.asked(), k.smoothing.to_bits(), k.within.to_bits(), app.session.revision);
     if k.shown.as_ref().is_some_and(|s| s.key == key) {
+        k.pending = None;
         return;
     }
-    let preview = if k.area == AREA_SELECTED {
-        solidcraft_engine::cmd::scan::surface_preview_selected(&app.session, k.asked(), k.smoothing, k.within)
-    } else {
-        solidcraft_engine::cmd::scan::surface_preview(&app.session, Some(&body), point, k.reach(), k.asked(), k.smoothing, k.within)
-    };
-    let result = preview.map_err(|e| e.to_string()).map(|found| {
-        let rgb = solidcraft_theme::Tokens::get().analysis.draft[1].map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8);
-        let mut dots = Vec::with_capacity(found.marked.len() * crate::scan_dots::DOT_SIZE);
-        for at in &found.marked {
-            crate::scan_dots::cloud_dot(&mut dots, &crate::scan_dots::Dot { at: *at, rgb, ..crate::scan_dots::Dot::default() });
-        }
+    // The colour is read here: the theme is the window thread's.
+    let rgb = solidcraft_theme::Tokens::get().analysis.draft[1].map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let (selected, reach, asked, smoothing, within) = (k.selected(), k.reach(), k.asked(), k.smoothing, k.within);
+    let work = move |s: &solidcraft_engine::Session| fitted(s, (!selected).then_some((body.as_str(), point, reach)), asked, smoothing, within, rgb);
+    let Some(made) = crate::scan_job::fetch(app, &mut k.pending, &key, work) else { return };
+    // The dots' version is counted here, on the window thread, whichever thread fitted them.
+    let result = made.map(|(found, dots)| {
         let version = FIT_VERSION.with(|v| {
             v.set(v.get() + 1);
             v.get()
         });
-        (found, version, Arc::new(dots))
+        (found, version, dots)
     });
     k.shown = Some(FitShown { key, result });
 }
@@ -615,28 +712,17 @@ pub(crate) fn own_or_set(
 pub fn fit_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut FitSurface, inputs: &[crate::selection::SelInput]) -> bool {
     fit(app, k, inputs);
     crate::dialogs_scan_surface_modes::fit_layout_row(ui, 0);
-    let (units, decimals) = (app.session.doc.units.clone(), app.preferences.length_decimals);
-    let areas = [tr("ui.scan_fit_area_round"), tr("ui.scan_fit_area_face"), tr("ui.scan_area_selected")];
-    choice_row(ui, tr("ui.scan_fit_area"), "scan_fit_area", &mut k.area, &areas);
-    if k.area == AREA_ROUND {
-        form_row(ui, tr("ui.scan_fit_radius"), |ui| ui_kit::length_field(ui, &mut k.radius, &units, decimals));
-        k.radius = k.radius.max(0.0);
-    }
-    let scan = if k.area == AREA_SELECTED {
+    crate::scan_area::row_of(app, ui, "scan_fit_area", &mut k.area, &AREA_WAYS, "ui.scan_fit_area_face");
+    let scan = if k.selected() {
         solidcraft_engine::cmd::scan::select::selected(&app.session).filter(|s| s.count > 0).map(|s| s.scan.clone())
     } else {
         clicked(inputs).map(|(body, _)| body)
     };
     let t = crate::scan_fidelity::row(app, ui, scan.as_deref(), &mut k.tolerance, &mut k.keep_for_scan);
     (k.within, k.keep_tolerance) = (t.mm, t.keep);
-    let details = [tr("ui.scan_fit_detail_auto"), tr("ui.scan_fit_detail_set")];
-    choice_row(ui, tr("ui.scan_fit_detail"), "scan_fit_detail", &mut k.detail, &details);
-    if k.detail == DETAIL_SET {
-        form_row(ui, tr("ui.scan_fit_controls"), |ui| ui_kit::number_field(ui, &mut k.controls, 4..=30, 0.2, ""));
-    } else if let Some(Ok((found, _, _))) = k.shown.as_ref().map(|s| &s.result) {
-        let chosen = found.controls.to_string();
-        form_row(ui, tr("ui.scan_fit_controls"), |ui| ui_kit::text(ui, &chosen, ui_kit::Text::Cell));
-    }
+    let chosen = k.shown.as_ref().and_then(|s| s.result.as_ref().ok()).map(|(found, _, _)| found.controls);
+    let detail = crate::scan_detail::Detail::AutoOrSet { way: &mut k.detail, count: &mut k.controls, range: 4..=30, chosen };
+    crate::scan_detail::row(ui, "scan_fit_detail", detail);
     more(ui, "scan_fit_more", &mut k.smoothing);
     match k.shown.as_ref().map(|s| &s.result) {
         Some(Ok((found, _, _))) => {
@@ -658,13 +744,20 @@ pub fn fit_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut FitSurface, inputs: &
         None => {}
     }
     form_row(ui, tr("ui.scan_fit_trim"), |ui| crate::dialogs::check(ui, &mut k.trim));
-    let hint = if k.area == AREA_SELECTED && scan.is_none() { "ui.scan_area_select_first" } else { "ui.scan_fit_hint" };
+    let hint = if k.selected() && scan.is_none() { "ui.scan_area_select_first" } else { "ui.scan_fit_hint" };
     ui_kit::text(ui, tr(hint), ui_kit::Text::Hint("scan_fit_hint"));
+    if k.pending.is_some() {
+        crate::scan_job::refining_note(ui, "scan_fit_surface_refining");
+    }
     false
 }
 
 /// What OK runs: the surface fitted round the point clicked.
 pub fn fit_commands(k: &FitSurface, inputs: &[crate::selection::SelInput]) -> Result<Vec<(String, Value)>, String> {
+    // The surface drawn is for a point or settings since changed: OK waits for the one being fitted.
+    if k.pending.is_some() {
+        return Err(tr("ui.scan_refining").into());
+    }
     let shown = k.shown.as_ref().ok_or("still fitting")?.result.as_ref().map_err(Clone::clone)?;
     let mut p = json!({
         "body": shown.0.body,
@@ -672,7 +765,7 @@ pub fn fit_commands(k: &FitSurface, inputs: &[crate::selection::SelInput]) -> Re
         "tolerance": format!("{} mm", k.within),
         "trim": k.trim,
     });
-    if k.area != AREA_SELECTED {
+    if !k.selected() {
         let (_, point) = clicked(inputs).ok_or_else(|| tr("ui.scan_fit_hint").to_owned())?;
         p["point"] = json!([point.x, point.y, point.z]);
     }
@@ -680,10 +773,10 @@ pub fn fit_commands(k: &FitSurface, inputs: &[crate::selection::SelInput]) -> Re
         p["controls"] = json!(n);
     }
     // What is selected on the scan is fitted when no point is given.
-    if k.area == AREA_FACE {
+    if k.area.way == crate::scan_area::GROW {
         p["whole_face"] = json!(true);
-    } else if k.area == AREA_ROUND {
-        p["radius"] = json!(format!("{} mm", k.radius));
+    } else if k.area.way == crate::scan_area::ROUND {
+        p["radius"] = json!(format!("{} mm", k.area.radius));
     }
     let mut out: Vec<(String, Value)> = crate::scan_fidelity::keep(k.keep_tolerance.as_ref()).into_iter().collect();
     out.push(("scan.fit_surface".into(), p));
@@ -989,6 +1082,18 @@ fn undo_last(k: &mut EditSurface) {
     refresh_mirror(k, plane);
 }
 
+/// Undo's key in Edit Surface (`edit.undo`, as the keymap binds it): its last change goes back
+/// as Undo Last Change takes it, not the design under the dialog (controls audit 2026-12-10:
+/// after New Free Form opened Edit Surface, Ctrl+Z undid the Free Form). False when there is no
+/// change to take back, or while a drag goes: the key then works as before.
+pub(crate) fn undo_key(k: &mut EditSurface) -> bool {
+    if k.history.is_empty() || k.drag.is_some() || k.stroke {
+        return false;
+    }
+    undo_last(k);
+    true
+}
+
 /// The faces' shape changed (a face added, points doubled): `faces` as edited from now on, what
 /// was moved kept moved where it still is.
 fn reshaped_to(k: &mut EditSurface, faces: Vec<NurbsSurface>) {
@@ -1131,6 +1236,7 @@ fn symmetry_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut EditSurface) {
             k.deleting = false;
             k.creasing = None;
             k.brushing = false;
+            k.growing = false;
             select::clear(k);
         }
     }
@@ -1608,7 +1714,7 @@ fn tr(id: &'static str) -> &'static str {
 }
 
 /// The dialog's rows.
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut EditSurface) -> bool {
+pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EditSurface) -> bool {
     load(app, k);
     let l = match &k.loaded {
         Some(Err(why)) => {
@@ -1633,8 +1739,9 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut EditSurface) -> bool {
     if sharp > 0 {
         form_row(ui, tr("ui.scan_edit_creases"), |ui| ui_kit::text(ui, &sharp.to_string(), ui_kit::Text::Cell));
     }
-    let kinds = [tr("ui.scan_edit_handles_dots"), tr("ui.scan_edit_handles_net")];
     let before = k.handles;
+    start_row(app, ui, k);
+    let kinds = [tr("ui.scan_edit_handles_dots"), tr("ui.scan_edit_handles_net")];
     choice_row(ui, tr("ui.scan_edit_handles"), "scan_edit_handles", &mut k.handles, &kinds);
     if k.handles != before {
         select::clear(k);
@@ -1642,7 +1749,9 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut EditSurface) -> bool {
         k.adding = None;
         k.creasing = None;
         k.brushing = false;
+        k.growing = false;
     }
+    grow_row(ui, k);
     let dots = k.handles != HANDLES_NET;
     symmetry_rows(app, ui, k);
     if l.covered.is_some() {
@@ -1736,6 +1845,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut EditSurface) -> bool {
         _ if k.keeping_half => tr("ui.scan_edit_keep_half_hint"),
         _ if k.deleting => tr("ui.scan_edit_delete_face_hint"),
         _ if k.brushing => tr("ui.scan_edit_brush_hint"),
+        _ if k.growing => tr("ui.scan_edit_grow_hint"),
         _ if k.creasing == Some(true) => tr("ui.scan_edit_crease_hint"),
         _ if k.creasing == Some(false) => tr("ui.scan_edit_uncrease_hint"),
         (Some(a), _) if a.side.is_none() => tr("ui.scan_edit_add_face_edge"),
@@ -1752,6 +1862,42 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut EditSurface) -> bool {
     false
 }
 
+/// Grow from Edge, on points on the surface: a dot of an open edge dragged pulls out a face. Under
+/// Starts with and Handles, the modes, so that it shows without scrolling in a 1280 × 720 window
+/// (below Add Face, the long panel hid it).
+fn grow_row(ui: &mut egui::Ui, k: &mut EditSurface) {
+    if k.handles != HANDLES_DOTS || k.joins.open.is_empty() {
+        return;
+    }
+    let style = if k.growing { ui_kit::Button::SmallSelected } else { ui_kit::Button::Normal };
+    if ui_kit::row(ui, "", |ui| ui_kit::button(ui, tr("ui.scan_edit_grow"), style)).clicked() {
+        k.growing = !k.growing;
+        k.adding = None;
+        k.deleting = false;
+        k.creasing = None;
+        k.brushing = false;
+        select::clear(k);
+        k.line = None;
+    }
+}
+
+/// Starts with: how Edit Surface opens next time (`edit_surface_start`), put in the open dialog
+/// at once too.
+fn start_row(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EditSurface) {
+    let starts = EditSurfaceStart::ALL;
+    let labels: Vec<&str> = starts.iter().map(|s| tr(s.label_id())).collect();
+    let mut chosen = starts.iter().position(|s| *s == app.preferences.edit_surface_start).unwrap_or(0);
+    let response = ui_kit::with_row_label_tooltip(ui, tr("ui.scan_edit_start_tip"), |ui| {
+        choice_row(ui, tr("ui.scan_edit_start"), "scan_edit_start", &mut chosen, &labels)
+    });
+    if response.changed()
+        && let Some(start) = starts.get(chosen).copied()
+    {
+        app.preferences.edit_surface_start = start;
+        start.apply(k);
+    }
+}
+
 /// The tools on the whole surface: Add Face, Increase Resolution, Snap All to Scan and Fit to
 /// Scan, one to a row.
 fn whole_tools(app: &SolveApp, ui: &mut egui::Ui, k: &mut EditSurface, l: &Loaded) {
@@ -1764,6 +1910,7 @@ fn whole_tools(app: &SolveApp, ui: &mut egui::Ui, k: &mut EditSurface, l: &Loade
         k.deleting = false;
         k.creasing = None;
         k.brushing = false;
+        k.growing = false;
         select::clear(k);
         k.line = None;
     }
@@ -1774,6 +1921,7 @@ fn whole_tools(app: &SolveApp, ui: &mut egui::Ui, k: &mut EditSurface, l: &Loade
             k.adding = None;
             k.creasing = None;
             k.brushing = false;
+            k.growing = false;
             select::clear(k);
         }
     }
@@ -1787,6 +1935,7 @@ fn whole_tools(app: &SolveApp, ui: &mut egui::Ui, k: &mut EditSurface, l: &Loade
                 k.adding = None;
                 k.deleting = false;
                 k.brushing = false;
+                k.growing = false;
                 select::clear(k);
                 k.line = None;
             }
@@ -1798,6 +1947,7 @@ fn whole_tools(app: &SolveApp, ui: &mut egui::Ui, k: &mut EditSurface, l: &Loade
         if ui_kit::row(ui, "", |ui| ui_kit::button(ui, tr("ui.scan_edit_brush"), style)).clicked() {
             k.brushing = !k.brushing;
             k.stroke = false;
+            k.growing = false;
             k.adding = None;
             k.deleting = false;
             k.creasing = None;
@@ -2612,7 +2762,8 @@ fn rows_for(k: &EditSurface, face: usize, side: Side) -> usize {
 
 /// A primary press at `at`: takes the handle under it, if any. With `copy` (Alt held) a point on
 /// an edge of the net has its edge copied beside itself first and the copy taken, to drag the
-/// surface out (Alt-drag; the control net of one face).
+/// surface out (Alt-drag; the control net of one face). With Grow from Edge on, a dot of an open
+/// edge taken drags a new face out of that edge.
 pub(crate) fn grab(app: &mut SolveApp, proj: &crate::viewport::Proj, at: egui::Pos2, mods: egui::Modifiers, brush_keys: bool) -> bool {
     let copy = mods.alt;
     let Some(k) = dialog(app) else { return false };
@@ -2655,8 +2806,9 @@ pub(crate) fn grab(app: &mut SolveApp, proj: &crate::viewport::Proj, at: egui::P
         select::begin_box(k, at, how);
         return true;
     };
-    // Keys that keep the choice make a press on a handle a click (it is added or taken away).
-    if how.keeps() && !copy {
+    // Keys that keep the choice make a press on a handle a click (it is added or taken away);
+    // Alt on the control net copies its edge out instead.
+    if how.keeps() && !(copy && k.handles == HANDLES_NET) {
         return false;
     }
     // A drag starts from the faces as shown (a refit the last drag made is kept).
@@ -2667,8 +2819,8 @@ pub(crate) fn grab(app: &mut SolveApp, proj: &crate::viewport::Proj, at: egui::P
         let group = select::dragged_with(k, index);
         let with: Vec<(usize, Vec3)> = group.iter().filter_map(|&i| k.shown_dots.get(i).map(|d| (i, d.at))).collect();
         let start = Arc::new(k.shown_dots.iter().map(|d| d.at).collect::<Vec<_>>());
-        // Alt on a dot of an open edge drags a new face out of that edge (Alt-drag).
-        let grow: Vec<(usize, Side)> = if copy {
+        // With Grow from Edge on, a dot of an open edge drags a new face out of that edge.
+        let grow: Vec<(usize, Side)> = if k.growing {
             k.joins.open.iter().copied().filter(|&(f, side)| k.joins.side(&k.faces, f, side).contains(&index)).collect()
         } else {
             Vec::new()
@@ -3189,8 +3341,8 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewpo
         if let Some(Ok((found, _, _))) = k.shown.as_ref().map(|s| &s.result) {
             draw_grid(painter, proj, &found.surface, egui::Stroke::new(1.5, t.surface_accent), true);
             // The radius as a circle round the point, square to the way the area faces.
-            if let (AREA_ROUND, Some(normal), Some((_, centre))) = (k.area, found.facing, clicked(&d.inputs)) {
-                draw_reach(painter, proj, centre, normal, k.radius, egui::Stroke::new(1.5, t.text));
+            if let (crate::scan_area::ROUND, Some(normal), Some((_, centre))) = (k.area.way, found.facing, clicked(&d.inputs)) {
+                draw_reach(painter, proj, centre, normal, k.area.radius, egui::Stroke::new(1.5, t.text));
             }
         }
         return;
@@ -3593,7 +3745,7 @@ mod tests {
         h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
         h.app.run("scan.fit_surface", json!({"point": [30, 30, 8], "radius": 28, "controls": 8})).unwrap();
         h.step(&json!({"view_anim": "front"})).unwrap();
-        h.app.preferences.edit_surface_drags_onto_scan = onto;
+        h.app.preferences.edit_surface_start = if onto { EditSurfaceStart::OnScanHeld } else { EditSurfaceStart::Lifted };
         h.app.start("scan.edit_surface");
         h.frames(3);
         control_net(&mut h);
@@ -3643,7 +3795,7 @@ mod tests {
         h.app.run("scan.fit_surface", json!({"point": [30, 30, 8], "radius": 25, "controls": 6})).unwrap();
         h.step(&json!({"view_anim": "front"})).unwrap();
         // Dragged onto the scan with the rest held, as these were written for.
-        h.app.preferences.edit_surface_drags_onto_scan = true;
+        h.app.preferences.edit_surface_start = EditSurfaceStart::OnScanHeld;
         h.app.start("scan.edit_surface");
         h.frames(3);
         assert!(editing(&h.app), "handles shown");
@@ -3774,7 +3926,7 @@ mod tests {
         h.app.run("scan.free_form", json!({"corners": [[10, 10, 0], [50, 10, 0], [50, 50, 0], [10, 50, 0]], "count": 6})).unwrap();
         h.step(&json!({"view_anim": "front"})).unwrap();
         // Dragged onto the scan with the rest held, as these were written for.
-        h.app.preferences.edit_surface_drags_onto_scan = true;
+        h.app.preferences.edit_surface_start = EditSurfaceStart::OnScanHeld;
         h.app.start("scan.edit_surface");
         h.frames(3);
         assert_eq!(
@@ -3889,11 +4041,32 @@ mod tests {
         assert_eq!(kind(&h).shown.len(), 2, "opens again as a network");
     }
 
-    /// Alt-drag a point on an open edge: a face is drawn out of that edge
-    /// as far as the point was taken, added when it is let go, sharing the edge and tangent to the
-    /// face it grows from.
+    /// In a 1280 × 720 window Grow from Edge shows in Edit Surface's options without scrolling,
+    /// beside the modes and above Add Face (it sat below Add Face, under the fold).
     #[test]
-    fn alt_drag_on_an_open_edge_grows_a_face() {
+    fn grow_from_edge_shows_without_scrolling_in_a_small_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        let path = h.dir.join("dome.stl");
+        std::fs::write(&path, dome_stl(40)).unwrap();
+        h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+        h.app.run("scan.free_form", json!({"corners": [[16, 20, 0], [28, 20, 0], [28, 40, 0], [16, 40, 0]], "count": 5})).unwrap();
+        h.app.start("scan.edit_surface");
+        h.frames(3);
+        let viewport = crate::scenario::rect_of("dialog:body:viewport").expect("the dialog's options");
+        assert!(viewport.max.y <= 720.0, "the options in the window: {viewport:?}");
+        let grow = crate::scenario::handle_at("dialog:button::Grow from Edge").expect("Grow from Edge");
+        let add = crate::scenario::handle_at("dialog:button::Add Face").expect("Add Face");
+        assert!(viewport.contains(grow), "Grow from Edge at {grow:?} shows in {viewport:?} unscrolled");
+        assert!(grow.y < add.y, "above Add Face: {grow:?} vs {add:?}");
+    }
+
+    /// With Grow from Edge on, a point on an open edge dragged: a face is drawn out of that edge
+    /// as far as the point was taken, added when it is let go, sharing the edge and tangent to the
+    /// face it grows from. Alt-drag no longer grows one (controls audit 2026-12-10: Alt also takes
+    /// points off the choice).
+    #[test]
+    fn grow_from_edge_drags_a_face_out_of_an_open_edge_and_alt_drag_does_not() {
         let mut h = crate::scenario::Harness::new();
         let path = h.dir.join("dome.stl");
         std::fs::write(&path, dome_stl(40)).unwrap();
@@ -3914,6 +4087,15 @@ mod tests {
             .expect("a dot on the edge");
         let to = dot.at + Vec3::new(10.0, 0.0, 0.0);
         h.step(&json!({"drag": [{"world": [dot.at.x, dot.at.y, dot.at.z]}, {"world": [to.x, to.y, to.z]}], "steps": 6, "alt": true})).unwrap();
+        h.frames(2);
+        assert_eq!(kind(&h).shown.len(), 1, "Alt-drag grows no face");
+        assert!(!kind(&h).growing, "Grow from Edge is off to start with");
+        h.step(&json!({"widget": tr("ui.scan_edit_grow")})).unwrap();
+        h.frames(2);
+        assert!(kind(&h).growing, "Grow from Edge on");
+        let dot = kind(&h).shown_dots[i];
+        let to = dot.at + Vec3::new(10.0, 0.0, 0.0);
+        h.step(&json!({"drag": [{"world": [dot.at.x, dot.at.y, dot.at.z]}, {"world": [to.x, to.y, to.z]}], "steps": 6})).unwrap();
         h.frames(2);
         let after = kind(&h).clone();
         assert_eq!(after.shown.len(), 2, "a face grown out of the edge: {:?}", after.note);
@@ -3945,8 +4127,8 @@ mod tests {
         let (wide, rms) = count(&h).expect("fitted");
         assert!(rms < 0.05, "close to the dome: {rms}");
         if let Some(Kind::ScanFitSurface(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
-            assert!(k.radius > 0.0, "the scan's own radius to start with");
-            k.radius /= 2.0;
+            assert!(k.area.radius > 0.0, "the scan's own radius to start with");
+            k.area.radius /= 2.0;
             k.detail = DETAIL_SET;
             k.controls = 4;
         }
@@ -3955,13 +4137,13 @@ mod tests {
         assert!(narrow < wide, "a smaller radius, a smaller area: {narrow} < {wide}");
         // The whole face takes no radius: the dome as far as it faces the way the click does.
         if let Some(Kind::ScanFitSurface(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
-            k.area = AREA_FACE;
+            k.area.way = crate::scan_area::GROW;
         }
         h.frames(2);
         let (face, _) = count(&h).unwrap();
         assert!(face > narrow, "the whole face is more than the small round: {face} > {narrow}");
         if let Some(Kind::ScanFitSurface(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
-            k.area = AREA_ROUND;
+            k.area.way = crate::scan_area::ROUND;
         }
         h.frames(2);
         assert_ne!(gpu_fit_marks(&h.app).unwrap().version, marks.version, "marked again");
@@ -3970,48 +4152,251 @@ mod tests {
         assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| d.error.clone()));
         assert!(h.app.session.model.state().body("Surface1").is_some(), "kept");
     }
-    /// Edit Surface opens on points on the surface with Snap set to Under the pointer; with the
-    /// preference `edit_surface_on_surface` off it opens on the control net with snapping off, as
-    /// it did before.
+
+    /// Fit Surface's Area row is the one every scan tool shares (controls audit 2026-12-10): Whole
+    /// face, Round the click and What is selected. Its growing keeps the name Whole face, as it grows
+    /// until the surface turns away, not by Select's angle as the others' Grow from the click does.
+    /// OK sends what it sent: `whole_face` for growing, the radius for round the click, neither (and
+    /// no point) for what is selected.
     #[test]
-    fn the_preference_keeps_edit_surface_opening_on_the_control_net() {
+    fn fit_surfaces_area_is_the_shared_row_and_sends_what_it_sent() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("dome.stl");
+        std::fs::write(&path, dome_stl(40)).unwrap();
+        h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+        h.step(&json!({"view_anim": "top"})).unwrap();
+        h.app.start("scan.fit_surface");
+        h.frames(2);
+        let top = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
+        h.step(&json!({"click": {"world": [30.0, 30.0, top(30.0, 30.0)]}})).unwrap();
+        h.frames(2);
+        let sent = |h: &mut crate::scenario::Harness, way: usize| {
+            if let Some(Kind::ScanFitSurface(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                k.area.way = way;
+                k.area.radius = 6.0;
+            }
+            h.frames(2);
+            let d = h.app.dialog.as_ref().expect("the dialog");
+            let Kind::ScanFitSurface(k) = &d.kind else { panic!("Fit Surface") };
+            let out = fit_commands(k, &d.inputs).expect("OK runs");
+            let p = out.last().map(|(_, p)| p.clone()).expect("scan.fit_surface");
+            (p.get("whole_face").cloned(), p.get("radius").cloned(), p.get("point").is_some())
+        };
+        assert_eq!(sent(&mut h, crate::scan_area::GROW), (Some(json!(true)), None, true), "grown: the whole face");
+        assert!(h.widget("Whole face").is_some() && h.widget("Grow from the click").is_none(), "its growing keeps its own name: it grows otherwise than the others' Grow from the click");
+        assert_eq!(sent(&mut h, crate::scan_area::ROUND), (None, Some(json!("6 mm")), true), "round the click: the radius");
+        assert!(h.widget("Round the click").is_some());
+        h.app.run("scan.select", json!({"region": {"point": [30.0, 30.0, top(30.0, 30.0)]}})).unwrap();
+        assert_eq!(sent(&mut h, crate::scan_area::SELECTED), (None, None, false), "what is selected, fitted as it is");
+        assert!(h.widget("What is selected").is_some());
+    }
+
+    /// On a large scan Fit Surface fits beside the window: the frame after the radius changes still
+    /// draws the last surface and its marks and says it is working, the design untouched; once the
+    /// worker hands back, the surface and the area marked are the ones fitted here.
+    #[test]
+    fn on_a_large_scan_fit_surface_fits_beside_the_window() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("dome.stl");
+        std::fs::write(&path, dome_stl(40)).unwrap();
+        h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+        h.step(&json!({"view_anim": "top"})).unwrap();
+        h.app.start("scan.fit_surface");
+        h.frames(2);
+        let top = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
+        h.step(&json!({"click": {"world": [30.0, 30.0, top(30.0, 30.0)]}})).unwrap();
+        h.frames(2);
+        let shown = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::ScanFitSurface(k)) => (k.shown.clone(), k.pending.is_some(), k.clone()),
+            _ => panic!("the Fit Surface dialog"),
+        };
+        let first = shown(&h).0.expect("fitted");
+        let marks = gpu_fit_marks(&h.app).expect("the area marked").version;
+        let features = h.app.session.doc.features.len();
+        crate::scan_job::force(true);
+        let gate = crate::scan_job::hold();
+        if let Some(Kind::ScanFitSurface(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            k.area.radius /= 2.0;
+        }
+        h.frames(2);
+        let (now, working, k) = shown(&h);
+        assert!(working, "fitted beside the window");
+        assert_eq!(now.map(|s| s.key), Some(first.key), "the last surface stays drawn meanwhile");
+        assert_eq!(gpu_fit_marks(&h.app).map(|m| m.version), Some(marks), "and its marks");
+        let inputs = h.app.dialog.as_ref().map(|d| d.inputs.clone()).unwrap();
+        assert!(fit_commands(&k, &inputs).is_err(), "OK waits for the surface being fitted");
+        assert_eq!(h.app.session.doc.features.len(), features, "nothing in the design changed");
+        gate.open();
+        for _ in 0..1000 {
+            h.frames(1);
+            if !shown(&h).1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        crate::scan_job::force(false);
+        let (now, working, k) = shown(&h);
+        assert!(!working, "fitted");
+        let now = now.expect("the new surface");
+        assert_ne!(now.key, first.key, "for the new radius");
+        let (body, point) = clicked(&inputs).expect("the point clicked");
+        let rgb = solidcraft_theme::Tokens::get().analysis.draft[1].map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let here = fitted(&h.app.session, Some((&body, point, k.reach())), k.asked(), k.smoothing, k.within, rgb);
+        let (Ok((found, _, dots)), Ok((found_here, dots_here))) = (&now.result, &here) else { panic!("fitted: {:?}", now.result.as_ref().err()) };
+        assert_eq!(format!("{found:?}"), format!("{found_here:?}"), "the surface fitted on the window thread");
+        assert_eq!(dots, dots_here, "the area marked as there");
+        assert_ne!(gpu_fit_marks(&h.app).map(|m| m.version), Some(marks), "marked again");
+        assert_eq!(h.app.session.doc.features.len(), features);
+    }
+
+    /// Edit Surface opens with a dragged point onto the scan under the pointer and the points
+    /// round it following (controls audit 2026-12-10: it opened with snapping off, a dragged point
+    /// lifting off the scan). Its Starts with choice puts another start in the open dialog and
+    /// keeps it for the next time, across a restart too.
+    #[test]
+    fn edit_surface_opens_on_the_scan_and_its_starts_with_choice_is_kept() {
         let mut h = crate::scenario::Harness::new();
         let path = h.dir.join("dome.stl");
         std::fs::write(&path, dome_stl(20)).unwrap();
         h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
         h.app.run("scan.fit_surface", json!({"point": [30, 30, 8], "radius": 20, "controls": 5})).unwrap();
-        assert!(h.app.preferences.edit_surface_on_surface, "on by default");
         h.app.start("scan.edit_surface");
-        h.frames(2);
+        h.frames(3);
         let k = kind(&h);
         assert_eq!(
             (k.handles, k.snap, k.neighbours, k.refit),
-            (HANDLES_DOTS, SNAP_OFF, NEIGHBOURS_FOLLOW, 0),
-            "the default: lifted off the scan, the rest following"
+            (HANDLES_DOTS, SNAP_POINTER, NEIGHBOURS_FOLLOW, 0),
+            "the default: onto the scan, the points round it following"
         );
-        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
-        h.settle();
-        assert!(!h.app.preferences.edit_surface_drags_onto_scan, "off by default");
-        h.app.preferences.edit_surface_drags_onto_scan = true;
-        h.app.start("scan.edit_surface");
+        let label = tr("ui.scan_edit_start");
+        h.step(&json!({"click": {"handle": format!("dialog:{label}")}})).unwrap();
+        let net = tr(EditSurfaceStart::ControlNet.label_id());
+        h.step(&json!({"click": {"handle": format!("dialog:{label}:{net}")}})).unwrap();
         h.frames(2);
         let k = kind(&h);
-        assert_eq!(
-            (k.handles, k.snap, k.neighbours, k.refit),
-            (HANDLES_DOTS, SNAP_POINTER, NEIGHBOURS_HOLD, REFIT_AROUND),
-            "onto the scan, the rest held, as before"
-        );
+        assert_eq!((k.handles, k.snap, k.neighbours, k.refit), (HANDLES_NET, SNAP_OFF, NEIGHBOURS_HOLD, REFIT_AROUND), "put in the open dialog");
+        assert_eq!(h.app.preferences.edit_surface_start, EditSurfaceStart::ControlNet);
         h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
         h.settle();
-        h.app.preferences.edit_surface_on_surface = false;
         h.app.start("scan.edit_surface");
         h.frames(2);
-        assert_eq!((kind(&h).handles, kind(&h).snap), (HANDLES_NET, SNAP_OFF), "the old default, kept behind the preference");
+        assert_eq!((kind(&h).handles, kind(&h).snap), (HANDLES_NET, SNAP_OFF), "kept for the next time");
+        let saved = serde_json::to_value(&h.app.preferences).unwrap();
+        assert_eq!(crate::prefs::lenient(&saved).edit_surface_start, EditSurfaceStart::ControlNet, "and after a restart");
+        for (start, others) in [(EditSurfaceStart::OnScanHeld, NEIGHBOURS_HOLD), (EditSurfaceStart::Lifted, NEIGHBOURS_FOLLOW)] {
+            h.app.preferences.edit_surface_start = start;
+            h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+            h.settle();
+            h.app.start("scan.edit_surface");
+            h.frames(2);
+            let snap = if start == EditSurfaceStart::Lifted { SNAP_OFF } else { SNAP_POINTER };
+            assert_eq!((kind(&h).handles, kind(&h).snap, kind(&h).neighbours), (HANDLES_DOTS, snap, others), "{start:?}");
+        }
     }
 
-    /// By default a point of a Free Form dragged up in the front view lifts off the scan, and the
-    /// points round it rise with it, less the farther they are: the surface bulges up rather than
-    /// the point sliding along the scan (it used to slide, and the grid was pulled sideways).
+    /// Preferences saved before Starts with keep what the retired preferences chose: off
+    /// `edit_surface_on_surface` opens on the control net, on `edit_surface_drags_onto_scan` puts
+    /// a dragged point onto the scan with the rest held, and the old defaults read as the new one.
+    /// The retired keys are not written back with a value.
+    #[test]
+    fn edit_surface_preferences_saved_before_starts_with_keep_their_choice() {
+        for (saved, start) in [
+            (json!({"edit_surface_on_surface": false, "edit_surface_drags_onto_scan": false}), EditSurfaceStart::ControlNet),
+            (json!({"edit_surface_on_surface": false, "edit_surface_drags_onto_scan": true}), EditSurfaceStart::ControlNet),
+            (json!({"edit_surface_on_surface": true, "edit_surface_drags_onto_scan": true}), EditSurfaceStart::OnScanHeld),
+            (json!({"edit_surface_on_surface": true, "edit_surface_drags_onto_scan": false}), EditSurfaceStart::OnScanFollowing),
+            (json!({"edit_surface_start": "lifted"}), EditSurfaceStart::Lifted),
+            (json!({"edit_surface_start": "sideways"}), EditSurfaceStart::OnScanFollowing),
+            (json!({}), EditSurfaceStart::OnScanFollowing),
+        ] {
+            let read = crate::prefs::lenient(&saved);
+            assert_eq!(read.edit_surface_start, start, "{saved}");
+            let written = serde_json::to_value(&read).unwrap();
+            assert!(written["edit_surface_on_surface"].is_null() && written["edit_surface_drags_onto_scan"].is_null(), "{written}");
+            assert_eq!(crate::prefs::lenient(&written).edit_surface_start, start, "read again: {saved}");
+        }
+    }
+
+    /// By default a point of a Free Form dragged across a dome from above lands on the scan under
+    /// the pointer, and the points round it move with it.
+    #[test]
+    fn by_default_a_dragged_point_stays_on_the_scan_and_its_neighbours_follow() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("dome.stl");
+        std::fs::write(&path, dome_stl(40)).unwrap();
+        h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+        h.app.run("scan.free_form", json!({"corners": [[10, 10, 0], [50, 10, 0], [50, 50, 0], [10, 50, 0]], "count": 6})).unwrap();
+        h.step(&json!({"view_anim": "top"})).unwrap();
+        h.app.start("scan.edit_surface");
+        h.frames(3);
+        let before = kind(&h).shown_dots.clone();
+        let near = Vec3::new(30.0, 30.0, 8.0);
+        let k = before.iter().enumerate().min_by(|a, b| a.1.at.dist(near).total_cmp(&b.1.at.dist(near))).map(|(i, _)| i).unwrap();
+        let from = before[k].at;
+        let to = from + Vec3::new(5.0, 0.0, 0.0);
+        h.step(&json!({"drag": [{"world": [from.x, from.y, from.z]}, {"world": [to.x, to.y, to.z]}], "steps": 6})).unwrap();
+        h.frames(2);
+        let after = kind(&h).shown_dots.clone();
+        let p = after[k].at;
+        let dome = 8.0 - 0.004 * ((p.x - 30.0).det_powi(2) + (p.y - 30.0).det_powi(2));
+        assert!(p.x - from.x > 3.0, "moved with the pointer: {from:?} → {p:?}");
+        assert!((p.z - dome).abs() < 0.1, "on the scan: {p:?}, the dome at {dome}");
+        let moved = (0..after.len()).filter(|&i| i != k && after[i].at.dist(before[i].at) > 0.2).count();
+        assert!(moved >= 4, "the points round it moved with it: {moved}");
+    }
+
+    /// Undo's key in Edit Surface takes back its last change, as Undo Last Change does, and leaves
+    /// the design under the dialog alone (controls audit 2026-12-10: after New Free Form, Ctrl+Z
+    /// undid the Free Form). Undo moved to another key does the same. With no change left to take
+    /// back, the key undoes the design as before.
+    #[test]
+    fn undo_in_edit_surface_takes_back_its_last_change_not_the_free_form() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("dome.stl");
+        std::fs::write(&path, dome_stl(40)).unwrap();
+        h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+        h.app.run("scan.free_form", json!({"corners": [[10, 10, 0], [50, 10, 0], [50, 50, 0], [10, 50, 0]], "count": 6})).unwrap();
+        h.step(&json!({"view_anim": "top"})).unwrap();
+        h.app.start("scan.edit_surface");
+        h.frames(3);
+        let (doc, depth) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        let free_form = |h: &crate::scenario::Harness| h.app.session.model.state().body("FreeForm1").is_some();
+        assert!(free_form(&h));
+        let before = kind(&h).shown_dots.clone();
+        let near = Vec3::new(30.0, 30.0, 8.0);
+        let k = before.iter().enumerate().min_by(|a, b| a.1.at.dist(near).total_cmp(&b.1.at.dist(near))).map(|(i, _)| i).unwrap();
+        let drag = |h: &mut crate::scenario::Harness| {
+            let from = kind(h).shown_dots[k].at;
+            let to = from + Vec3::new(5.0, 0.0, 0.0);
+            h.step(&json!({"drag": [{"world": [from.x, from.y, from.z]}, {"world": [to.x, to.y, to.z]}], "steps": 6})).unwrap();
+            h.frames(2);
+            assert!(kind(h).shown_dots[k].at.dist(from) > 2.0, "the point dragged");
+        };
+        drag(&mut h);
+        h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+        h.frames(2);
+        assert!(kind(&h).shown_dots[k].at.dist(before[k].at) < 1e-6, "Undo put the point back");
+        assert!(free_form(&h), "the Free Form is still there");
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "the design is as it was");
+        assert_eq!(h.app.session.undo.len(), depth, "and its undo history too");
+        // Undo on another key.
+        crate::keymap::bind(&mut h.app, "edit.undo", "Ctrl+U", true).unwrap();
+        drag(&mut h);
+        h.step(&json!({"key": "U", "cmd": true})).unwrap();
+        h.frames(2);
+        assert!(kind(&h).shown_dots[k].at.dist(before[k].at) < 1e-6, "Undo on Ctrl+U put the point back");
+        assert_eq!(h.app.session.undo.len(), depth);
+        // Nothing left to take back: the design's Undo, as before.
+        assert!(kind(&h).history.is_empty());
+        h.step(&json!({"key": "U", "cmd": true})).unwrap();
+        h.frames(2);
+        assert!(h.app.session.undo.len() < depth || !free_form(&h), "the design's Undo ran");
+    }
+
+    /// Started lifted off the scan, a point of a Free Form dragged up in the front view lifts off
+    /// the scan, and the points round it rise with it, less the farther they are: the surface
+    /// bulges up rather than the point sliding along the scan (it used to slide, and the grid was
+    /// pulled sideways).
     #[test]
     fn a_point_dragged_up_lifts_off_the_scan_and_its_neighbours_follow() {
         let mut h = crate::scenario::Harness::new();
@@ -4020,6 +4405,7 @@ mod tests {
         h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
         h.app.run("scan.free_form", json!({"corners": [[10, 10, 0], [50, 10, 0], [50, 50, 0], [10, 50, 0]], "count": 6})).unwrap();
         h.step(&json!({"view_anim": "front"})).unwrap();
+        h.app.preferences.edit_surface_start = EditSurfaceStart::Lifted;
         h.app.start("scan.edit_surface");
         h.frames(3);
         let before = kind(&h).shown_dots.clone();
@@ -4149,6 +4535,10 @@ mod tests {
         assert_ne!(selected, nothing, "the scan selected is painted in the selection colour with no dialog open");
 
         assert!(h.app.preferences.free_form_plain_scan, "on by default");
+        // Its words say what it covers: every scan tool that marks the scan (Fit Shape, Split,
+        // Select on Scan too), not the Free Form tools alone (controls audit 2026-12-10).
+        let words = format!("{} {}", solidcraft_ui_text::tr("prefs.free_form_plain_scan"), solidcraft_ui_text::tr("prefs.free_form_plain_scan_note"));
+        assert!(!words.to_lowercase().contains("free form") && !words.to_lowercase().contains("free-form"), "{words}");
         h.app.start("scan.edit_surface");
         h.frames(3);
         assert!(crate::dialogs_scan_free_form::plain_scan(&h.app));
@@ -4273,7 +4663,7 @@ mod tests {
         h.app.run("scan.free_form", json!({"corners": [[10, 10, 0], [50, 10, 0], [50, 50, 0], [10, 50, 0]], "count": 5})).unwrap();
         h.step(&json!({"view_anim": "top"})).unwrap();
         // Dragged onto the scan with the rest held, as these were written for.
-        h.app.preferences.edit_surface_drags_onto_scan = true;
+        h.app.preferences.edit_surface_start = EditSurfaceStart::OnScanHeld;
         h.app.start("scan.edit_surface");
         h.frames(3);
         let dome = |x: f64, y: f64| 8.0 - 0.004 * ((x - 30.0).det_powi(2) + (y - 30.0).det_powi(2));
@@ -4388,7 +4778,7 @@ mod tests {
         h.app.run("scan.free_form", json!({"corners": [[10, 10, 0], [50, 10, 0], [50, 50, 0], [10, 50, 0]], "count": 6})).unwrap();
         h.step(&json!({"view_anim": "top"})).unwrap();
         // Dragged onto the scan with the rest held, as these were written for.
-        h.app.preferences.edit_surface_drags_onto_scan = true;
+        h.app.preferences.edit_surface_start = EditSurfaceStart::OnScanHeld;
         h.app.start("scan.edit_surface");
         h.frames(3);
         let dots = kind(&h).shown_dots.clone();
@@ -4536,7 +4926,7 @@ mod tests {
         h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
         h.app.run("scan.free_form", json!({"corners": [[10, 10, 0], [50, 10, 0], [50, 50, 0], [10, 50, 0]], "count": 6})).unwrap();
         // Dragged onto the scan with the rest held, as these were written for.
-        h.app.preferences.edit_surface_drags_onto_scan = true;
+        h.app.preferences.edit_surface_start = EditSurfaceStart::OnScanHeld;
         h.app.start("scan.edit_surface");
         h.frames(3);
         let Some(Kind::ScanEditSurface(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the dialog") };

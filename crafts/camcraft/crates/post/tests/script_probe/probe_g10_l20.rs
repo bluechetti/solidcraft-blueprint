@@ -161,6 +161,11 @@ fn eval(program: &str, shape: &Shape, cfg: Config, shift: Pt) -> linuxcnc_probe:
     linuxcnc_probe::run(program, cfg, &material).unwrap_or_else(|e| panic!("{e}\n{program}"))
 }
 
+/// The per-axis deviation reports; a bore's or a boss's diameter reports (#6143) are pinned in `probe_diameter`.
+fn centre_reports(lines: &[String]) -> usize {
+    lines.iter().filter(|l| !l.contains(" DIA ERROR ")).count()
+}
+
 fn assert_two_wcs_result(run: &linuxcnc_probe::Run, c: &Case, old_target: Pt, shift: Pt, label: &str) {
     assert_eq!(run.stop, Stop::M30, "{label}");
     assert!(!run.probe_tlos.is_empty(), "{label}: expected G38.2 probe moves");
@@ -170,9 +175,9 @@ fn assert_two_wcs_result(run: &linuxcnc_probe::Run, c: &Case, old_target: Pt, sh
         run.probe_tlos
     );
     assert_eq!(
-        run.debug_lines.len(),
+        centre_reports(&run.debug_lines),
         c.found.len(),
-        "{label}: expected {} live DEBUG lines, got {:?}",
+        "{label}: expected {} live centre DEBUG lines, got {:?}",
         c.found.len(),
         run.debug_lines
     );
@@ -210,7 +215,8 @@ fn g10_l20_and_tolerance_checks_are_guarded_by_task_for_both_posts() {
 
             let debug_idxs: Vec<usize> =
                 lines.iter().enumerate().filter(|(_, l)| l.starts_with("(DEBUG, PROBE ")).map(|(i, _)| i).collect();
-            assert_eq!(debug_idxs.len(), want_axes, "{name} {input}: expected {want_axes} DEBUG lines:\n{prog}");
+            let centre_idxs = debug_idxs.iter().filter(|&&i| !lines[i].contains(" DIA ERROR ")).count();
+            assert_eq!(centre_idxs, want_axes,"{name} {input}: expected {want_axes} DEBUG lines:\n{prog}");
             for d_idx in debug_idxs {
                 assert!(
                     d_idx > task_if_idx && d_idx < g10_idx,
@@ -253,7 +259,7 @@ fn preview_mode_skips_g10_l20_and_keeps_target_offset_unchanged() {
             let unguarded = prog.replace("if [#<_task> EQ 1]", "if [1 EQ 1]");
             let bad = eval(&unguarded, &c.shape, base_config(false, [0.0; 3]), SHIFT);
             assert_eq!(bad.stop, Stop::M30, "{name} {}: negative control reaches M30", c.name);
-            assert_eq!(bad.debug_lines.len(), c.found.len(), "{name} {}: unguarded DEBUG runs in preview", c.name);
+            assert_eq!(centre_reports(&bad.debug_lines), c.found.len(),"{name} {}: unguarded DEBUG runs in preview", c.name);
             assert_ne!(bad.offsets[1], G55, "{name} {}: unguarded G10 L20 mutates G55 in preview", c.name);
         }
     }

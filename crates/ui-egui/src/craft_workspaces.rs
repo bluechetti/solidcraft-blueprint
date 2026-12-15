@@ -1690,12 +1690,12 @@ pub(crate) mod hosts {
             rows
         }
 
-        /// FieldCraft's deck writers (Solve > Decks), as rows of File > Write Deck.
+        /// FieldCraft's deck writers (its catalogue's deck entries), as rows of File > Write Deck.
         fn deck_rows() -> Vec<crate::ui_kit::Item> {
-            use blueprint_crafts::sim_core::engine::catalogue::{CATALOGUE, Tab};
+            use blueprint_crafts::sim_core::engine::catalogue::{CATALOGUE, Status};
             CATALOGUE
                 .iter()
-                .filter(|c| c.tab == Tab::Solve && c.panel == "Decks" && c.command().is_some())
+                .filter(|c| matches!(c.status, Status::Deck { .. }) && c.command().is_some())
                 .map(|c| super::menu_row(&format!("deck.write.{}", c.id), c.label, "", "export", true))
                 .collect()
         }
@@ -2020,7 +2020,10 @@ mod tests {
         assert!(run_command(&mut h.app, sim.0), "a Craft's command");
         h.frames(3);
         assert_eq!(active(&h.app), Some(Craft::Simulate), "picking it shows Simulate");
-        assert_eq!(modes(&h.app, Craft::Simulate).len(), 4, "Prepare, Model, Analysis, Results");
+        // FieldCraft's own workspaces (Mesh, Model, Results since upstream 27a0119329).
+        let workspaces = blueprint_crafts::sim_core::engine::catalogue::Workspace::ALL;
+        let labels: Vec<_> = modes(&h.app, Craft::Simulate).into_iter().map(|(_, label, _)| label).collect();
+        assert_eq!(labels, workspaces.map(|w| w.label().to_owned()).to_vec(), "one mode per FieldCraft workspace");
         enter_mode(&mut h.app, Craft::Simulate, "results").unwrap();
         h.frames(3);
         assert_eq!(mode_label(&h.app).as_deref(), Some("Results"), "the switcher's caption is the mode");

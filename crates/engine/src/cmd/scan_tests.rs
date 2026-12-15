@@ -397,29 +397,44 @@ fn find_symmetry_on_a_region_finds_that_regions_plane() {
     assert!(off.abs() < 0.05, "through X = 30: {off} {reply}");
 }
 
-/// A scan that missed the block's end beyond X = 45 gets that end back from the other side, as an
-/// amber mesh body of its own, in one undo step; the whole block is missing nothing.
+/// A scan that missed the block's end beyond X = 45 gets that end back from the other side, added
+/// to the scan itself as a Mirror Fill step, in one undo step: still one scan, so a scan tool that
+/// works on the only scan goes on working (a body of its own beside it made two, and every later
+/// scan tool refused: controls audit 2026-12-10, problem 5). The whole block is missing nothing.
 #[test]
 fn complete_by_mirroring_adds_what_the_scan_missed() {
+    use solidcraft_doc::FeatureKind;
+    use solidcraft_doc::scan_clean::CleanStep;
     let (mut s, body, place) = session_with_part_of_the_block("mirror-fill", |t| t.iter().any(|p| p.x < 45.0));
     let (point, normal) = (place(Vec3::new(30.0, 10.0, 10.0)), place(Vec3::X) - place(Vec3::ZERO));
     let plane = json!({"point": [point.x, point.y, point.z], "normal": [normal.x, normal.y, normal.z]});
+    // Along the block, as it was made.
+    let back = |p: Vec3| (p - point).dot(normal) + 30.0;
+    let farthest = |s: &Session| {
+        let state = s.model.state();
+        let (positions, triangles) = state.body(&body).and_then(|b| b.body.triangle_mesh()).expect("the scan is a mesh body");
+        (positions.iter().map(|p| back(*p)).fold(f64::MIN, f64::max), triangles.len())
+    };
+    let (end, triangles) = farthest(&s);
+    assert!(end < 46.0, "the scan stops short of the end: {end}");
     let before = s.doc.features.len();
     let reply = run(&mut s, "scan.complete_by_mirroring", json!({"plane": plane}));
-    assert_eq!(reply["body"], body.as_str());
-    let fill = reply["fill"].as_str().unwrap().to_owned();
-    assert_eq!(fill, format!("{body} Mirror Fill"));
-    assert!(reply["triangles"].as_u64().unwrap() > 50 && reply["joined"].as_u64().unwrap() > 0, "{reply}");
-    let state = s.model.state();
-    let (positions, _) = state.body(&fill).and_then(|b| b.body.triangle_mesh()).expect("the fill is a mesh body");
-    // Every point of the fill, as the block was made, is on the missing end.
-    let back = |p: Vec3| (p - point).dot(normal) + 30.0;
-    assert!(positions.iter().all(|p| back(*p) > 44.0 - STL), "only the missing end");
-    assert!(positions.iter().any(|p| (back(*p) - 60.0).abs() < 1e-3), "out to the block's end");
-    drop(state);
+    let meshes: Vec<String> = s.model.state().bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect();
+    assert_eq!(meshes, vec![body.clone()], "one scan");
+    assert_eq!((reply["body"].as_str(), reply["fill"].as_str()), (Some(body.as_str()), Some(body.as_str())), "{reply}");
+    let added = reply["triangles"].as_u64().unwrap();
+    assert!(added > 50 && reply["joined"].as_u64().unwrap() > 0, "{reply}");
+    let (end, now) = farthest(&s);
+    assert!((end - 60.0).abs() < 1e-3, "the scan out to the block's end: {end}");
+    assert_eq!(now as u64, triangles as u64 + added);
     assert_eq!(s.doc.features.len(), before + 1, "one feature");
+    let step = s.doc.features.last().map(|f| &f.kind);
+    assert!(matches!(step, Some(FeatureKind::ScanClean { step: CleanStep::MirrorFill { reach: None, .. }, .. })), "{step:?}");
+    // A scan tool that needs one scan works on it.
+    let survey = run(&mut s, "scan.survey", json!({}));
+    assert_eq!(survey["body"].as_str(), Some(body.as_str()), "{survey}");
     run(&mut s, "edit.undo", json!({}));
-    assert!(s.model.state().body(&fill).is_none(), "one undo takes it away");
+    assert_eq!((s.doc.features.len(), farthest(&s).1), (before, triangles), "one undo takes it away");
 
     let (mut whole, _, _) = session_with_a_symmetric_scan("mirror-whole");
     let refused = whole.execute("scan.complete_by_mirroring", &json!({"plane": plane})).unwrap_err().to_string();
@@ -697,6 +712,32 @@ fn scan_deviation_measures_the_scan_against_the_model() {
     assert!(s.scan_deviation.is_none());
     let err = s.execute("scan.deviation", &json!({"tolerance": 1, "limit": 0.5})).unwrap_err().to_string();
     assert!(err.contains("more than"), "{err}");
+}
+
+/// With fitted faces shown beside what Reconstruct built, the Verdict and Scan Deviation measure
+/// against `<scan> Reconstructed` when no model is named or selected (they refused, "select the
+/// model", after any Fit); with neither of those built, two models still ask which.
+#[test]
+fn the_verdict_measures_against_what_was_reconstructed_beside_fitted_faces() {
+    let mut tris = Vec::new();
+    let at = |i: u32, j: u32| Vec3::new(f64::from(i), f64::from(j), 8.0);
+    for i in 0..40 {
+        for j in 0..20 {
+            tris.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+            tris.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+        }
+    }
+    let (mut s, scan) = session_with_triangles("verdict-reconstructed", &tris);
+    run(&mut s, "solid.box", json!({"body_name": "Fitted Faces", "operation": "new", "length": 10, "width": 10, "height": 8}));
+    run(&mut s, "solid.box", json!({"body_name": "Fitted Plane", "operation": "new", "length": 10, "width": 10, "height": 8, "corner": [20, 0, 0]}));
+    let refused = s.execute("scan.verdict", &json!({"body": scan})).unwrap_err().to_string();
+    assert!(refused.contains("select the model"), "two models, neither built on the scan: {refused}");
+    let built = format!("{scan} Reconstructed");
+    run(&mut s, "solid.box", json!({"body_name": built, "operation": "new", "length": 40, "width": 20, "height": 8}));
+    let deviation = run(&mut s, "scan.deviation", json!({"scan": scan}));
+    assert_eq!(deviation["body"], json!(built), "{deviation}");
+    let verdict = run(&mut s, "scan.verdict", json!({"body": scan}));
+    assert!(verdict["verdict"].is_string(), "{verdict}");
 }
 
 /// Cast lettering the model lacks is said apart from the part's form: a pad 6 × 3 mm, 0.4 mm
@@ -1675,8 +1716,8 @@ fn remove_floating_takes_the_speck_off_where_the_scan_lies() {
 }
 
 /// A plate with a hole and a speck beside it: Clean Up takes the speck off and closes the hole,
-/// each its own step; Repair has nothing to do and says so; one undo takes it all back. Fill
-/// Holes given a point by the plate's rim caps the rim instead of the hole.
+/// each its own step (with `in_place`, none); Repair has nothing to do and says so; one undo
+/// takes it all back. Fill Holes given a point by the plate's rim caps the rim instead of the hole.
 #[test]
 fn clean_up_runs_the_tools_each_as_a_step() {
     let mut triangles = Vec::new();
@@ -1703,6 +1744,12 @@ fn clean_up_runs_the_tools_each_as_a_step() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.features.len(), features, "one undo step");
     assert!(s.execute("scan.clean_up", &json!({"repair": false, "floating": false, "holes": false})).is_err());
+    // With `in_place` each tool writes the scan back into its Insert Mesh: no step, one undo.
+    run(&mut s, "scan.clean_up", json!({"in_place": true}));
+    assert_eq!(s.doc.features.len(), features, "in place: no step");
+    assert!(bounds(&s, &body).1.x <= 20.0 + STL, "in place: the speck is gone");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(bounds(&s, &body).1.x > 40.0, "in place: one undo brings the speck back");
 
     // A point on the rim's corner: the rim is capped, the hole left.
     let (mut s, _) = session_with_triangles("cap-rim", &plate);
@@ -4581,6 +4628,9 @@ fn wrap_scan_makes_a_closed_scan_one_solid_within_its_tolerance() {
     assert_eq!(r["checks"]["validity"], "pass", "{r}");
     assert!(r["checks"].get("validity_detail").is_none(), "{r}");
     assert_eq!(r["checks"]["self_intersection"], "unknown", "{r}");
+    // What it says is the check of the body the design keeps (read back from the wrap's STEP).
+    let kept = s.model.state().body(&surface).map(|b| b.body.clone()).expect("the wrap is kept");
+    assert!(crate::kernel::validity(&kept).ok(), "the body kept passes as the reply says");
 }
 
 /// Auto Surface fits to the scan's tolerance when given none (0.3 mm set for this scan), and the
@@ -4740,8 +4790,9 @@ fn a_thin_slabs_wrap_has_no_place_deeper_than_it_lies_off_the_scan() {
 /// 36,000 patches, whose record (about 110 items a patch) is past the 4 million items a record read
 /// from outside may hold. The wrap is kept as STEP text and read back, and was refused when the
 /// feature was added (`portable B-rep: item budget`); its STEP file's entities now bound it. It is
-/// one solid, says its parts are checked in the background, and saved once that ends it keeps its
-/// model and opens as the same body, face for face. Heavy: about two minutes in release
+/// one solid; asked for itself, Auto Surface waits for the import's check of the body kept and says
+/// its validity in the reply (no note of a background check), and saved it keeps its model and
+/// opens as the same body, face for face. Heavy: about two minutes in release
 /// (`.config/nextest.toml`).
 #[test]
 fn a_wrap_of_more_than_36000_patches_is_kept_saved_and_opened() {
@@ -4750,7 +4801,8 @@ fn a_wrap_of_more_than_36000_patches_is_kept_saved_and_opened() {
     assert_eq!(r["solid"].as_bool(), Some(true), "{r}");
     let patches = r["patches"].as_u64().unwrap();
     assert!(patches > 36_000, "{patches} patches: past the record budget a fixed cap gave");
-    assert!(r["warning"].as_str().is_some_and(|w| w.contains("checked in the background")), "{r}");
+    assert!(matches!(r["checks"]["validity"].as_str(), Some("pass" | "fail")), "the kept body's validity is said: {r}");
+    assert!(!r["warning"].as_str().is_some_and(|w| w.contains("background")), "{r}");
     let surface = r["surface"].as_str().unwrap().to_string();
     let faces_and_volume = |s: &Session| {
         let state = s.model.state();
@@ -5246,4 +5298,62 @@ fn faces_meshed_farther_off_than_a_quarter_of_the_tolerance_are_named() {
     assert_eq!((named.faces, named.worst), (2, 0.5));
     assert!((named.share - 2.5 / 3.0).abs() < 1e-12, "{}", named.share);
     assert!(super::mesh_off(&surface, &[off(0, 0.01), off(2, 0.025)], 0.1).is_none());
+}
+
+/// The part's own deviation is told apart from the model's faults: a plate's top scanned turned
+/// 0.13° about its middle, against a model whose top is level, is the part's (`part_deviation`, a
+/// tilt of 0.13°), and with it set aside the scan is within the tolerance where it was not; the
+/// same top scanned level but 0.3 mm high is the model's depth read wrong, and nothing is set
+/// aside. The model is not changed either way.
+#[test]
+fn the_verdict_tells_a_part_turned_a_little_from_a_model_built_wrong() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-scan-turned-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let top = |name: &str, height: &dyn Fn(f64) -> f64| {
+        let at = |i: u32, j: u32| {
+            let (x, y) = (0.5 * f64::from(i), 0.5 * f64::from(j));
+            Vec3::new(x, y, height(x))
+        };
+        let mut stl = String::from("solid p\n");
+        for i in 0..120 {
+            for j in 0..80 {
+                for t in [[at(i, j), at(i + 1, j), at(i + 1, j + 1)], [at(i, j), at(i + 1, j + 1), at(i, j + 1)]] {
+                    stl += "facet normal 0 0 0\nouter loop\n";
+                    for p in t {
+                        stl += &format!("vertex {} {} {}\n", p.x, p.y, p.z);
+                    }
+                    stl += "endloop\nendfacet\n";
+                }
+            }
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, stl + "endsolid p\n").unwrap();
+        path
+    };
+    let slope = 0.13f64.to_radians().det_tan();
+    let judge = |path: std::path::PathBuf| {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+        let scan = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+        run(&mut s, "solid.box", json!({"body_name": "Plate", "operation": "new", "length": 60, "width": 40, "height": 8}));
+        run(&mut s, "scan.verdict", json!({"body": scan, "model": "Plate", "tolerance": "0.05 mm"}))
+    };
+    // Turned: 30 mm each side of the middle at 0.13° is 0.068 mm, past the tolerance of 0.05 on
+    // the outer 8 mm of each side.
+    let turned = judge(top("turned.stl", &|x| 8.0 + slope * (x - 30.0)));
+    let deviation = turned["form"]["part_deviation"].as_array().unwrap_or_else(|| panic!("{turned}"));
+    assert_eq!(deviation.len(), 1, "{turned}");
+    assert_eq!(deviation[0]["kind"], "tilt");
+    assert!((deviation[0]["degrees"].as_f64().unwrap() - 0.13).abs() < 0.01, "{turned}");
+    let (plain, aside) = (turned["scan_within"].as_f64().unwrap(), turned["scan_within_aside"].as_f64().unwrap());
+    assert!(plain < 0.8 && aside > 0.99, "{plain} {aside}: {turned}");
+    assert!(turned["issues"].as_array().unwrap().iter().any(|i| i["code"] == "part_deviation"), "{turned}");
+    // Level but 0.3 mm high: the model's depth, not the part's.
+    let high = judge(top("high.stl", &|_| 8.3));
+    assert!(high["form"].get("part_deviation").is_none() && high.get("scan_within_aside").is_none(), "{high}");
+    assert!(!high["issues"].as_array().unwrap().iter().any(|i| i["code"] == "part_deviation"), "{high}");
+    // Turned a degree: a draft or a model built wrong, not the part's.
+    let steep = judge(top("steep.stl", &|x| 8.0 + 1.0f64.to_radians().det_tan() * (x - 30.0)));
+    assert!(steep["form"].get("part_deviation").is_none(), "{steep}");
 }

@@ -56,8 +56,7 @@ use super::icons::{Icon, IconSet};
 use super::panes::{self, Cmd};
 use super::tree_rows;
 use super::shell::{Tab, headless, shell_layout};
-use super::viewport_hud;
-use super::viewport_bar;
+use super::{viewport_bar, viewport_hud};
 use super::{theme, world};
 
 mod gpu_meshes;
@@ -79,9 +78,11 @@ mod pick_mode;
 mod spindle_row;
 mod kit_review_5268;
 mod kit_rows_surfaces;
+mod fixture_dialog_rows;
 mod stock_size;
 mod dxf_profile;
 mod dxf_profile_off_stock_frame;
+mod svg_profile;
 mod stock_text;
 mod stock_sketch_edit;
 mod stock_quick_op;
@@ -346,7 +347,7 @@ mod window_chrome;
 // #1431: the browser build's Save, Save As and Post as downloads; the rest refused by name.
 mod browser_files;
 mod browser_delete;
-mod browser_rows;
+mod browser_row_progress; mod browser_rows;
 mod browser_kit_acts;
 mod browser_kit_menus;
 mod model_groups;
@@ -415,6 +416,8 @@ mod highlight_perf;
 mod pocket_no_adaptive;
 // #1864: 2D Contour on DXF sketches layer picker & per-chain overrides UI test.
 mod contour_dxf_sketch;
+// #6771: Bake-mode warning on WCS page and Post dialog for Z-turned WCS.
+mod wcs_bake_warning;
 
 /// What the per-frame state of `Shell` is, minus the GPU half: the fields
 /// `shell_layout` touches, so the harness exercises the window's real body.
@@ -796,7 +799,7 @@ fn file_ops_round_trip_through_commands() {
         .state_mut().state.pending
         .push_back(CommandKind::SaveProjectFile(bad_path));
     harness.run();
-    assert!(harness.state().state.status.starts_with("save failed:"));
+    assert!(harness.state().state.status.starts_with("save failed") && harness.state().state.issues_view.reasons.get("Save").is_some_and(|r| r.contains("I/O error: folder") && r.contains("does not exist")), "{:?}", harness.state().state.issues_view.reasons);
     assert_eq!(harness.state().state.project_path.as_ref(), Some(&path));
     assert_eq!(harness.state().state.window_title(), saved_title);
 

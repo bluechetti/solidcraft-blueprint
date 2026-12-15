@@ -56,16 +56,22 @@ noise, and **Reduce Mesh** and **Remesh** change the triangle count.
 faces you click: the base face becomes the XY plane with the part above it, the second sets X,
 the third sets Y, and their corner is the origin. Planes you fitted before move with the scan.
 **Align** offers the other ways (onto another scan, onto the CAD model, by matching points, or
-**Align to Own Axes** in one click). **Stand on Base**, **Center** and **Symmetry** (find the
-plane the part mirrors in and **Square Up** to it) are in the drop-down. **Mirror Fill**
+**Align to Own Axes** in one click); command search finds each of them by name too. **Stand on
+Base**, **Combine Scans**, **Center** and **Symmetry** (find the plane the part mirrors in and
+**Square to Symmetry**) are in the drop-down. In **Align to Scan**, **Align All Scans** and
+**Combine Scans** the first scan you pick stays put and the others move onto it (with none picked,
+the scan inserted first); their rows say **Stays put** and **Moves**, and the view tags the one
+held **Held**. **Mirror Fill**
 completes a part that was scanned from one side only.
 
 **4. Fit shapes.** **Fit Plane**, **Fit Cylinder**, **Fit Sphere**, **Fit Cone** and **Fit
 Torus** fit a shape to the triangles you click, with the error shown. **Find All** finds them
-all, and **Rebuild** (`scan.reconstruct`) proposes the solid features they make together:
+all, and **Reconstruct** (`scan.reconstruct`) proposes the solid features they make together:
 **Extrude from Scan**, **Revolve from Scan**, **Cut Hole from Scan**, **Pattern from Scan** and **Fillet All from Scan**. Each proposal is
 checked against the scan before it is kept. Find All's shapes can be picked with **Select** and
 kept by a name; a kept region can be fitted again, and an **Extrude** can run up to it.
+**Convert Mesh**, for a clean mesh of a part rather than a scan, is on the SURFACE tab's MESH
+panel.
 
 The ordinary features work on the scan too. **Extrude** can run to a fitted plane or to a kept
 region on either side; a plane fitted to a face meant to be parallel is taken as parallel (the
@@ -85,7 +91,11 @@ Form** makes a surface by hand over the scan: place its corners, then drag the p
 it. **Add Face** grows it across an open edge, **Wrap Surface** wraps a tube round a scan,
 **Merge Surfaces** joins two, and **Edit Surface** moves points with falloff, snaps them to the
 scan and refits round them. Each of these is kept as a **scan surface** (the Scan Surface
-feature in the history), and double-clicking one there opens Edit Surface.
+feature in the history), and double-clicking one there opens Edit Surface. Edit Surface opens with
+a dragged point staying on the scan under the pointer and the points round it following; its
+**Starts with** choice opens it with the other points staying put, lifted off the scan, or on the
+control net with snapping off, and is kept for next time. With its **Grow from Edge** on, dragging
+a point on an open edge pulls a new face out of that edge.
 
 **7. Finish the surfaces.** The FREEFORM panel's drop-down also has **Trim**, **Stitch**, **Patch** and
 **Thicken**, the same commands as on the SURFACE tab, so a scan surface can be trimmed to a
@@ -94,22 +104,40 @@ curve, stitched to its neighbours into a closed body and thickened without leavi
 **8. Check it.** **Deviation** colours the scan by its distance from your model.
 **Surface Check** finds folds, pinches and crossings in a surface. **Zebra** and **Curvature**
 show how smoothly neighbouring surfaces meet and where a surface bends sharply. **Section**
-cuts the model, and **Compare** sets it beside another design.
+cuts the model. **Compare Bodies**, which sets the model beside another solid, is on the INSPECT
+tab.
 
 ## The same checks and keys in every tool
 
 **One tolerance per scan.** *Scan tolerance* is how far off the scan's surface still counts as on
 it. It is kept in the design for that scan (`scan.tolerance`, default 0.1 mm) and set once: the
-**Scan tolerance** row of New Free Form, Edit Surface, Fit Patches and Flat Template shows it, and a
-change made there is kept when you press OK, so the next tool opens with it. **Deviation** uses it
-too.
+**Scan tolerance** row of New Free Form, Edit Surface, Fit Surface, Fit Patches and Flat Template
+shows it. A change made there is that tool's alone, unless you tick **Keep for this scan**: then OK
+keeps it for the scan, and the next tool opens with it. **Deviation** uses it too. A tool that keeps
+a value of its own for how far what it makes may stray (Section to Sketch, Sections Along Curve,
+Curve on Scan, Curve from Selection Edge, Convert Mesh, Reduce Mesh to a distance) calls it **Fit
+within**: that is not the scan tolerance.
 
-**One answer to "is this still faithful?"** While you work, those four tools colour the scan under
+**One Detail row, one Area row.** New Free Form, Wrap Surface, Fit Surface and Fit Patches set how
+many control points their surface has in one **Detail** row, with the count it comes to beside it
+(Wrap Surface keeps its Low, Medium and Fine). The tools that work on part of the scan choose it in
+one **Area** row: the whole piece, grown from the click, round the click or what is selected, as
+far as each tool can. Two tools grow otherwise than by Select's region angle and name it so: Fit
+Surface's **Whole face** grows until the surface turns away, Fit Shape's **As far as the shape
+fits** while the scan is the shape within the tolerance.
+
+**One answer to "is this still faithful?"** While you work, those tools colour the scan under
 their result by its distance from it (the same colours and key as **Deviation**) and say one line:
 root mean square, mean, the worst distance each way, and the share within the tolerance. Flat
 Template colours the wall by how far it stands off the template's plane and counts only the wall
 outside the cut-outs, so a flat wall reads as within tolerance and the outlet does not count
 against it.
+
+Every scan colouring names its colours in the same key in the view's corner: Deviation, the
+tools' own colouring, Find All, **Unseen Surface** (in a colour of its own, apart from every colour
+of Deviation's scale) and **Measure Checks**' tags. The same key names Compare Bodies' red and
+green (*Only in a*, *Only in b*), face colours it writes into the design, while a body it coloured
+is shown.
 
 **Clicks snap.** A click on a scan in New Free Form, Curve on Scan, Flat Template and Fit
 Patches lands on the nearest corner, edge or crease of the scan, or point of a curve already drawn
@@ -120,14 +148,17 @@ curve points only, until a selection tool has read the scan.
 
 **The same keys.** Shift adds to what is chosen and Ctrl or Alt takes away, with a click or a
 brush, in Edit Surface and Select. Shift and the wheel size the soft selection; Ctrl+Shift and the
-wheel size the brush (Edit Surface's Smoothing Brush and Select's brush).
+wheel size the brush (Edit Surface's Smoothing Brush and Select's brush). In Edit Surface, Undo (Ctrl+Z, or the
+key it is bound to) takes back its last change, as Undo Last Change does; with none left, it
+undoes the design.
 
-**Refit after a re-scan.** A surface made by New Free Form or by Fit Patches (from a click) keeps
+**Update after a re-scan.** A surface made by New Free Form or by Fit Patches (from a click) keeps
 its recipe in the design: the scan, the command with its parameters, and where the fit put each
-control point. **Refit to Scan** (`scan.refit`) fits it again on the scan as it is now (a new scan,
-or one moved or cleaned earlier in the timeline) and moves each point you dragged by hand the same
-way on the new fit, so a re-scan does not cost your edits. A surface reshaped so its net changed
-(a face or a row added) asks for `discard_edits`.
+control point. **Update from Scan** (`scan.refit`; called Refit to Scan before, and search finds
+it by that name too) fits it again on the scan as it is now (a new scan, or one moved or cleaned
+earlier in the timeline) and moves each point you dragged by hand the same way on the new fit, so a
+re-scan does not cost your edits. A surface reshaped so its net changed (a face or a row added)
+asks for `discard_edits`.
 
 ## Selecting part of a scan
 
