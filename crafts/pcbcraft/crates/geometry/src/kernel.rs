@@ -158,6 +158,7 @@ pub(crate) fn transformed(body: &KernelBody, matrix: &[[f64; 4]; 4]) -> Result<K
 }
 
 /// STEP text of `bodies` as one AP242 part named `part_name`.
+// BluePrint port (SolidCraft v0.64): solidcore's `ExportBody` gained `material`; none is stated, as before.
 pub(crate) fn write(part_name: &str, bodies: &[(&str, &KernelBody)]) -> Result<String> {
     let header = Header { file_name: part_name.to_string(), originating_system: ORIGINATING_SYSTEM.to_string(), ..Header::default() };
     write_with(
@@ -166,7 +167,7 @@ pub(crate) fn write(part_name: &str, bodies: &[(&str, &KernelBody)]) -> Result<S
         |records| {
             let list = records
                 .iter()
-                .map(|(name, record)| ExportBody { name: (*name).to_string(), record, color: None, faces: Vec::new(), layer: String::new() })
+                .map(|(name, record)| ExportBody { name: (*name).to_string(), record, color: None, faces: Vec::new(), layer: String::new(), material: None })
                 .collect();
             solidcore_step::write::product::bodies(list, &header).map_err(export_error)
         },
@@ -190,7 +191,7 @@ pub(crate) fn write_assembly(name: &str, parts: &[(&str, Vec<(&str, &KernelBody)
                 let bodies = rest
                     .by_ref()
                     .take(bodies.len())
-                    .map(|(body, record)| ExportBody { name: (*body).to_string(), record, color: None, faces: Vec::new(), layer: String::new() })
+                    .map(|(body, record)| ExportBody { name: (*body).to_string(), record, color: None, faces: Vec::new(), layer: String::new(), material: None })
                     .collect();
                 products.push(ExportProduct { name: (*part).to_string(), bodies, children: Vec::new() });
             }
