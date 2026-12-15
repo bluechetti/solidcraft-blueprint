@@ -75,7 +75,7 @@ pub const CHECK: CommandSpec = CommandSpec {
 pub const TESSELLATE: CommandSpec = CommandSpec {
     id: "geometry.tessellate",
     label: "Tessellate Body",
-    params: r#"{"body": "Body1", "tolerance": 0.05} — triangulates the body's boundary within the chordal tolerance; reports triangles per face"#,
+    params: r#"{"body": "Body1", "tolerance"?: 0.05 (default 1e-3 of the body's bounding-box diagonal)} — triangulates the body's boundary within the chordal tolerance; reports triangles per face"#,
     form: Some(super::forms::TESSELLATE),
     kind: CommandKind::Model,
     requires: &[Requirement::Design],
@@ -150,7 +150,8 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(fallback_warning)
         .chain(design.errors.iter().map(|e| e.warning()))
         .chain(names.warnings())
-        .chain(surface_bodies.iter().map(|b| surface_body_note(b)))
+        // One a midsurface made is the person's own asking.
+        .chain(surface_bodies.iter().filter(|b| !design.midsurfaces().iter().any(|m| m.body == **b)).map(|b| surface_body_note(b)))
         .collect();
     if let Err(e) = super::instances::sync_model_instances(&mut s.model, &design, true) {
         let _ = s.model.set_instances(Vec::new());
@@ -503,10 +504,14 @@ fn body<'a>(s: &'a Session, p: &Value) -> Result<&'a Shape> {
     s.design.as_deref().and_then(|d| d.body(name)).ok_or_else(|| EngineError::Params(format!("no body `{name}` (open a design first)")))
 }
 
-/// The body named by `body`, tessellated within `tolerance`.
+/// The body named by `body`, tessellated within `tolerance` (by default
+/// [`fieldcraft_mesh::DEFAULT_RELATIVE_TOLERANCE`] of its bounding-box diagonal, as the meshers).
 pub(crate) fn body_mesh<'a>(s: &'a Session, p: &Value) -> Result<(&'a Shape, SurfaceMesh)> {
     let shape = body(s, p)?;
-    let tolerance = p.get("tolerance").and_then(Value::as_f64).ok_or_else(|| EngineError::param("tolerance", ProblemKind::NotANumber))?;
+    let tolerance = match p.get("tolerance").filter(|v| !v.is_null()) {
+        Some(v) => v.as_f64().ok_or_else(|| EngineError::param("tolerance", ProblemKind::NotANumber))?,
+        None => fieldcraft_mesh::DEFAULT_RELATIVE_TOLERANCE * shape.size()?,
+    };
     Ok((shape, shape.tessellate(tolerance)?))
 }
 
@@ -883,7 +888,7 @@ END-ISO-10303-21;
     }
 
     /// A model that refers to no body is related to a design only when it has nothing to lose or
-    /// its previous design shares a body with it: a sample's untagged mesh is of another part.
+    /// its previous design shares a body with it: the test beam's untagged mesh is of another part.
     #[test]
     fn a_model_without_body_references_is_unrelated_unless_empty_or_the_same_part() {
         let block = |name: &str| {
@@ -899,9 +904,9 @@ END-ISO-10303-21;
         let mut empty = Session::default();
         assert_eq!(related(&mut empty, &base), Some(true), "an empty model has nothing to lose");
 
-        let mut sample = Session::default();
-        sample.execute("file.sample", &json!({"name": "cantilever"})).unwrap();
-        assert_eq!(related(&mut sample, &other), Some(false), "a sample's untagged mesh and label sets");
+        let mut beam = Session::default();
+        beam.run_script(&crate::sample::cantilever_mesh()).unwrap();
+        assert_eq!(related(&mut beam, &other), Some(false), "an untagged mesh and label sets");
 
         let mut defined = Session::default();
         assert_eq!(related(&mut defined, &base), Some(true));

@@ -2827,6 +2827,7 @@ version = "0.10.1"
 dependencies = [
  "base64 0.23.1",
  "fieldcraft-explicit",
+ "fieldcraft-fem",
  "fieldcraft-fv",
  "fieldcraft-lbm",
  "fieldcraft-mesh",
