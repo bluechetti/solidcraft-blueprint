@@ -2020,7 +2020,10 @@ mod tests {
         assert!(run_command(&mut h.app, sim.0), "a Craft's command");
         h.frames(3);
         assert_eq!(active(&h.app), Some(Craft::Simulate), "picking it shows Simulate");
-        assert_eq!(modes(&h.app, Craft::Simulate).len(), 4, "Prepare, Model, Analysis, Results");
+        // FieldCraft's own workspaces (Mesh, Model, Results since upstream 27a0119329).
+        let workspaces = blueprint_crafts::sim_core::engine::catalogue::Workspace::ALL;
+        let labels: Vec<_> = modes(&h.app, Craft::Simulate).into_iter().map(|(_, label, _)| label).collect();
+        assert_eq!(labels, workspaces.map(|w| w.label().to_owned()).to_vec(), "one mode per FieldCraft workspace");
         enter_mode(&mut h.app, Craft::Simulate, "results").unwrap();
         h.frames(3);
         assert_eq!(mode_label(&h.app).as_deref(), Some("Results"), "the switcher's caption is the mode");
