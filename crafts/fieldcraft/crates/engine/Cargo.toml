@@ -42,3 +42,7 @@ sysinfo = { workspace = true }
 [dev-dependencies]
 png = { workspace = true }
 zip = { workspace = true }
+# BluePrint (FLD6): the SolidCraft core this tree builds (v0.62) looks its command families up only
+# after `solidcraft_engine_app::install()`, which its `test-support` feature runs when a test binary
+# loads. The crate is newer than FieldCraft's v0.57 pin, so it comes from this tree by path.
+solidcraft-engine-app = { path = "../../../../crates/engine-app", features = ["test-support"] }

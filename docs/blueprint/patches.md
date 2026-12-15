@@ -53,6 +53,7 @@ patch is split.
 | FLD3 | hook | Offscreen viewport, `set_wgpu_offscreen` / `gpu::install_offscreen` | `crafts/fieldcraft/crates/ui-egui/src/gpu.rs` | P2 | F3 | carried |
 | FLD4 | port | fontdb `memmap` and `Source::SharedFile` | `crafts/fieldcraft/Cargo.toml`, `crafts/fieldcraft/Cargo.lock`, `crafts/fieldcraft/crates/ui-egui/src/fonts.rs` | P1, P3 | F4 | carried |
 | FLD5 | port | SolidCraft v0.62 under the v0.57 pin: tessellation errors mapped by hand (`tess_error`), the extrude Extent's `to2_ref` and `to_next` | `crafts/fieldcraft/crates/geometry/src/lib.rs`, `crafts/fieldcraft/crates/geometry/src/sample.rs` | — | — | carried |
+| FLD6 | port | SolidCraft v0.62 under the v0.57 pin: the engine's test binaries take `solidcraft-engine-app` (feature `test-support`) from this tree, which installs the command families v0.62 looks up only after `install()`; `lib.rs` names the crate under `cfg(test)` so the test binary links it | `crafts/fieldcraft/crates/engine/Cargo.toml`, `crafts/fieldcraft/crates/engine/src/lib.rs`, `crafts/fieldcraft/Cargo.lock` | — | — | carried |
 
 ## Dutchman (`crafts/dutchman`, dutchman-cad/dutchman `main`)
 
