@@ -173,11 +173,8 @@ mod tests {
     use solidcore_record::Vec3;
 
     fn plane() -> EvalSurface {
-        EvalSurface::Plane {
-            origin: solidcore_tess::vec3(Vec3::new(0.0, 0.0, 0.0)),
-            du: solidcore_tess::vec3(Vec3::new(1.0, 0.0, 0.0)),
-            dv: solidcore_tess::vec3(Vec3::new(0.0, 1.0, 0.0)),
-        }
+        // BluePrint port (SolidCraft v0.64): the evaluator's plane takes the record's Vec3 as it is.
+        EvalSurface::Plane { origin: Vec3::new(0.0, 0.0, 0.0), du: Vec3::new(1.0, 0.0, 0.0), dv: Vec3::new(0.0, 1.0, 0.0) }
     }
 
     /// A 4 x 4 square of cells, 100 x 1 in (u, v): the 16 boundary nodes
