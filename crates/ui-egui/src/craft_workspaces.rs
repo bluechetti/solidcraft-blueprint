@@ -1690,12 +1690,12 @@ pub(crate) mod hosts {
             rows
         }
 
-        /// FieldCraft's deck writers (Solve > Decks), as rows of File > Write Deck.
+        /// FieldCraft's deck writers (its catalogue's deck entries), as rows of File > Write Deck.
         fn deck_rows() -> Vec<crate::ui_kit::Item> {
-            use blueprint_crafts::sim_core::engine::catalogue::{CATALOGUE, Tab};
+            use blueprint_crafts::sim_core::engine::catalogue::{CATALOGUE, Status};
             CATALOGUE
                 .iter()
-                .filter(|c| c.tab == Tab::Solve && c.panel == "Decks" && c.command().is_some())
+                .filter(|c| matches!(c.status, Status::Deck { .. }) && c.command().is_some())
                 .map(|c| super::menu_row(&format!("deck.write.{}", c.id), c.label, "", "export", true))
                 .collect()
         }

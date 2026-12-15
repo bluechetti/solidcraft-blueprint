@@ -92,6 +92,8 @@ fn icon_of(c: Cmd) -> &'static str {
         Cmd::Undo => "undo",
         Cmd::Redo => "redo",
         Cmd::Run => "compute",
+        // CamCraft's Regenerate stale and Regenerate all, added upstream after CAM1.
+        Cmd::RegenerateStale | Cmd::RegenerateAll => "refresh",
         Cmd::Delete => "delete",
         Cmd::Frame => "fit",
         Cmd::Paths => "path_flange",
