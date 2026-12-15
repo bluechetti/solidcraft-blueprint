@@ -7,7 +7,7 @@
 //! "failed" stays until the gate passes.
 //! Provenance: our own code; no HSMWorks material involved.
 
-use camcraft_app::{model, operation, program_entry, setup, setup_mount};
+use camcraft_app::{model, program_entry, setup, setup_mount};
 
 use crate::operation_state::{OperationState, Word};
 use crate::state::State;
@@ -51,6 +51,8 @@ pub(crate) enum Fix {
     ChooseMachine(String),
     /// Open the setup's Post page (`""`: the implicit setup, #6132).
     ChoosePost(String),
+    /// #6385: open the setup's WCS page, where its work offset is picked.
+    ChooseOffset(String),
     /// Open the "Post refused" details notice.
     ShowRefusal,
     /// The tool library window, where the cause is (#6300): the site's key.
@@ -59,8 +61,19 @@ pub(crate) enum Fix {
     ShowFixture(String),
     /// #5955: open the "Import failed" notice again.
     ShowImportFailure,
+    /// Open the setup's Post page, where the separation cut length is (#6384).
+    SetSeparation(String),
     /// #6238: open the Checks tab, where the stock-sim verdict is.
     ShowChecks,
+    /// #6303: open the Settings window, where a pick or Apply retries the
+    /// preferences write.
+    OpenSettings,
+    /// #6300 slice A: remove the row of a failed action (its area); the
+    /// failure stays in the log.
+    Dismiss(String),
+    /// #6387: the geometry that the operation machines is gone. Open the
+    /// operation, where the geometry is chosen again.
+    Reselect(String),
 }
 
 impl Fix {
@@ -72,11 +85,16 @@ impl Fix {
             Fix::Open(_) => "Show warnings",
             Fix::ChooseMachine(_) => "Choose machine",
             Fix::ChoosePost(_) => "Choose post",
+            Fix::ChooseOffset(_) => "Choose offset",
             Fix::ShowRefusal => "Show refusal",
             Fix::ToolLibrary(_) => "Open tool library",
             Fix::ShowFixture(_) => "Show fixture",
             Fix::ShowImportFailure => "Show details",
+            Fix::SetSeparation(_) => "Set separation",
             Fix::ShowChecks => "Show checks",
+            Fix::OpenSettings => "Open settings",
+            Fix::Dismiss(_) => "Dismiss",
+            Fix::Reselect(_) => "Choose geometry",
         }
     }
 }
@@ -100,11 +118,17 @@ impl IssueRow {
             Fix::Regenerate(n) | Fix::ChooseTool(n) | Fix::Open(n) => Some(n.as_str()),
             Fix::ChooseMachine(_)
             | Fix::ChoosePost(_)
+            | Fix::ChooseOffset(_)
             | Fix::ShowRefusal
             | Fix::ShowFixture(_)
             | Fix::ShowImportFailure
             | Fix::ShowChecks
-            | Fix::ToolLibrary(_) => None,
+            | Fix::SetSeparation(_)
+            | Fix::OpenSettings
+            | Fix::Dismiss(_)
+            | Fix::ToolLibrary(_)
+            // #6387: the row of a lost selection names its operation in `op`.
+            | Fix::Reselect(_) => None,
         })
     }
 }
@@ -114,12 +138,16 @@ impl IssueRow {
     /// the post. `None` for the implicit setup.
     pub(crate) fn subject(&self) -> Option<&str> {
         self.operation().or(match &self.fix {
-            Fix::ChooseMachine(s) | Fix::ChoosePost(s) => Some(s.as_str()).filter(|s| !s.is_empty()),
+            Fix::ChooseMachine(s) | Fix::ChoosePost(s) | Fix::ChooseOffset(s) => Some(s.as_str()).filter(|s| !s.is_empty()),
             Fix::ShowRefusal => Some("Post"),
             Fix::ToolLibrary(site) => Some(site.as_str()),
             Fix::ShowFixture(n) => Some(n),
             Fix::ShowImportFailure => Some("Import"),
+            Fix::SetSeparation(s) => Some(s.as_str()).filter(|s| !s.is_empty()),
             Fix::ShowChecks => Some("Post"),
+            Fix::OpenSettings => Some("Preferences"),
+            Fix::Dismiss(area) => Some(area.as_str()),
+            Fix::Reselect(n) => Some(n.as_str()),
             Fix::Regenerate(_) | Fix::ChooseTool(_) | Fix::Open(_) => None,
         })
     }
@@ -173,7 +201,7 @@ fn operation_row(state: &State, name: &str, e: &flecs_ecs::prelude::Entity) -> O
             op_row(Level::Failed, name.clone(), format!("{name} failed: {why}"), Fix::Regenerate(name))
         }
         Word::Stale => {
-            let why = operation::stale_reason(w, e).unwrap_or_else(|| "its inputs changed".to_owned());
+            let words = super::stale_reason_cache::words_of(state, e, &name);
             let count = st.warning_count_text();
             let tail = if count.is_empty() { String::new() } else { format!(" \u{b7} {count}") };
             let facts = format!("{} moves cached, not current{tail}", st.moves);
@@ -182,12 +210,9 @@ fn operation_row(state: &State, name: &str, e: &flecs_ecs::prelude::Entity) -> O
             let stamp = model::operation_of(w, e).and_then(|o| o.stamp);
             let lines = super::stale_lines::lines_of(state, &name, stamp, st.warnings, st.moves);
             let more: String = lines.iter().map(|l| format!("\n{l}")).collect();
-            op_row(
-                Level::Stale,
-                name.clone(),
-                format!("{name} is stale: {why}. The old path shows as not current ({facts}).{more}"),
-                Fix::Regenerate(name),
-            )
+            // #6387: the lead sentence and the fix come from the edit state.
+            let (lead, fix) = super::edit_words::lead_and_fix(&name, &words);
+            op_row(Level::Stale, name, format!("{lead} The old path shows as not current ({facts}).{more}"), fix)
         }
         // #5942: the path is correct but leaves edge stretches uncut.
         Word::Incomplete => {
@@ -288,6 +313,11 @@ pub(crate) fn collect(state: &State) -> Vec<IssueRow> {
     super::sim_rows::collect(state, &mut out);
     out.extend(super::machine_reasons::rows(state));
     out.extend(super::tool_library_reasons::rows(state));
+    super::separation_reason::collect(state, &mut out);
+    // #6303: the failed preferences write stands as one row until it lands.
+    out.extend(super::prefs_reasons::rows(state));
+    // #6300 slice A: the reasons of failed actions (open, save, export, ...).
+    out.extend(super::status_reasons::rows(state));
     out.sort_by_key(|r| r.level);
     out
 }

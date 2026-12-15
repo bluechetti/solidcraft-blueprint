@@ -131,17 +131,23 @@ impl State {
     }
 
     /// Write what the hold kept back; `keep` holds again after (Apply,
-    /// OK). A refused write is named in the Issues card and returned; with
-    /// `keep` it stays held, so the next Apply or OK tries it again.
+    /// OK). A refused write is the row "Settings write" of the Issues card;
+    /// the status line and the returned text say the word.
+    /// Both are returned; with `keep` they stay held, so the next Apply or
+    /// OK tries them again.
     pub(crate) fn write_held_prefs(&mut self, keep: bool) -> Result<(), String> {
         self.prefs_hold.on = false;
         let mut failed = Vec::new();
         self.write_held_cadmpeg(keep, &mut failed);
-        if self.prefs_hold.prefs.swap(false, Ordering::Relaxed)
-            && let Err(why) = self.save_prefs()
-        {
-            self.prefs_hold.prefs.store(keep, Ordering::Relaxed);
-            failed.push(format!("settings not kept: the preferences file cannot be written: {why}"));
+        if self.prefs_hold.prefs.swap(false, Ordering::Relaxed) {
+            match self.save_prefs() {
+                Ok(()) => self.prefs_save_failure = None,
+                Err(why) => {
+                    self.prefs_save_failure = Some(why.clone());
+                    self.prefs_hold.prefs.store(keep, Ordering::Relaxed);
+                    failed.push(format!("settings not kept: the preferences file cannot be written: {why}"));
+                }
+            }
         }
         if self.prefs_hold.view.swap(false, Ordering::Relaxed)
             && let Err(why) = self.save_view()
@@ -151,10 +157,7 @@ impl State {
         }
         self.prefs_hold.on = keep;
         // The cadmpeg refusal is named where it happens.
-        for why in failed.iter().filter(|w| w.starts_with("settings not kept")) {
-            self.refuse(ErrorScope::Setup, why.clone());
-        }
-        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+        self.settings_write_result(&failed)
     }
 
     /// A theme or colour-vision pick of the window, made at once (a

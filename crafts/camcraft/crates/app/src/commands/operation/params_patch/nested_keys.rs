@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 /// that object with its own refusal (vise figures, picks). A schema without
 /// `properties` (a free patch) is open: its reader checks it. A list
 /// follows `items`. The top-level keys are `tools::call`'s.
-pub(super) fn unlisted(schema: &Value, value: &Value, path: &str) -> Option<String> {
+pub(crate) fn unlisted(schema: &Value, value: &Value, path: &str) -> Option<String> {
     match value {
         Value::Object(o) => {
             let props = schema.get("properties").and_then(Value::as_object)?;
@@ -51,7 +51,7 @@ pub(super) fn unlisted(schema: &Value, value: &Value, path: &str) -> Option<Stri
 /// removal (RFC 7386) and has nothing to keep; an object is checked key
 /// by key against what came back; any other value is a leaf that must
 /// simply be present.
-pub(super) fn lost(patch: &Map<String, Value>, back: &Map<String, Value>, prefix: &str) -> Option<String> {
+pub(crate) fn lost(patch: &Map<String, Value>, back: &Map<String, Value>, prefix: &str) -> Option<String> {
     for (k, v) in patch {
         if v.is_null() {
             continue;
@@ -170,7 +170,7 @@ impl Walk<'_> {
 /// typed round-trip of the patched value. `reads` says if the reader
 /// takes the base value with a changed patch merged in. The keys outside
 /// a list are `lost`'s.
-pub(super) fn in_lists(patch: &Map<String, Value>, back: &Map<String, Value>, reads: &dyn Fn(&Map<String, Value>) -> bool) -> Option<String> {
+pub(crate) fn in_lists(patch: &Map<String, Value>, back: &Map<String, Value>, reads: &dyn Fn(&Map<String, Value>) -> bool) -> Option<String> {
     let mut walk = Walk { patch, reads, path: Vec::new() };
     for (k, v) in patch {
         walk.path.clear();

@@ -32,6 +32,8 @@
 mod axial;
 // #985: the bosses an external thread is milled on.
 mod boss;
+// #6780: the bottom-face mouth note, split from `hole.rs`.
+mod bottom_note;
 mod cylinder;
 mod counterbore;
 mod cross;
@@ -50,6 +52,8 @@ mod order;
 // #5613: advisory note when the R plane sits on a hole top.
 mod r_plane_note;
 mod recognize;
+// #6853: a stored Z hole with part solid over its mouth is refused.
+mod stored_solid;
 
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -58,6 +62,10 @@ use {cross::*, cycle::*, hole::*, recognize::*};
 mod tests;
 #[cfg(test)]
 mod tests_recognize;
+#[cfg(test)]
+mod tests_bottom_bore;
+#[cfg(test)]
+mod tests_bottom_bore_tilt;
 #[cfg(test)]
 mod tests_cross;
 #[cfg(test)]
@@ -77,6 +85,7 @@ mod tests_bore_door;
 
 pub use axial::{axial_doors, axial_warnings, AXIAL_TOL};
 pub use boss::recognize_bosses;
+pub use bottom_note::bottom_opening_note;
 pub use counterbore::{recognize_counterbores, Counterbore};
 pub use cross::{cross_drill, cross_drill_with_mesh_entry, CrossParams};
 pub use cycle::drill;
@@ -88,7 +97,8 @@ pub use hole::{
 };
 pub use order::{hole_order, hole_under, in_order, HOLE_PICK_TOL};
 pub use r_plane_note::{r_plane_on_top_note, R_PLANE_ON_HOLE_TOP_NOTE, R_PLANE_ON_TOP_TOL};
-pub use recognize::{recognize, recognize_cross};
+pub use recognize::{analyze, recognize, recognize_cross};
+pub use stored_solid::{stored_holes_in_air, stored_probe_points, PROBE_CLEAR};
 
 #[cfg(test)]
 mod tests_cavity;

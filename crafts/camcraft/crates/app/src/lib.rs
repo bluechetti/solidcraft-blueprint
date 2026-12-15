@@ -82,6 +82,8 @@ pub mod pick;
 pub use camcraft_post::post;
 pub mod path_sig;
 pub mod posting;
+// #5859: the read-back of a posted program as structured findings.
+pub mod posting_readback;
 // #2070: the user post store and the read-only post preview service.
 pub mod post_preview;
 pub mod post_store;
@@ -93,6 +95,8 @@ pub mod post_refusal_groups;
 pub use camcraft_post::session_files;
 // #530: the op-family door at post; #5489: `misfit` flags one op.
 pub mod posting_family;
+// #6372: the program Z of a world Z, for the playback readout.
+pub mod posting_program_z;
 /// Which spindle a lathe post turns for a section, and the door that
 /// keeps a milling operation off the work spindle (#1190).
 pub mod lathe_voice;

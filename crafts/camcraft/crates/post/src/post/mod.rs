@@ -57,6 +57,7 @@ pub mod nose_tip;
 pub mod options;
 mod options_parse;
 pub mod probe_rec;
+mod probe_size;
 mod program_bounds;
 mod program;
 mod tool_change;
@@ -661,7 +662,8 @@ pub fn dump(t: &Toolpath, d: &Dump) -> Vec<Record> {
         if axes.is_empty() {
             out.push(Record::Warn { text: "probing: no measuring touch finds an axis - refused".into() });
         } else {
-            out.push(Record::Found(probe_rec::FoundRec { set_wcs: r.set_wcs, tol_mm: r.tol_mm, axes }));
+            let sizes = probe_rec::found_sizes(t);
+            out.push(Record::Found(probe_rec::FoundRec { set_wcs: r.set_wcs, tol_mm: r.tol_mm, axes, sizes }));
         }
     }
     if let Some(t) = d.probe_tol {

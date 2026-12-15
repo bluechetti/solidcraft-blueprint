@@ -937,11 +937,19 @@ function inOp() { return secOp ? " in operation " + secOp : ""; }
 // C spins the part about Z, which this machine cannot do.
 function toolAngle(a0, b0, c0) {
   if (Math.abs(c0) > A_EPS) return null;
-  var r = Math.PI / 180;
-  var sa = Math.sin(a0 * r), ca = Math.cos(a0 * r), sb = Math.sin(b0 * r), cb = Math.cos(b0 * r);
-  var ax = ca * sb, ay = -sa, az = ca * cb;
-  if (Math.abs(ax) > 1e-9) return null;
-  var a = Math.atan2(-ay, az) / r;
+  var a;
+  if (Math.abs(b0) <= 1e-9) {
+    a = a0 - 360 * Math.round(a0 / 360);
+  } else if (Math.abs(Math.abs(b0) - 180) <= 1e-9) {
+    a = 180 - a0;
+    a = a - 360 * Math.round(a / 360);
+  } else {
+    var r = Math.PI / 180;
+    var sa = Math.sin(a0 * r), ca = Math.cos(a0 * r), sb = Math.sin(b0 * r), cb = Math.cos(b0 * r);
+    var ax = ca * sb, ay = -sa, az = ca * cb;
+    if (Math.abs(ax) > 1e-9) return null;
+    a = Math.atan2(-ay, az) / r;
+  }
   if (a <= -180 + A_EPS) a = 180;     // one name for the face underneath
   return Math.abs(a) < 1e-9 ? 0 : a;
 }
@@ -1718,6 +1726,27 @@ function onProbeResult() {
     block(["M2"]);
     block([o, "endif"]);
   }
+  // #6143: a bore or a boss also reports its diameter error on each axis
+  // that two opposite touches measure, in the next #19n after the
+  // deviations: the trip span (High - Low) minus the nominal span. The
+  // nominal trips stand a ball diameter inside a bore's walls and outside
+  // a boss's, so the ball drops out and the value is the measured diameter
+  // minus the nominal one, in the program's unit. Reported only: no
+  // tolerance test, no offset write.
+  var sizes = p.Sizes || [];
+  var sizeVar = [];
+  for (var s = 0; s < sizes.length; s++) {
+    var z = sizes[s];
+    var zi = probeAxis(z.Axis);
+    sizeVar.push(dev + axes.length + s);
+    block(["#" + sizeVar[s] + "=[[#" + (probeBase + 3 * z.High + zi) + "-#" + (probeBase + 3 * z.Low + zi) + "]-" + fu(z.Span) + "]"]);
+  }
+  function sizeReport(r) {
+    block(["(DEBUG, PROBE " + sizes[r].Axis + " DIA ERROR #" + sizeVar[r] + (inch ? " IN" : " MM") + ")"]);
+  }
+  function sizeReports() {
+    for (var r = 0; r < sizes.length; r++) sizeReport(r);
+  }
   if (setOffset) {
     // #2683: the write is exact (target = active offset + deviation) only
     // in unrotated systems. With an XY rotation (R of G10 L2, parameter
@@ -1753,6 +1782,7 @@ function onProbeResult() {
       // in the program's own unit (the G20/G21 onOpen wrote).
       block(["(DEBUG, PROBE " + axes[d].Axis + " ERROR #" + (dev + d) + (inch ? " IN" : " MM") + ")"]);
     }
+    sizeReports();
     var words = ["G10", "L20", "P" + (Number(p.SetWorkOffset) + 1)];
     for (var j = 0; j < axes.length; j++) {
       words.push(axes[j].Axis + "[#" + (5420 + probeAxis(axes[j].Axis)) + "-#" + (dev + j) + "]");
@@ -1760,6 +1790,15 @@ function onProbeResult() {
     block(words);
     block([t, "endif"]);
   } else {
+    for (var r = 0; r < sizes.length; r++) {
+      // #4521: the preview interpreter has no trips, so its report is not
+      // shown. #6142: each measure-only DEBUG line has its own task test,
+      // as the deviation lines above.
+      var m = nextO();
+      block([m, "if", "[#<_task> EQ 1]"]);
+      sizeReport(r);
+      block([m, "endif"]);
+    }
     // #6141: MSG shows its text as written (only DEBUG puts in a value), so
     // a `#190..` here would read as a value. The values are on the DEBUG lines.
     block(["(MSG, CHECK PROBE RESULT IN THE DEBUG LINES)"]);

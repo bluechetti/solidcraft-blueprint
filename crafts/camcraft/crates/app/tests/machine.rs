@@ -81,6 +81,8 @@ mod tilt_replay;
 
 #[path = "machine/picomax_span.rs"]
 mod picomax_span;
+#[path = "machine/wire_edm_span.rs"]
+mod wire_edm_span;
 // #5191: the Haas post's A that turns inside an operation (G93) on the
 // VF-2 + HRT210, in this suite's directory (#3187).
 #[path = "machine/haas_wrapped_a_support.rs"]
@@ -91,6 +93,9 @@ mod haas_wrapped_a;
 mod haas_wrapped_a_refusals;
 #[path = "machine/haas_wrapped_a_limits.rs"]
 mod haas_wrapped_a_limits;
+// #6732: the Haas program-end A return inside the stated travel.
+#[path = "machine/haas_footer_return.rs"]
+mod haas_footer_return;
 // #1984: the Haas post's A indexed between operations (3+1) on the
 // VF-2 + HRT210, in this suite's directory (#3187).
 #[path = "machine/haas_fourth_axis_support.rs"]

@@ -185,7 +185,9 @@ fn tormach_measure_only_debug_lines_are_inside_the_task_test() {
 /// names them.
 #[test]
 fn tormach_measure_only_msg_lines_name_no_parameter() {
-    for (prog, axes) in [(tormach(FACE, None), 1), (tormach(BORE, None), 2), (tormach_mm(BORE, None), 2)] {
+    // #6143: a Bore or Boss also reports its X and Y diameter error on its
+    // own `DEBUG` lines.
+    for (prog, axes, sizes) in [(tormach(FACE, None), 1, 0), (tormach(BORE, None), 2, 2), (tormach_mm(BORE, None), 2, 2)] {
         let msg: Vec<&str> = prog.lines().filter(|l| l.starts_with("(MSG,")).collect();
         let tol = msg.iter().filter(|l| l.contains("OUT OF TOLERANCE")).count();
         assert_eq!(tol, axes, "one MSG for each tolerance test:\n{prog}");
@@ -193,7 +195,10 @@ fn tormach_measure_only_msg_lines_name_no_parameter() {
             assert!(!line.contains('#'), "a MSG puts in no parameter value: {line}\n{prog}");
         }
         assert!(prog.contains("(MSG, CHECK PROBE RESULT IN THE DEBUG LINES)\nM0\n"), "{prog}");
-        assert_eq!(prog.matches("(DEBUG, PROBE ").count(), axes, "the value stays on the DEBUG lines:\n{prog}");
+        let debug: Vec<&str> = prog.lines().filter(|l| l.starts_with("(DEBUG, PROBE ")).collect();
+        let dia = debug.iter().filter(|l| l.contains(" DIA ERROR #")).count();
+        assert_eq!(debug.len() - dia, axes, "the value stays on the DEBUG lines:\n{prog}");
+        assert_eq!(dia, sizes, "each diameter error is on a DEBUG line:\n{prog}");
     }
 }
 
