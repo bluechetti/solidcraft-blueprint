@@ -45,9 +45,16 @@ pub fn score(q: &str, s: &str) -> u32 {
     300u32.saturating_sub(gaps * 20).max(10)
 }
 
-/// Words people look for a command by that its name doesn't hold (file formats, what it is for).
+/// Words people look for a command by that its name doesn't hold (file formats, what it is for,
+/// and the label it had before a rename, so the old name still finds it).
 fn keywords(id: &str) -> &'static str {
     match id {
+        // Labelled Refit to Scan before 2026-12 (controls audit 2026-12-10, step 5).
+        "scan.refit" => "refit to scan rescan",
+        // Labelled Align Scan before 2026-12-14 (the Model tab's, for a scan placed in a component).
+        "scan.align" => "align scan",
+        // Labelled Flatten before 2026-12.
+        "scan.flatten" => "flatten",
         "file.save_mesh" => "export stl 3mf mesh 3d print printing slicer",
         "file.export" => "export stl 3mf obj step urdf sdf gazebo mjcf mujoco mesh 3d print",
         "file.export_step" => "stp cad",
@@ -121,37 +128,99 @@ fn scored(app: &SolveApp, q: &str) -> Vec<(u32, CatalogCommand, SearchMatch)> {
     let include = |c: &solidcraft_engine::CommandSpec| {
         !crate::workspace::AGENT_ONLY.contains(&c.id) && available_in_workspace(app, c.id) && (c.id == q || !hidden.contains(c.id))
     };
-    let mut v: Vec<_> = CatalogCommand::matching(app, include)
-        .filter_map(|command| {
-            let c = command.spec;
-            let (home_tab, home_panel) = crate::workspace::destination(c).unwrap_or(("", ""));
-            let info = &command.info;
-            let (label, tab, panel) = (
-                solidcraft_ui_text::tr_command(c.id, info.label),
-                solidcraft_ui_text::tr_label(crate::workspace::tab_label(home_tab)),
-                solidcraft_ui_text::tr_label(home_panel),
-            );
-            // BluePrint Edition: Send to Simulate has no ribbon place: it is listed under Design,
-            // as Send to Manufacture and Electronics are (`craft_send::rows`), not by its id.
-            let place = (!home_tab.is_empty())
-                .then_some((tab, panel))
-                .or_else(|| (c.id == "craft.simulate").then(|| (solidcraft_ui_text::tr_label("Design"), "")));
-            let s = command_score(&q, label)
-                .max(command_score(&q, c.label))
-                .max(command_score(&q, info.label))
-                .max(command_score(&q, c.id) * 9 / 10)
-                .max(keyword_score(&q, keywords(c.id)))
-                .max(command_score(&q, tab).max(command_score(&q, home_tab)) / 3)
-                .max(command_score(&q, panel).max(command_score(&q, home_panel)) / 3);
-            let recent = app.sbox.recent.iter().position(|r| r == c.id).map_or(0, |i| 2000u32.saturating_sub(i.min(2000) as u32));
-            // Commands that can run now come before those that can't.
-            let usable = if info.enabled { 150 } else { 0 };
-            let row = (c.id, label, info.icon, place);
-            (s > 0).then_some((s + usable + if q.is_empty() { recent } else { recent / 20 }, row, command))
-        })
-        .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.1.cmp(b.1.1)));
-    v.into_iter().map(|(score, row, command)| (score, command, row)).collect()
+    // Whether a command can run is read live at every call; only the scoring and the sort are
+    // reused, while everything they read is unchanged.
+    let commands: Vec<_> = CatalogCommand::matching(app, include).collect();
+    let ranking = match app.sbox.ranking.take() {
+        Some(ranking) if ranking.fits(&q, &app.sbox.recent, &commands) => ranking,
+        _ => Ranking::new(q, &app.sbox.recent, &commands),
+    };
+    let mut commands: Vec<_> = commands.into_iter().map(Some).collect();
+    let rows = ranking.order.iter().filter_map(|&(at, score, row)| Some((score, commands.get_mut(at)?.take()?, row))).collect();
+    *app.sbox.ranking.borrow_mut() = Some(ranking);
+    rows
+}
+
+/// What the score and the row of a listed command read besides the query, the language and the
+/// recent commands: its id, label and icon, and whether it can run now.
+type RankedFacts = (&'static str, &'static str, &'static str, bool);
+
+fn ranked_facts(command: &CatalogCommand) -> RankedFacts {
+    let info = &command.info;
+    (command.spec.id, info.label, info.icon, info.enabled)
+}
+
+/// The order of the listed commands for one query, and everything it was worked out from. The
+/// open palette asks for it at every frame; scoring every command each time cost a few
+/// milliseconds a frame, so it is worked out again only when one of these changes.
+pub(crate) struct Ranking {
+    query: String,
+    /// The labels are translated in this language, or given back as they are when resolved.
+    language: &'static str,
+    resolved: bool,
+    recent: Vec<String>,
+    /// The listed commands, in catalog order: those left out, hidden or in another workspace
+    /// are not in it, so a change to them shows here too.
+    commands: Vec<RankedFacts>,
+    /// Positions in `commands`, best first, with their scores and rows (BluePrint: the scores, so a
+    /// Craft's rows merge in by score, `craft_matches`).
+    order: Vec<(usize, u32, SearchMatch)>,
+}
+
+impl Ranking {
+    fn new(q: String, recent: &[String], commands: &[CatalogCommand]) -> Self {
+        #[cfg(test)]
+        super::command_search_tests::RANKINGS.with(|n| n.set(n.get() + 1));
+        let mut v: Vec<_> = commands
+            .iter()
+            .enumerate()
+            .filter_map(|(at, command)| {
+                let c = command.spec;
+                let (home_tab, home_panel) = crate::workspace::destination(c).unwrap_or(("", ""));
+                let info = &command.info;
+                let (label, tab, panel) = (
+                    solidcraft_ui_text::tr_command(c.id, info.label),
+                    solidcraft_ui_text::tr_label(crate::workspace::tab_label(home_tab)),
+                    solidcraft_ui_text::tr_label(home_panel),
+                );
+                // BluePrint Edition: Send to Simulate has no ribbon place: it is listed under Design,
+                // as Send to Manufacture and Electronics are (`craft_send::rows`), not by its id.
+                let place = (!home_tab.is_empty())
+                    .then_some((tab, panel))
+                    .or_else(|| (c.id == "craft.simulate").then(|| (solidcraft_ui_text::tr_label("Design"), "")));
+                let s = command_score(&q, label)
+                    .max(command_score(&q, c.label))
+                    .max(command_score(&q, info.label))
+                    .max(command_score(&q, c.id) * 9 / 10)
+                    .max(keyword_score(&q, keywords(c.id)))
+                    .max(command_score(&q, tab).max(command_score(&q, home_tab)) / 3)
+                    .max(command_score(&q, panel).max(command_score(&q, home_panel)) / 3);
+                let recent = recent.iter().position(|r| r == c.id).map_or(0, |i| 2000u32.saturating_sub(i.min(2000) as u32));
+                // Commands that can run now come before those that can't.
+                let usable = if info.enabled { 150 } else { 0 };
+                let row = (c.id, label, info.icon, place);
+                (s > 0).then_some((s + usable + if q.is_empty() { recent } else { recent / 20 }, row, at))
+            })
+            .collect();
+        v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.1.cmp(b.1.1)));
+        Self {
+            order: v.into_iter().map(|(score, row, at)| (at, score, row)).collect(),
+            query: q,
+            language: solidcraft_ui_text::language(),
+            resolved: solidcraft_ui_text::labels_resolved(),
+            recent: recent.to_vec(),
+            commands: commands.iter().map(ranked_facts).collect(),
+        }
+    }
+
+    fn fits(&self, q: &str, recent: &[String], commands: &[CatalogCommand]) -> bool {
+        self.query == q
+            && self.language == solidcraft_ui_text::language()
+            && self.resolved == solidcraft_ui_text::labels_resolved()
+            && self.recent == recent
+            && self.commands.len() == commands.len()
+            && self.commands.iter().zip(commands).all(|(facts, command)| *facts == ranked_facts(command))
+    }
 }
 
 /// BluePrint Edition: the Crafts' commands (`sim.*`, `cam.*`, `pcb.*`) and Send to Manufacture

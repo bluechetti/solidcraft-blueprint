@@ -261,7 +261,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "commands": {
                         "type": "array",
                         "description": "Steps: [{\"command\": id, \"params\": {...}}, ...]",
-                        "items": {"type": "object", "properties": {"command": {"type": "string"}, "params": {"type": "object"}, "expect": {"type": "object", "description": "As execute's"}}, "required": ["command"]},
+                        "items": {"type": "object", "properties": {"command": {"type": "string"}, "params": {"type": "object"}, "expect": {"type": "object"}}, "required": ["command"]},
                     },
                     "path": string("Instead of `commands`: a JSON file holding the steps, an array or {\"commands\": [...]} (as \
                      `solidcraft-cli run` takes and `solidcraft-cli script` writes), read by this server within the folders the \
@@ -397,6 +397,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              `warning` for `cpu`). `view` first turns the camera to a standard view or a saved named view (view.save), \
              `camera` to any camera (as view.apply). \
              `grid: false` and `axes: false` leave the ground grid (on Z 0) and the origin's axes out of a model render. \
+             `labels: \"bodies\"` adds names or numbered callouts to a model render and reports the labelled, unlabelled and hidden bodies. \
              A body whose appearance is see-through (appearance.assign with an `opacity` below 1) is drawn see-through, \
              so what is inside it shows: that is how to look at the body a cut would remove inside the material it meets.",
             object(
@@ -408,9 +409,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "views": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "minItems": 1,
                         "maxItems": MAX_VIEWS,
-                        "description": "Up to 6 standard or saved views as tiles of one picture; the reply's `tiles` says where each is"
+                        "description": "Tiled in one picture (reply: `tiles`)"
                     },
                     "path": string("Also keep the PNG at this path"),
                     "width": {"type": "integer", "description": "Render width in pixels (model renders; default 960)"},
@@ -418,6 +418,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "source": {"type": "string", "enum": ["window", "model"], "description": "window = app screenshot, model = model render"},
                     "grid": {"type": "boolean", "description": "false: leave the ground grid out of the render. It lies on Z 0 and cuts through a part that straddles it. Model renders only: default true, or as the app shows it when connected; with `grid` or `axes` a connected screenshot is a model render, and source \"window\" is an error"},
                     "axes": {"type": "boolean", "description": "false: leave the origin's three axes out of the render (see `grid`). Axes hidden with browser.visibility stay hidden"},
+                    "labels": {"type": "string", "enum": ["bodies"], "description": "Label visible bodies or placed parts. Implies source \"model\"; source \"window\" is an error"},
                 }),
                 &[],
             ),
@@ -707,7 +708,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "What the app is running",
             "What the app is running or has queued right now, for every client: each request's connection and id, method, \
              command id (a batch's step count), seconds since it arrived (running_s) and whether it still waits its turn \
-             (queued); `self` marks a request sent on the connection that asks. Answers at once, even while the app is busy, \
+             (queued); `self` marks a request sent on the connection that asks. Headless: this client's own requests, \
+             each with its id, method (and tool for a tools/call). Answers at once, even while the app is busy, \
              and never shows parameters. Ask it when a call timed out or the app seems slow, before sending a change again.",
             object(json!({}), &[]),
             Effect::ReadOnly,
@@ -814,12 +816,12 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Read a document of SolidCraft's bundled agent skills (solidcraft-modeling, solidcraft-mechanisms, \
              solidcraft-editing, solidcraft-checking, solidcraft-reporting, solidcraft-sheetmetal, solidcraft-scan-to-cad) from the copy built into SolidCraft. \
              `file` defaults to reference.md, or SKILL.md for skills without reference.md; each skill also has SKILL.md. \
-             `section` returns one section (\"contents\" lists them). Unknown skills, files or sections are refused with the available ones.",
+             Unknown skills, files or sections are refused with the available ones.",
             object(
                 json!({
                     "skill": string("Skill name, such as solidcraft-modeling"),
                     "file": {"type": "string", "description": "Document of that skill (defaults to reference.md, or SKILL.md when the skill has none)", "default": "reference.md"},
-                    "section": string("A heading, or \"contents\" (default: all)"),
+                    "section": string("Heading or \"contents\""),
                 }),
                 &["skill"],
             ),
@@ -887,11 +889,11 @@ fn inspect_design_tool(opts: Options) -> Value {
          `joints: \"summary\"` the rigid joints holding an imported assembly's contents are only counted, per component, in \
          `joint_summary`), \
          the active sketch, selection and undo depth. On a large design keep the reply small with `timeline: \"summary\"` \
-         (each feature as id, name, type, and error or warning only when it has one) or false, and `bodies: \"names\"` or false (lists of names narrow both).",
+         (each feature as id, name, type, and error or warning only when it has one) or false, and `bodies: \"names\"` or false.",
             object(
                 json!({
                     "measure": {"type": "boolean", "description": "Measure bodies (default true)"},
-                    "sketches": {"description": "Full sketch contents: true (default), false (summary), or names or ids (those in full)"},
+                    "sketches": {"description": "Full: true (default) or names/ids; false: summary"},
                     "joints": {"anyOf": [{"type": "boolean"}, {"type": "string"}], "description": JOINTS_ARG},
                     "timeline": timeline_arg(),
                     "bodies": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "boolean"}, {"type": "string"}], "description": BODIES_ARG},
@@ -948,25 +950,28 @@ fn timeline_arg() -> Value {
     })
 }
 
-/// `inspect_design`'s words, checked before anything is sent: `timeline` takes "summary", and
-/// `bodies` (when `bodies_word`) "names". Their schemas list no values (see [`timeline_arg`]).
-fn inspect_words(a: &Map<String, Value>, bodies_word: bool) -> Result<(), String> {
-    if a.get("timeline").and_then(Value::as_str).is_some_and(|w| w != "summary") {
+/// Check the words left after [`inspect_params`] converts quoted booleans. The tool schemas
+/// list no values (see [`timeline_arg`]).
+fn inspect_words(params: &Value, compact: bool) -> Result<(), String> {
+    if params.get("timeline").and_then(Value::as_str).is_some_and(|w| w != "summary") {
         return Err("inspect_design: `timeline` must be true, false or \"summary\"".into());
     }
-    if bodies_word && a.get("bodies").and_then(Value::as_str).is_some_and(|w| w != "names") {
+    if params.get("bodies").and_then(Value::as_str).is_some_and(|w| w != "names") {
+        if compact {
+            return Err("inspect_design: `bodies` must be a list of body names, true, false or \"names\"".into());
+        }
         return Err("inspect_design: `bodies` must be true, false or \"names\"".into());
     }
     Ok(())
 }
 
 /// `inspect_design`'s `bodies` argument without compact output.
-const BODIES_ARG: &str = "true (default): every body as `measure` says; a list of body names: only those; \"names\": only the body names, nothing measured; false: no bodies";
+const BODIES_ARG: &str = "true (default): every body as `measure` says; a list: those; \"names\": only the body names, nothing measured; false: no bodies";
 
 /// A tool result: content blocks plus the error flag. JSON is never pretty-printed, whatever
 /// the options: an agent pays for every byte, and the whitespace was a third of what agents read
 /// (845 replayed agent calls, 2026-11-22). A client that shows JSON to a person formats it.
-fn text_result(v: &Value, is_error: bool) -> Value {
+pub(crate) fn text_result(v: &Value, is_error: bool) -> Value {
     let text = match v {
         Value::String(s) => s.clone(),
         v => v.to_string(),
@@ -1112,6 +1117,10 @@ impl Backend for DocumentScopedBackend<'_> {
 
     fn supports_plugin_tools(&mut self) -> bool {
         self.inner.supports_plugin_tools()
+    }
+
+    fn supports_body_labels(&mut self) -> Result<bool, String> {
+        self.inner.supports_body_labels()
     }
 
     fn has_ui(&self) -> bool {
@@ -1643,6 +1652,10 @@ fn measure_params(a: &Map<String, Value>) -> Value {
 /// given, so an app from before them is asked as it always was.
 fn inspect_params(a: &Map<String, Value>, measure: bool, keys: &[&str]) -> Value {
     let mut p = pick(a, keys);
+    // Some models quote the flag because `bodies` also takes "names". Keep document.inspect strict.
+    if let Some(flag) = p.get("bodies").and_then(Value::as_str).and_then(|s| s.parse::<bool>().ok()) {
+        p["bodies"] = Value::Bool(flag);
+    }
     p["measure"] = json!(measure);
     p
 }
@@ -1687,9 +1700,10 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             Ok(if a.get("verbose").and_then(Value::as_bool).unwrap_or(true) { v } else { compact(v) })
         }
         "inspect_design" => {
-            inspect_words(a, true)?;
             let measure = a.get("measure").and_then(Value::as_bool).unwrap_or(true);
-            let mut d = b.call("document.inspect", inspect_params(a, measure, &["timeline", "bodies"]))?;
+            let params = inspect_params(a, measure, &["timeline", "bodies"]);
+            inspect_words(&params, false)?;
+            let mut d = b.call("document.inspect", params)?;
             if a.get("sketches").and_then(Value::as_bool).unwrap_or(true) {
                 let ids: Vec<Value> = d["sketches"].as_array().map(|v| v.iter().map(|s| s["id"].clone()).collect()).unwrap_or_default();
                 let full: Vec<Value> = ids
@@ -2399,12 +2413,6 @@ fn names_parts(a: &Map<String, Value>) -> bool {
 fn inspect_design_compact(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<Value, String> {
     let measure = a.get("measure").and_then(Value::as_bool).unwrap_or(true);
     // `bodies` as a list keeps only those bodies; true, false or "names" go to document.inspect.
-    if let Some(Value::String(form)) = a.get("bodies")
-        && form != "names"
-    {
-        return Err("inspect_design: `bodies` must be a list of body names, true, false or \"names\"".into());
-    }
-    inspect_words(a, false)?;
     let bodies: Option<Vec<String>> = match a.get("bodies").filter(|v| v.is_array()) {
         None => None,
         Some(v) => Some(
@@ -2416,6 +2424,7 @@ fn inspect_design_compact(b: &mut dyn Backend, a: &Map<String, Value>) -> Result
     // With `bodies`, only those are measured.
     let keys: &[&str] = if bodies.is_some() { &["timeline"] } else { &["timeline", "bodies"] };
     let mut p = inspect_params(a, measure && bodies.is_none(), keys);
+    inspect_words(&p, true)?;
     p["sketch_counts"] = json!(true);
     let mut d = b.call("document.inspect", p)?;
     if let Some(want) = bodies {
@@ -4165,17 +4174,26 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>) -> Value {
 }
 
 fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
-    // `grid` and `axes` shape a model render; the window shows what it shows.
+    // Guides and labels shape a model render; the window shows what it shows.
     let guides: Vec<(&str, bool)> = ["grid", "axes"].into_iter().filter_map(|k| a.get(k).and_then(Value::as_bool).map(|v| (k, v))).collect();
+    let labels = match a.get("labels").filter(|v| !v.is_null()) {
+        Some(v) if v.as_str() == Some("bodies") => true,
+        Some(_) => return Err("screenshot: `labels` must be \"bodies\"".into()),
+        None => false,
+    };
     let targeted_document = a.get("document").is_some_and(|v| !v.is_null());
     let window = match str_arg(a, "source") {
         Some("model") => false,
+        Some("window") if labels => return Err("screenshot: `labels` applies to model renders; use source \"model\"".into()),
         Some("window") if !guides.is_empty() => {
             return Err("screenshot: `grid` and `axes` apply to model renders; use source \"model\" (the window shows what it shows)".into());
         }
         Some("window") => true,
-        _ => b.has_ui() && guides.is_empty() && !targeted_document,
+        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels,
     };
+    if labels && !b.supports_body_labels()? {
+        return Err(crate::backend::BODY_LABELS_NOT_ADVERTISED.into());
+    }
     match (str_arg(a, "view"), a.get("camera").filter(|c| !c.is_null())) {
         (Some(_), Some(_)) => return Err("screenshot: give `view` or `camera`, not both".into()),
         (None, Some(c)) => {
@@ -4195,6 +4213,9 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         let mut params = json!({"path": path, "width": size("width", 960), "height": size("height", 600)});
         for (k, v) in &guides {
             params[*k] = json!(v);
+        }
+        if labels {
+            params["labels"] = json!("bodies");
         }
         b.call("ui.render", params)
     };
@@ -4235,6 +4256,16 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     for k in ["renderer", "warning"] {
         if let Some(v) = info.get(k).filter(|v| !v.is_null()) {
             reply[k] = v.clone();
+        }
+    }
+    if labels {
+        let fields = ["labelled", "unlabelled", "hidden"];
+        if info.get("labels").and_then(Value::as_str) != Some("bodies") || fields.iter().any(|k| !info[*k].is_array()) {
+            return Err("screenshot: the model renderer did not return body labels; if connected to the app, update it and try again".into());
+        }
+        reply["labels"] = json!("bodies");
+        for k in fields {
+            reply[k] = info[k].clone();
         }
     }
     Ok((png, reply))

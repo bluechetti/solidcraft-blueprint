@@ -695,6 +695,143 @@ Order (the user's "go ahead", 2026-12-08):
      plate, so a round of one radius along the whole edge cannot fit; it would need a round that
      runs out (a variable radius). The same rib on a plain plate with full-height sides rounds at
      every radius (`f0.json` … `f2.json`). Not a kernel fault; a missing blend kind, for upstream.
+   - **The part's own deviation, told apart from the model's faults (2026-12-12, the user's pick
+     (b) of `~/Projects/scan-audit/PROPOSAL-2026-12-12-part-deviation.md`).** `part_deviation::tilts`:
+     a model plane whose scan reads surely (500 readings or more, unsure under a tenth of the
+     tolerance) as the same plane turned 0.02° to 0.5°, the turn moving it no more than three
+     tolerances, and parallel in the model to another of its planes, is the part's. The turn is
+     about the point under the middle of the scan on the face, so a depth read wrong stays the
+     model's. The deviation reads `form.part_deviation`; `scan_within_aside` / `model_within_aside`
+     measure again with the turns set aside (scan points from the turned face, the model's places
+     moved onto it). The verdict is met by those, with the issue `part_deviation` saying so, only
+     where the plain shares alone kept it from the target; a feature-wide place off, a failed
+     feature or an open region still fail it. Nothing of the model changes. Only the faces that
+     turn as one are the part's (`agreeing`): two turns agree when their difference moves neither
+     face by more than a quarter of the tolerance at its farthest point (0.064° over a plate's
+     45 mm at 0.2 mm), or lies within three of the two readings' uncertainties; the largest such
+     set by area is the part's, the rest stay the model's. The bracket: of 12 faces turned 0.08°
+     to 0.47°, 3 turn as one (0.12°, 0.13°, 0.17°; 5,123 mm² of the scan); **93.7 % / 90.4 %**
+     with them aside (93.3 / 89.9); still not met, for one place a feature wide off
+     (`feature_off`). Files:
+     `crates/scan/src/part_deviation.rs`, `crates/engine/src/cmd/scan_form.rs`, `scan.rs`,
+     `scan_plan.rs`. **Test:** `cargo test -p solidcraft-scan --lib part_deviation`,
+     `cargo test -p solidcraft-engine --lib the_verdict_tells_a_part_turned_a_little`.
+   - **Find All's seeds spread, the other feature route, and the pump's mating faces
+     (2026-12-13, the pump session).** Find All's 600 seeds went deepest first and, on the water
+     pump, spent themselves on its freeform before its gasket face (25 % in shapes, the gasket
+     freeform). Now the deepest of each cell of a grid one seed reach across goes first
+     (`segment.rs`), and a plane read off a smaller patch is kept where it grows to the full
+     patch's scale (`SMALLER_KINDS`): the pump 45 % in shapes with the gasket a plane, Find All
+     8 s to 5.5 s; rim-whole/revolve 0.8496 to 0.8557, rim-automatic 0.846/0.8418 to
+     0.8537/0.8500. *Tried and not kept:* the most seeds scaled to cover the scan 12 times over
+     (to 20,000): the pump 51 %, Find All 9.4 s, bracket-editable 0.9422/0.9135, but the rims
+     0.8513 and 0.8508/0.8465, and slower; without the spread (depth order), bracket-editable
+     0.6294/0.4045 and pump-copy 0.0002/0.3495 (the route change below was not in yet).
+     More shapes made Reconstruct read prisms on two cast parts, and Scan to CAD kept the
+     extrude whatever it held. Now, where the route with its rest rounds falls short of the
+     target and the part can be stacked, Stack It is built in its place and kept when it builds
+     a feature for each loop (not slabs: `slabs` in its `fallbacks`) and holds more
+     (`route_changed`): bracket-editable 0.9367/0.9042, 284 faces. A model of features holding
+     under a tenth of the scan counts as nothing built where a wrap is allowed; pump-copy asks
+     `want: exact`. Fit Features to Scan's budget is the kept model's own build time.
+     **Mating faces** (`scan.mating`, `crates/scan/src/mating.rs`): a part's large planes with
+     round holes in them, holes seen through the part along the normal (whole, and within 12 mm
+     of the face) and the openings in the face itself, each read off its wall, holes drilled
+     alike snapped to one size (`bolt_pattern::sizes`), each hole's own deviation, a pattern only
+     where one fits. The exact copy's reply carries them as `mating`: a wrap holds them only as
+     surface (cutting Hole features into the pump's wrap left half-freeform bores no hole reader
+     sees, 2026-12-13). The pump's gasket face: 6,870 mm², flatness 0.054; 8 of its 9 bolt holes
+     (one hidden yet), six Ø 6.848 (−0.126 to +0.127) and two Ø 7.248. PUMP-FITMENT's Ø 6.18 was
+     read off a 0.25 mm grid at the face, about a cell narrow. **Test:**
+     `cargo test -p solidcraft-engine --lib a_flanges_mating_faces`,
+     `cargo test -p solidcraft-scan --lib bolt_pattern mating`, `scan_to_cad`.
+   - **A pump to edit: parked (the user, 2026-12-14).** The plan (scan-audit
+     `PLAN-2026-12-14-pump-editable.md`, B: the wrap for the casting, an exact flange, Hole features
+     sharing `bolt_hole_diameter`) stopped at its first step. Measured, the pump in its own frame:
+     the flange is no one thickness (the bolt holes' walls 8.1 to 13.7 mm deep), holes 2 and 8
+     counterbored about 4 mm (Ø about 8.2), the outline 1 mm under the gasket one closed loop of 47
+     curves (about 170 × 150 mm) with 8 bore loops and 8 bolt circles. The kernel refuses every
+     plane cut through the wrap's side walls: the flange's outline and a slab wider than the flange,
+     1, 2 and 3 mm under the gasket ("the intersection loop is left open across the cut"), 5 and
+     8 mm ("no radial sector of the edge takes the new edge use"). So the flange cannot take the
+     wrap's place, and C (fitted patches joined to exact faces) carries the same risk. Hole
+     features on the wrap alone were not taken: they leave half-freeform bores `inspect.holes`
+     does not read. Notes: scan-audit `pump-editable/MEASURE-2026-12-14.md`. **Filed upstream
+     (2026-12-14): tangency-labs/solidcraft#32736**, a generated repro (a ridged, noisy cylinder
+     wrapped into 4,558 bicubic patches, valid; a box slab cut refused at 5 of 9 heights, on
+     upstream main 71c04c695e too); its inputs on the fork's data-only branch
+     `issue-data/planecut-2026-12-14`; draft and files in scan-audit `planecut/`. The
+     `bool_repro` example was also posted on #31236. The pump to edit waits on that fix.
+   - **The rim's spokes joined to the hub in one step (2026-12-13, the pump session).** Revolve
+     from Scan's lofted spokes, each from its own sections, are lofted as bodies of their own and
+     joined to the hub together (one Combine), not one by one into the growing body: rim-whole's
+     Revolve from Scan 512 s to 343 s on the Pro, the step's fit the same (0.8557), the verdict
+     0.8537 / 0.8500 as before (to 5e-5). *Patterns over repeated cuts, tried:* one spoke lofted
+     and patterned round the axis (`spokes: patterned`) took 293 s but held 0.8154 / 0.8137: the
+     rim's five spokes differ on the scan by about 4 points' worth, so each keeps its own
+     sections (the pattern stays the editable route's form).
+   - **Wrap speed, stage 2: parked (the user, 2026-12-13: stage 1 only, every scan under 5 min on
+     the Air).** Measured and not built: a speculative parallel drain (the held reduction's
+     collapses tried K at a time, committed in pop order; ~15-20 s on the Air's pump, ~20 h);
+     closing tunnels on a first reduction instead of the full scan; the thinned path kept at the
+     normal patch cap (kept at 60,000 patches it held more of the pump, 0.9945 / 0.9895 against
+     0.9701 / 0.9625, and of the rim, but was slower and a hair worse on the bracket).
+   - **A memo of proven B-spline coincidences: no gain, parked (2026-12-14, Air speed #8).**
+     Proofs of `certify_nurbs_full_coincidence` kept by both surfaces' content and the tolerance
+     (`Proof::BsplineCoincidence`, `proved_once`); the rim's design byte-identical. Before the
+     spokes' batched join it cut the slowest spoke join 170 s to 143 s; after it, side by side
+     under one load, nothing: `smlib_boolean_union_all` 157.3 s against 157.5 s, the hub holes'
+     extrudes 171.0 against 170.3 s, the verdict 0.8537 / 0.8498 either way. The batched join no
+     longer proves the same pairs again. Local branch `coincide-memo` (87f35fcc30), not pushed.
+     The rim's time is now the union of the batched spokes (85 s in one call) and the hub holes'
+     booleans (#15, parked).
+   - **The bracket's worst feature-wide place: a pocket corner fitted too tight; corner fit parked
+     (2026-12-14).** The place (178 mm², 0.89 mm missing at [21.7, -22.4, 2.6]) is Pocket from
+     Scan 14's floor-to-wall edge, side l4 at x 22.8: the scan has a floor round of r about 2.0
+     there, the model is sharp. Stack It tried the round (r 1.97 read for the loop's floor end):
+     the loop whole and then this edge and its corner alone were refused, "the rolling ball does
+     not fit a face it rolls on" at the corner face F33:side:a3. That corner is a cone (the walls'
+     draft, 4.26°) whose radius at the floor is (6.76 + 13.94) × tan 4.26° = 1.54, smaller than
+     the ball. The scan's corner there is r 3 to 7.7 (horizontal cuts at z 8.5 to 11.5), the
+     model's 1.67 to 1.90: the outline's fit made it tight. The cause is in `chain::chain`: pieces
+     are taken longest first, so a corner's two neighbours run into it as far as the tolerance
+     lets them and leave the round its last few points; on a shallow corner (two sides turning
+     about 35°) any radius from about 1.7 to 6 holds within 0.2 mm, and the few points give a
+     tight one. *Tried, parked:* each round with a neighbour each side fitted again to touch both
+     (lines or arcs) at the radius that fits it and its neighbours best (each neighbour measured
+     only up to where the round takes over), kept where it fits better and every point is within
+     the tolerance (a 35° corner of r 5 with noise: 4.85, 7.38 before). On the corpus it was
+     worse: bracket-editable 0.9353 / 0.9008 (0.9367 / 0.9042), rim-automatic 0.8517 / 0.8479
+     (0.8537 / 0.8499), 271 faces; and clippy refuses its `f64::exp2`. Local branch
+     `corner-fit-parked` (49e894c7a5). Open: why fitting the corners to their points loses a
+     little on both parts (each refit is judged on its own corner's points, not on what the
+     extrude then builds; a round now touching its neighbours moves where the wall's draft starts);
+     the fallback is capping a loop end's round at its tightest concave corner there (a ball can
+     be no wider than the corner it rolls through), computed up front.
+   - **Next: one named depth for pockets the scan holds alike.** Pockets 14, 16 and 18 of the
+     bracket share the depth below their sketch plane (3.2309113584472042) as three literal
+     copies. The scan holds it for 16 and 18 within 0.2 mm, and for 14 about 0.14 mm shallower
+     on average (floor cuts at x 30 to 38), still within. By the patterns rule (one feature, sizes
+     snapped equal where the scan supports it) they should read one named user parameter: with
+     literals Fit Features to Scan moves pocket 14 alone and the three stop being equal. Stack It
+     writes the shared value as a parameter the pockets' extents name; Fit Features already
+     moves a named value as one (`names_one`). Its own scan-jobs gate.
+   - **Certified partials from the points near the parameter: parked (2026-12-14).** The
+     bracket's refused round (10 edges, r 1.08, "the geometry limits the radius to 0.1284 mm")
+     walks 4 face loops on its own fitted blend sheets (13,536 and 14,000 points, a pole), each
+     4,212 to 5,022 `certified_partials` calls. Each call read the whole net; read from the 16
+     points whose basis is not zero there (the same table to the bit), a walk takes 0.5 s for
+     4.1 to 4.9 s and the refusal 27.6 s of CPU for 48 s, upstream main, the same refusal. About
+     two thirds of a walk's calls repeat a parameter it asked before (1,400 to 1,674 distinct of
+     4,212 to 5,022, 194 to 215 within 1e-6): a second waste, not touched. Not filed upstream:
+     solidcore takes a speed-up only on a case slow for users that anyone can open, and the
+     bracket is the user's own scan. A dome tried as a public case (a 3 × 3, 140 × 96 B-spline cap
+     with its apex row collapsed, a boss rounded beside the apex,
+     `/Volumes/ProFixesBuild/runs/dome/make_dome.py`) is refused in 3.6 s and its walks ask
+     `certified_partials` nothing: the pole is on the round's own sheet, not on a face it starts
+     from. Not in the fork either (kernel divergence, and no whole-run gain on the scans). Ready
+     to resume with a public case: branch `windowed-partials-upstream` (99d2394017, on upstream
+     0c85c54157), drafts `/Volumes/ProFixesBuild/runs/determ/UPSTREAM-{ISSUE,PR}-windowed-partials.md`.
    - Step 0's rim run (`/Volumes/ProFixesBuild/runs/form/region-2026-12-08.out`): 81.4 %; of
      18.6 points out the barrel's lips and flanges hold 8.6 (5.8 of them at h -60 to -40, where
      the spokes join), the spokes 4.7, the hub 3.6, the skins 1.7.

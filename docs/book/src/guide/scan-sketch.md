@@ -8,11 +8,11 @@ The clips on this page use scan-like copies of parts modelled in SolidCraft (a m
 twisted blade, a moulded housing), a helmet from the Smithsonian's open access collection (CC0),
 the Stanford Bunny and a scan of a van's side wall.
 
-## Cut to Sketch
+## Section to Sketch
 
-<video src="../media/scan-sketch/section.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Cut to Sketch on the block: the XY plane at mid-height cuts it, the cut drawn as one outline of lines and arcs round the slot and the hole; OK makes the sketch"></video>
+<video src="../media/scan-sketch/section.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Section to Sketch on the block: the XY plane at mid-height cuts it, the cut drawn as one outline of lines and arcs round the slot and the hole; OK makes the sketch"></video>
 
-**Cut to Sketch** cuts the scan with a plane and sketches the cut as fitted lines, arcs and
+**Section to Sketch** cuts the scan with a plane and sketches the cut as fitted lines, arcs and
 circles: the start of a part to dimension and extrude. It opens on the XY plane through the middle
 of the scan.
 
@@ -57,12 +57,13 @@ A closed curve is the cutter for **Split Mesh** (*Curve*) and the outline for **
 
 
 
-## Flatten and Roll onto Scan
+## Unroll and Roll onto Scan
 
-<video src="../media/scan-sketch/flatten.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Flatten on the housing's rounded corner, 10 mm round the click: it is laid flat with next to no stretch, and its outline is sketched beside the part"></video>
+<video src="../media/scan-sketch/flatten.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Unroll (then called Flatten) on the housing's rounded corner, 10 mm round the click: it is laid flat with next to no stretch, and its outline is sketched beside the part"></video>
 
-**Flatten** (drop-down) unrolls part of the scan flat, keeping its lengths and angles as well as it
-can, sketches its outline, and says how much the pattern stretches. A surface that curves only one
+**Unroll** (drop-down; called Flatten before, and search finds it by that name too) lays part of
+the scan flat, keeping its lengths and angles as well as it can, sketches its outline in a sketch
+named `Unrolled Pattern`, and says how much the pattern stretches. A surface that curves only one
 way (a cylinder, a cone, a bent sheet) lies flat with next to no stretch; one that curves both ways
 (a dome, a rounded corner of two rounds) cannot, and the dialog says so. Draw on the pattern, then
 **Roll onto Scan** carries what you drew back onto the scan as 3D curves.
@@ -71,11 +72,13 @@ way (a cylinder, a cone, a bent sheet) lies flat with next to no stretch; one th
 
 <video src="../media/scan-sketch/flat-template.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Flat Template on a van's side wall: Outline set to Whole Scan follows the wall's edge, the wall is coloured by how far it stands off the template, and OK makes the template sketch, shown with the scan hidden"></video>
 
-**Flat Template** makes a flat template of a wall: the outline laid on the wall's fitted plane,
-with a cut-out for each part standing off it. *Picked Points* takes the corners you click;
-*Whole Scan* follows the wall's own edge and closes small gaps. **Straight Panel** goes further: a
-panel cut from sheets of a given size, its seams on the wall's rows of holes, reviewed item by item,
-and exported as drawings with **Export Panel**.
+**Flat Template** (in the SKETCH drop-down) makes a flat template of a wall: the outline laid on
+the wall's fitted plane, with a cut-out for each part standing off it. *Picked Points* takes the
+corners you click; *Whole Scan* follows the wall's own edge and closes small gaps. **Straight
+Panel** goes further: a panel cut from sheets of a given size, its seams on the wall's rows of
+holes, reviewed item by item, and exported as drawings with **Export Panel**. **Furring Strips**,
+the printed strips that stand a panel off a van's wall, is found by name in command search, as
+Export Panel is.
 
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |

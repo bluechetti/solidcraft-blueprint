@@ -40,6 +40,8 @@ pub struct ShortcutBox {
     pub recent: Vec<String>,
     pub pinned: Vec<String>,
     design: std::cell::RefCell<Option<(u64, u64, Vec<DesignRow>)>>,
+    /// The last ranking of the commands, reused while its query and inputs are unchanged.
+    pub(crate) ranking: std::cell::RefCell<Option<crate::modules::command_search::Ranking>>,
     /// Retained paint content while closing; the public query still clears immediately.
     closing_text: String,
     /// The pointer moved while the box was open: only then does a hovered result reveal its
@@ -997,6 +999,20 @@ mod tests {
         assert!(h.app.sbox.reveal.is_none());
         assert!(rect_of("ribbon:reveal").is_none());
         assert!(rect_of("ribbon:running_section:MODEL:ARRANGE").is_none());
+    }
+
+    /// A tool renamed keeps being found by the label it had (controls audit 2026-12-10, step 5):
+    /// people who learnt the old name type it.
+    #[test]
+    fn a_renamed_tool_is_found_by_its_old_label() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        for (old, id) in [("Refit to Scan", "scan.refit"), ("Flatten", "scan.flatten"), ("Align Scan", "scan.align")] {
+            assert_ne!(solidcraft_engine_app::find_command(id).map(|c| c.label), Some(old), "{id} is renamed");
+            assert!(ids(&search(&app, old)).contains(&id), "{old:?} finds {id}");
+        }
+        assert_eq!(ids(&search(&app, "Refit to Scan")).first(), Some(&"scan.refit"), "the whole old label finds it first");
+        // The Model tab's 3-2-1 alignment of a scan placed in a component (the user's choice, 2026-12-14).
+        assert_eq!(solidcraft_engine_app::find_command("scan.align").map(|c| c.label), Some("3-2-1 Align in Component"));
     }
 
     #[test]

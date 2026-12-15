@@ -317,6 +317,153 @@ fn round_of(seen: &LookedThrough, axis: &Axis, cells: &[usize]) -> Option<SeenHo
         .then(|| SeenHole { middle: axis.point + seen.x * middle.x + seen.y * middle.y, radius: (area / std::f64::consts::PI).sqrt() })
 }
 
+/// [`rounds_seen`], with the openings the scan's grid comes near reading as round holes (at least
+/// a quarter of the least size and a third of the roundness) looked at again on a fine grid of their own
+/// centred on them ([`round_here`]) and judged there, not by where the grid happens to fall; the
+/// holes the grid reads are kept as it reads them. The scan's grid has its cells where the look's point puts
+/// them, and a hole near the least size or roundness was seen from one point and not from another
+/// 0.7 mm away: a water pump's ninth bolt hole (2026-12-14). The holes, largest first, each once.
+pub fn rounds_seen_here(scan: &Scan, axis: &Axis) -> Vec<SeenHole> {
+    rounds_and_maybes_seen_here(scan, axis).0
+}
+
+/// [`rounds_seen_here`], and the openings its fine look finds but reads as not round, at least
+/// the least size, each with the circle of its area: maybe holes whose wall leans, so that their
+/// way through, seen along the axis, is narrower and not round (a water pump's bolt hole leaning
+/// 11°, its way through seen 5.3 mm across where it is 7.2, 2026-12-14). Its wall decides.
+pub fn rounds_and_maybes_seen_here(scan: &Scan, axis: &Axis) -> (Vec<SeenHole>, Vec<SeenHole>) {
+    let Some(seen) = looked_through(scan, axis) else { return (Vec::new(), Vec::new()) };
+    let least_cells = std::f64::consts::FRAC_PI_4 * LEAST_HOLE_CELLS * LEAST_HOLE_CELLS;
+    let least_radius = 0.5 * LEAST_HOLE_CELLS * seen.cell;
+    // A round hole the grid reads is kept as it reads it; one it comes near reading is looked at
+    // again where it is.
+    let mut holes: Vec<SeenHole> = Vec::new();
+    let mut near: Vec<(Vec2, f64)> = Vec::new();
+    for cells in seen.pieces.iter().chain(&seen.bore) {
+        if let Some(h) = round_of(&seen, axis, cells) {
+            holes.push(h);
+            continue;
+        }
+        let (middle, far) = seen.middle(cells);
+        let area = cells.len() as f64 * seen.cell * seen.cell;
+        if (cells.len() as f64) < NEAR_SIZE * least_cells {
+            continue;
+        }
+        if area >= NEAR_ROUND * ROUND * std::f64::consts::PI * far * far {
+            near.push((middle, far));
+        }
+    }
+    let looked = crate::par::map(near.len(), |k| {
+        let (middle, far) = near[k];
+        // Looked at again where the first look found it, then where that look found it.
+        let first = round_here(scan, axis.point, seen.x, seen.y, middle, far)?;
+        round_here(scan, axis.point, seen.x, seen.y, first.0, first.1)
+    });
+    let mut maybes: Vec<SeenHole> = Vec::new();
+    for (middle, radius, round) in looked.into_iter().flatten() {
+        if radius < least_radius {
+            continue;
+        }
+        let h = SeenHole { middle: axis.point + seen.x * middle.x + seen.y * middle.y, radius };
+        let apart = |list: &[SeenHole]| list.iter().all(|o| o.middle.dist(h.middle) > o.radius.max(h.radius));
+        if round && apart(&holes) {
+            holes.push(h);
+        } else if !round && apart(&holes) && apart(&maybes) {
+            maybes.push(h);
+        }
+    }
+    holes.sort_by(|a, b| b.radius.total_cmp(&a.radius));
+    maybes.sort_by(|a, b| b.radius.total_cmp(&a.radius));
+    (holes, maybes)
+}
+
+/// An opening judged by [`rounds_seen_here`] from a quarter of the least size ...
+const NEAR_SIZE: f64 = 0.25;
+/// ... and from a third of the roundness a hole needs: the fine look is cheap, and it decides.
+const NEAR_ROUND: f64 = 0.33;
+/// The fine grid's cells across: a hole's width some 40 of them.
+const HERE_CELLS: usize = 96;
+
+/// The opening whose middle seen from `point` (in the plane's directions `x` and `y`) is about `middle`, of about `far` reach, looked at on a grid of its own centred there,
+/// [`HERE_CELLS`] across two and a half reaches each way: its middle, its radius (the circle of its
+/// area) and whether it is round ([`ROUND`]). `None` where the empty space there runs out of that
+/// window (no opening of that size) or there is none.
+fn round_here(scan: &Scan, point: Vec3, x: Vec3, y: Vec3, middle: Vec2, far: f64) -> Option<(Vec2, f64, bool)> {
+    let half = 2.5 * far;
+    if !(half > 0.0 && half.is_finite()) {
+        return None;
+    }
+    let n = HERE_CELLS;
+    let cell = 2.0 * half / n as f64;
+    let origin = middle - Vec2::new(half, half);
+    let at = |i: usize, j: usize| origin + Vec2::new((i as f64 + 0.5) * cell, (j as f64 + 0.5) * cell);
+    let flat = |p: Vec3| {
+        let d = p - point;
+        Vec2::new(d.dot(x), d.dot(y))
+    };
+    // The cells each triangle covers or whose middle its edges pass within half a cell of, as the
+    // scan's look marks them; only the triangles over the window.
+    let runs = crate::par::threads().max(1) * 4;
+    let count = scan.triangle_count();
+    let size = count.div_ceil(runs).max(1);
+    let marked: Vec<Vec<usize>> = crate::par::map(count.div_ceil(size), |r| {
+        let mut full = Vec::new();
+        for t in r * size..((r + 1) * size).min(count) {
+            let Some(corners) = scan.corners(t) else { continue };
+            let [a, b, c] = corners.map(flat);
+            let (lo, hi) = (Vec2::new(a.x.min(b.x).min(c.x), a.y.min(b.y).min(c.y)), Vec2::new(a.x.max(b.x).max(c.x), a.y.max(b.y).max(c.y)));
+            let reach = 0.5 * cell;
+            let index = |v: f64, o: f64| ((v - o) / cell).floor();
+            let (i0, i1) = (index(lo.x - reach, origin.x), index(hi.x + reach, origin.x));
+            let (j0, j1) = (index(lo.y - reach, origin.y), index(hi.y + reach, origin.y));
+            if i1 < 0.0 || j1 < 0.0 || i0 >= n as f64 || j0 >= n as f64 {
+                continue;
+            }
+            let clamp = |v: f64| v.clamp(0.0, (n - 1) as f64) as usize;
+            for j in clamp(j0)..=clamp(j1) {
+                for i in clamp(i0)..=clamp(i1) {
+                    let p = at(i, j);
+                    if inside(p, a, b, c) || [(a, b), (b, c), (c, a)].iter().any(|&(u, v)| to_segment(p, u, v) <= reach) {
+                        full.push(j * n + i);
+                    }
+                }
+            }
+        }
+        full
+    });
+    let mut full = vec![false; n * n];
+    for c in marked.into_iter().flatten() {
+        full[c] = true;
+    }
+    // The empty cells joined to the window's middle; none that reach its edge.
+    let start = (n / 2) * n + n / 2;
+    if full[start] {
+        return None;
+    }
+    let mut cells = vec![start];
+    let mut taken = vec![false; n * n];
+    taken[start] = true;
+    let mut k = 0;
+    while k < cells.len() {
+        let c = cells[k];
+        k += 1;
+        let (i, j) = (c % n, c / n);
+        if i == 0 || j == 0 || i + 1 == n || j + 1 == n {
+            return None;
+        }
+        for d in [c - 1, c + 1, c - n, c + n] {
+            if !full[d] && !taken[d] {
+                taken[d] = true;
+                cells.push(d);
+            }
+        }
+    }
+    let centre = cells.iter().fold(Vec2::ZERO, |s, &c| s + at(c % n, c / n)) / cells.len() as f64;
+    let reach = cells.iter().map(|&c| at(c % n, c / n).dist(centre)).fold(0.0, f64::max) + 0.5 * cell;
+    let area = cells.len() as f64 * cell * cell;
+    Some((centre, (area / std::f64::consts::PI).sqrt(), area >= ROUND * std::f64::consts::PI * reach * reach))
+}
+
 /// A point on the wall of a hole seen along `along` (a unit direction): the middle of the triangle
 /// facing square to it that lies nearest the hole's radius from its line, within half the radius
 /// of it. `None` where the scan holds no such wall (the hole was seen through a thin sheet).
@@ -352,8 +499,11 @@ fn to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 fn trace(cells: &[usize], n: usize, cell: f64, reach: f64) -> Option<Vec<Vec2>> {
     let member: std::collections::HashSet<usize> = cells.iter().copied().collect();
     // Each side between a member and a non-member, run with the member on its left: from grid
-    // corner to grid corner (corner (i, j) is the cell's lower left).
-    let mut next: std::collections::HashMap<(usize, usize), (usize, usize)> = std::collections::HashMap::new();
+    // corner to grid corner (corner (i, j) is the cell's lower left). Kept in order, so each loop
+    // is walked from its lowest corner: walked from whichever corner a hash map gave first, the
+    // outline began somewhere else in every run, and the sums over it rounded otherwise (a car
+    // rim's window wall, and so its model, a little different each time, 2026-12-13).
+    let mut next: std::collections::BTreeMap<(usize, usize), (usize, usize)> = std::collections::BTreeMap::new();
     for &c in cells {
         let (i, j) = (c % n, c / n);
         let out = |di: i64, dj: i64| {
@@ -375,7 +525,7 @@ fn trace(cells: &[usize], n: usize, cell: f64, reach: f64) -> Option<Vec<Vec2>> 
     }
     let mut loops: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut left = next.clone();
-    while let Some((&start, _)) = left.iter().next() {
+    while let Some((&start, _)) = left.first_key_value() {
         let mut ring = vec![start];
         let mut here = start;
         while let Some(to) = left.remove(&here) {
@@ -904,6 +1054,29 @@ mod tests {
 
     /// A flat wheel face: a ring of rim and a hub joined by four spokes, as triangles in the XY
     /// plane, looked at along Z: four openings alike, the outline of one between two spokes.
+    /// A plate 400 mm square with a round hole through it 15 % over the least a look along its
+    /// normal reads (one and a half cells of the scan's grid: 2.07 mm, the grid's cell 1.38 mm from
+    /// the look's point), looked at from eight points an eighth of a cell apart: the hole is read
+    /// every time, its radius within 3 % of the hole's, wherever the grid's cells fall.
+    #[test]
+    fn a_hole_near_the_least_size_is_read_wherever_the_grid_falls() {
+        let from = Vec3::new(30.0, 40.0, 5.0);
+        let reach = (230.0f64 * 230.0 + 240.0 * 240.0).sqrt();
+        let cell = 2.0 * reach / CELLS as f64;
+        let radius = 1.15 * 0.5 * LEAST_HOLE_CELLS * cell;
+        let (positions, triangles) = crate::test_meshes::holed_plate(400.0, 5.0, radius, 64);
+        let scan = Scan::new(&positions, &triangles);
+        let (x, y) = crate::in_plane(Vec3::Z);
+        for k in 0..8 {
+            let shift = (x + y) * (cell * f64::from(k) / 8.0);
+            let axis = Axis { point: from + shift, direction: Vec3::Z };
+            let holes = rounds_seen_here(&scan, &axis);
+            let near: Vec<&SeenHole> = holes.iter().filter(|h| Vec2::new(h.middle.x, h.middle.y).len() < 1.0).collect();
+            assert_eq!(near.len(), 1, "shift {k}: {holes:?}");
+            assert!((near[0].radius - radius).abs() < 0.03 * radius, "shift {k}: {near:?} against {radius}");
+        }
+    }
+
     #[test]
     fn the_openings_between_four_spokes_are_found() {
         let (positions, triangles) = flat_wheel(4);
@@ -918,6 +1091,26 @@ mod tests {
         assert!(middle.len() > 40.0 && middle.len() < 75.0, "{middle:?}");
         // Five spokes asked of a wheel with four openings: none.
         assert!(opening(&scan, &axis, 5).is_none());
+    }
+
+    /// The same scan gives the same opening, to the last bit, however often it is read: its
+    /// outline begins at its lowest corner (the least along the plane's x, then y), not wherever
+    /// a hash map's order began it, which differs between maps and runs (a car rim's window wall,
+    /// and so its model, came out a little different in every run, 2026-12-13).
+    #[test]
+    fn an_opening_is_read_the_same_every_time() {
+        let (positions, triangles) = flat_wheel(4);
+        let scan = Scan::new(&positions, &triangles);
+        let axis = Axis { point: Vec3::ZERO, direction: Vec3::Z };
+        let bits = |o: &Opening| o.outline.iter().map(|p| (p.x.to_bits(), p.y.to_bits())).collect::<Vec<_>>();
+        let first = opening(&scan, &axis, 4).expect("four openings");
+        for _ in 0..8 {
+            let again = opening(&scan, &axis, 4).expect("four openings");
+            assert_eq!(bits(&again), bits(&first));
+            assert_eq!(again.depth.map(|(a, b)| (a.to_bits(), b.to_bits())), first.depth.map(|(a, b)| (a.to_bits(), b.to_bits())));
+        }
+        let lowest = first.outline.iter().copied().min_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y))).expect("an outline");
+        assert_eq!(first.outline.first().map(|p| (p.x.to_bits(), p.y.to_bits())), Some((lowest.x.to_bits(), lowest.y.to_bits())));
     }
 
     /// A wheel of five spokes seen along its axis: five windows, 72° apart, halfway between the

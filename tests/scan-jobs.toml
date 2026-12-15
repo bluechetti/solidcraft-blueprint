@@ -178,8 +178,8 @@ what = "the scan within 0.2 mm of the rim built"
 step = 5
 value = "/fit/after/within"
 at_least = 0.9
-now = 0.8496
-recorded = "2026-12-12: the windows cut from the hub along their own walls before the spokes are lofted onto it"
+now = 0.8557
+recorded = "2026-12-13: Find All's seeds spread, the stack where the route falls short (9477dd7195), and Fit Features to Scan by a count of tries, the same on any machine"
 
 # The same wheel stacked along its axis by Stack It: the wrong shape of model for a wheel, kept
 # as a record of what slabs give. No target.
@@ -229,8 +229,8 @@ what = "the scan within 0.2 mm of the rim revolved"
 step = 5
 value = "/fit/after/within"
 at_least = 0.7
-now = 0.8496
-recorded = "2026-12-12: the windows cut from the hub along their own walls before the spokes are lofted onto it"
+now = 0.8557
+recorded = "2026-12-13: Find All's seeds spread, the stack where the route falls short (9477dd7195), and Fit Features to Scan by a count of tries, the same on any machine"
 
 # The same wheel by the automatic route, as a person who knows no tool's name would run it.
 [[job]]
@@ -250,16 +250,16 @@ what = "the scan within 0.2 mm of the model"
 step = 1
 value = "/verdict/scan_within"
 at_least = 0.9
-now = 0.846
-recorded = "2026-12-12: 2026-12-11: Scan to CAD keeps its rim (RE-UX) over the wheel's spoke roots: 84.6 %"
+now = 0.8537
+recorded = "2026-12-13: Find All's seeds spread, the stack where the route falls short (9477dd7195), and Fit Features to Scan by a count of tries, the same on any machine"
 
 [[job.check]]
 what = "the model within 0.2 mm of the scan"
 step = 1
 value = "/verdict/model_within"
 at_least = 0.9
-now = 0.8418
-recorded = "2026-12-12: 2026-12-11: Scan to CAD keeps its rim (RE-UX) over the wheel's spoke roots: 84.6 %"
+now = 0.8499
+recorded = "2026-12-13: Find All's seeds spread, the stack where the route falls short (9477dd7195), and Fit Features to Scan by a count of tries, the same on any machine"
 
 # The same wheel, for what the person came for: its bolt pattern (6 on 139.7, a 5.5 inch circle),
 # its stud holes of one size evenly round it, and its bore about the same middle. The mounting
@@ -285,16 +285,16 @@ what = "the scan within 0.2 mm of the model"
 step = 1
 value = "/verdict/scan_within"
 at_least = 0.9
-now = 0.9866
-recorded = "2026-12-12: 2026-12-12: the wheel copied as scanned, its wrap asked for (want: exact)"
+now = 0.9867
+recorded = "2026-12-13: Find All's seeds spread, the stack where the route falls short (9477dd7195), and Fit Features to Scan by a count of tries, the same on any machine"
 
 [[job.check]]
 what = "the model within 0.2 mm of the scan"
 step = 1
 value = "/verdict/model_within"
 at_least = 0.9
-now = 0.9863
-recorded = "2026-12-12: 2026-12-12: the wheel copied as scanned, its wrap asked for (want: exact)"
+now = 0.9864
+recorded = "2026-12-13: Find All's seeds spread, the stack where the route falls short (9477dd7195), and Fit Features to Scan by a count of tries, the same on any machine"
 
 [[job]]
 name = "rim-bolt-pattern"
@@ -429,24 +429,24 @@ what = "the model's faces (features, not a step for each slice)"
 step = 2
 value = "/bodies/0/faces"
 at_most = 400.0
-now = 302
-recorded = "2026-12-12: the boss's seven ribs lofted from their sections across (width, full-round crown, foot at the pocket floor), and fit_features searching after the rounds what is built after them"
+now = 284
+recorded = "2026-12-13: Find All's seeds spread, the stack where the route falls short (9477dd7195), and Fit Features to Scan by a count of tries, the same on any machine"
 
 [[job.check]]
 what = "the scan within 0.2 mm of the model"
 step = 1
 value = "/verdict/scan_within"
 at_least = 0.9
-now = 0.9326
-recorded = "2026-12-12: the boss's seven ribs lofted from their sections across (width, full-round crown, foot at the pocket floor), and fit_features searching after the rounds what is built after them"
+now = 0.9367
+recorded = "2026-12-13: Find All's seeds spread, the stack where the route falls short (9477dd7195), and Fit Features to Scan by a count of tries, the same on any machine"
 
 [[job.check]]
 what = "the model within 0.2 mm of the scan"
 step = 1
 value = "/verdict/model_within"
 at_least = 0.9
-now = 0.8988
-recorded = "2026-12-12: the boss's seven ribs lofted from their sections across (width, full-round crown, foot at the pocket floor), and fit_features searching after the rounds what is built after them"
+now = 0.9042
+recorded = "2026-12-13: Find All's seeds spread, the stack where the route falls short (9477dd7195), and Fit Features to Scan by a count of tries, the same on any machine"
 
 # A water pump's housing: a thin-walled casting, 8.1 million triangles, no prism and no turned
 # part, so its model is a wrap. Until 2026-12-08 it got none: the wrap's pieces meet at one
@@ -463,7 +463,7 @@ seconds_max = 1800
 steps = """
 [
  {"command": "file.insert_mesh", "params": {"path": "{scan}"}},
- {"command": "scan.to_cad", "params": {"tolerance": 0.2}}
+ {"command": "scan.to_cad", "params": {"tolerance": 0.2, "want": "exact"}}
 ]
 """
 
@@ -482,3 +482,57 @@ value = "/verdict/model_within"
 at_least = 0.9
 now = 0.9583
 recorded = "2026-12-08: a wrap whose pieces meet at a point is sewn; Scan to CAD names the wrap its route made"
+
+# The face the pump mates with the engine by, and its bolt holes, as the scan measures them
+# (~/Projects/scan-audit/pump-fitment/PUMP-FITMENT.md, 2026-12-12): a wrap holds them only as
+# surface, so the exact copy says them as measured. The gasket face: a plane, 6,769 mm² of the scan
+# within 0.2 mm of it (Fit Plane, rms 0.051); 0.9 of that is the target. Its bolt holes: nine
+# through it; read off their walls the most of them are Ø 6.81 (six, 6.74 to 6.90), within ±0.1 of
+# it, and holes of one size read within a tolerance (0.2 mm) of their size.
+[[job.check]]
+what = "the gasket face's area on the scan, mm²"
+step = 1
+value = "/mating/faces/0/area"
+at_least = 6092.0
+now = 6868.7373
+recorded = "2026-12-13: Mating Faces in the exact copy's reply (scan.mating); 8 of the 9 bolt holes read"
+
+[[job.check]]
+what = "the gasket face's flatness on the scan, mm"
+step = 1
+value = "/mating/faces/0/flatness"
+at_most = 0.1
+now = 0.0541
+recorded = "2026-12-13: Mating Faces in the exact copy's reply (scan.mating); 8 of the 9 bolt holes read"
+
+[[job.check]]
+what = "the bolt holes read in the gasket face"
+step = 1
+value = "/mating/faces/0/hole_count"
+at_least = 9.0
+now = 9.0
+recorded = "2026-12-14: Mating Faces reads a leaning bolt hole by its wall, and a hole near the least size on a grid of its own: all nine"
+
+[[job.check]]
+what = "the bolt holes' size, at least (Ø 6.81 - 0.1)"
+step = 1
+value = "/mating/faces/0/sizes/0/diameter"
+at_least = 6.71
+now = 6.8728
+recorded = "2026-12-14: Mating Faces reads a leaning bolt hole by its wall, and a hole near the least size on a grid of its own: all nine"
+
+[[job.check]]
+what = "the bolt holes' size, at most (Ø 6.81 + 0.1)"
+step = 1
+value = "/mating/faces/0/sizes/0/diameter"
+at_most = 6.91
+now = 6.8728
+recorded = "2026-12-14: Mating Faces reads a leaning bolt hole by its wall, and a hole near the least size on a grid of its own: all nine"
+
+[[job.check]]
+what = "the farthest a bolt hole reads from its size, mm"
+step = 1
+value = "/mating/faces/0/sizes/0/most_deviation"
+at_most = 0.2
+now = 0.1564
+recorded = "2026-12-14: Mating Faces reads a leaning bolt hole by its wall, and a hole near the least size on a grid of its own: all nine"

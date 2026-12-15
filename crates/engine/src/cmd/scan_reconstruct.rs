@@ -90,7 +90,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("auto_constrain")
         .contract(&TO_CAD_CONTRACT)
         .output(output_schema_for::<ScanToCadResult>)
-        .params("body? (or scan?): mesh body (default: the selected or only one); clean?: bool (default true: the clean steps scan.survey names first: repair, remove floating, its tolerance, and denoise or fill holes when it names them); tolerance?: mm (set before Find All, instead of Survey's); rest?: 0 to 20 rounds of scan.reconstruct_rest after the proposed steps (default 6; 0: none); second_try?: bool (default true: where the route built nothing, the scan is wrapped instead, scan.wrap_scan, `second_try` in the reply saying so; a model the route built is always the result, shown, and where it does not hold the scan as the plan asks `next` points to the closest copy; false never wraps); square?: bool (default true: a scan nothing has placed yet (no Move of it) is squared to the world first, scan.quick_align, its own step; false builds where the scan lies); want?: editable|exact|best (the kind of model: editable as second_try false; exact wraps the scan whatever the route holds and keeps the wrap unless the features hold more, the other hidden beside it; best as second_try true; default: the plan's, scan.plan {want}, else best): the automatic route in one command, as the scripted benchmark runs it: scan.find_all, scan.reconstruct, each step it proposes run into `<scan> Reconstructed` (a step whose fit verdict is worse, or that is refused, taken back), the rest rounds, then scan.verdict; one undo step. A scan in the wrong unit, or a wall or panel, builds nothing and says what to run in `next`. Run it first, then work on the verdict's places Every loss is listed whatever the verdict says (a step refused or taken back, a piece nothing built, a place the model is off by a feature's width, a tolerance too coarse to see small features). What it builds is edited by name: the base prism's depth is the parameter `thickness` (a plate) or `length`, each hole's size `hole1_diameter` (`hole1_cb_diameter`, `hole1_cb_depth`, `hole1_csk_diameter`) and so on, `_2` after a name that is taken; change one with parameters.change. → body, solid?, steps [{command, kept, verdict?, explained?, why?}], kept, rest?, verdict?, second_try? {kept: wrap|route, route, wrap?, route_body?, wrap_body?, why}, next, losses?[{code, severity (lost, degraded, note), subject, message, area?, at?}]"),
+        .params("body? (or scan?): mesh body (default: the selected or only one); clean?: bool (default true: the clean steps scan.survey names first: repair, remove floating, its tolerance, and denoise or fill holes when it names them); tolerance?: mm (set before Find All, instead of Survey's); rest?: 0 to 20 rounds of scan.reconstruct_rest after the proposed steps (default 6; 0: none); second_try?: bool (default true: where the route built nothing, the scan is wrapped instead, scan.wrap_scan, `second_try` in the reply saying so; a model the route built is always the result, shown, and where it does not hold the scan as the plan asks `next` points to the closest copy; false never wraps); square?: bool (default true: a scan nothing has placed yet (no Move of it) is squared to the world first, scan.quick_align, its own step; false builds where the scan lies); want?: editable|exact|best (the kind of model: editable as second_try false; exact wraps the scan whatever the route holds and keeps the wrap unless the features hold more, the other hidden beside it; best as second_try true; default: the plan's, scan.plan {want}, else best): the automatic route in one command, as the scripted benchmark runs it: scan.find_all, scan.reconstruct, each step it proposes run into `<scan> Reconstructed` (a step whose fit verdict is worse, or that is refused, taken back), the rest rounds, then, where the model falls short of the plan's target and the part can be stacked, Stacked Extrudes from Scan in the route's place, kept only when it builds a feature for each loop of its slices (not slabs) and holds more of the scan (`route_changed` in losses), then scan.verdict; one undo step. A scan in the wrong unit, or a wall or panel, builds nothing and says what to run in `next`. Run it first, then work on the verdict's places Every loss is listed whatever the verdict says (a step refused or taken back, a piece nothing built, a place the model is off by a feature's width, a tolerance too coarse to see small features). What it builds is edited by name: the base prism's depth is the parameter `thickness` (a plate) or `length`, each hole's size `hole1_diameter` (`hole1_cb_diameter`, `hole1_cb_depth`, `hole1_csk_diameter`) and so on, `_2` after a name that is taken; change one with parameters.change. → body, solid?, steps [{command, kept, verdict?, explained?, why?}], kept, rest?, verdict?, second_try? {kept: wrap|route, route, wrap?, route_body?, wrap_body?, why}, next, losses?[{code, severity (lost, degraded, note), subject, message, area?, at?}]"),
     CommandSpec::new("scan.extrude_it", "Extrude from Scan", crate::checked!("scan.extrude_it", fitted_extrude_it))
         .icon("extrude")
         .contract(&EXTRUDE_IT_CONTRACT)
@@ -865,8 +865,9 @@ pub(super) fn read_scan(s: &mut Session, p: &Value) -> Result<Value> {
     let largest_plane =
         reading.faces.iter().filter(|f| matches!(f.shape, solidcraft_scan::fit::Shape::Plane { .. })).map(|f| f.area).fold(0.0, f64::max);
     let planar = reading.in_shapes >= STACK_IN_SHAPES && whole > 0.0 && largest_plane >= STACK_PLANE_SHARE * whole;
+    let stack = !view.selected() && (reading.revolve.is_some() || reading.partly_turned.is_some() || planar);
     if proposals.is_empty() && built.is_none() && !view.selected() {
-        if reading.prisms.is_empty() && (reading.revolve.is_some() || reading.partly_turned.is_some() || planar) {
+        if reading.prisms.is_empty() && stack {
             proposals.push(json!({"command": "scan.stack_it", "params": {"body": body}}));
         } else {
             proposals.push(json!({"command": "scan.wrap_scan", "params": {"body": body}}));
@@ -935,6 +936,7 @@ pub(super) fn read_scan(s: &mut Session, p: &Value) -> Result<Value> {
         holes,
         repeats,
         built,
+        stack,
         proposals,
         fillets: reading.fillets.iter().map(|f| ScanEdgeRound { face: f.face, radius: f.radius, edge: at(f.edge) }).collect(),
         chamfers: reading
@@ -2174,7 +2176,7 @@ pub(super) fn revolve_it(s: &mut Session, p: &Value) -> Result<Value> {
     // scan audit of 2026-12-02).
     let mut tried: Vec<ScanWheelSpoke> = Vec::new();
     if let Some(axis) = axis.as_ref().filter(|_| wall.is_none()) {
-        let before = s.doc.clone();
+        let before = s.keep_design();
         // Every spoke's section is turned and measured against the scan, and the one the scan
         // lies closest to is kept: the first to close was taken, whatever it held (a cast rim's
         // spokes differ by a casting mark, a valve hole, a patch the scanner missed: 64.6 to
@@ -2197,8 +2199,7 @@ pub(super) fn revolve_it(s: &mut Session, p: &Value) -> Result<Value> {
                 Ok(made) => Ok((made, true)),
                 Err(e) => {
                     not_spliced.get_or_insert_with(|| e.to_string());
-                    s.doc = before.clone();
-                    s.refresh();
+                    s.put_back_design(&before);
                     section_revolved(s, &found.scan, axis, angle, &[], &operation).map(|made| (made, false))
                 }
             };
@@ -2208,17 +2209,15 @@ pub(super) fn revolve_it(s: &mut Session, p: &Value) -> Result<Value> {
                     tried.push(ScanWheelSpoke { angle: turn, refused: None, within });
                     let score = within.unwrap_or(0.0);
                     if score > best_score {
-                        (best, best_score) = (Some((s.doc.clone(), made, turn, spliced, angle)), score);
+                        (best, best_score) = (Some((s.keep_design(), made, turn, spliced, angle)), score);
                     }
                 }
                 Err(e) => tried.push(ScanWheelSpoke { angle: turn, refused: Some(e.to_string()), within: None }),
             }
-            s.doc = before.clone();
-            s.refresh();
+            s.put_back_design(&before);
         }
         if let Some((doc, made, turn, spliced, round)) = best {
-            s.doc = doc;
-            s.refresh();
+            s.put_back_design(&doc);
             sectioned = Some((made, turn, spliced.then_some(String::new()).ok_or(not_spliced.unwrap_or_default()), round));
         }
     }
@@ -2246,9 +2245,8 @@ pub(super) fn revolve_it(s: &mut Session, p: &Value) -> Result<Value> {
         if let (true, true, Some((start, between_round, between)), Some((near, far)), Some(axis)) =
             (form != SpokesForm::Turned && !web_holds, spliced.is_ok(), lofting, reach, axis.as_ref())
         {
-            let turned = s.doc.clone();
-            s.doc = start.clone();
-            s.refresh();
+            let turned = s.keep_design();
+            s.put_back_design(&start);
             let wheel = WheelRead { axis, round, seen: &seen, between_round: &between_round, between: &between, near, far, window: window.as_ref() };
             // The spokes with their roots flared into the barrel's flange, and carried straight
             // into its wall as before: each built and measured, the one the scan lies closer to
@@ -2256,16 +2254,14 @@ pub(super) fn revolve_it(s: &mut Session, p: &Value) -> Result<Value> {
             let flared = lofted_spokes(s, &found.scan, &solid, &operation, &wheel, form, true);
             let within_flared = flared.as_ref().ok().and_then(|_| super::step_fit::sample(s, &found.scan, &solid)).map(|fit| fit.within);
             let flare_refused = flared.as_ref().err().map(ToString::to_string);
-            let flared_doc = s.doc.clone();
-            s.doc = start;
-            s.refresh();
+            let flared_doc = s.keep_design();
+            s.put_back_design(&start);
             let plain = lofted_spokes(s, &found.scan, &solid, &operation, &wheel, form, false);
             let within_plain = plain.as_ref().ok().and_then(|_| super::step_fit::sample(s, &found.scan, &solid)).map(|fit| fit.within);
             let flare_kept =
                 matches!((within_flared, within_plain), (Some(f), Some(p)) if f > p) || (within_flared.is_some() && within_plain.is_none());
             let (made, within_lofted) = if flare_kept {
-                s.doc = flared_doc;
-                s.refresh();
+                s.put_back_design(&flared_doc);
                 (flared, within_flared)
             } else {
                 (plain, within_plain)
@@ -2307,8 +2303,7 @@ pub(super) fn revolve_it(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             };
             if !kept {
-                s.doc = turned;
-                s.refresh();
+                s.put_back_design(&turned);
                 fallbacks.push("spokes_not_lofted".to_owned());
             }
             built.lofted = Some(ScanWheelLofted {
@@ -2374,11 +2369,10 @@ pub(super) fn revolve_it(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let skinned = match (wall, ends) {
         (Some(wall), Some(ends)) => {
-            let before = s.doc.clone();
+            let before = s.keep_design();
             let built = skin(s, sketch, ends, wall, &solid, &operation);
             if built.is_err() {
-                s.doc = before;
-                s.refresh();
+                s.put_back_design(&before);
             }
             Some(built)
         }
@@ -2541,10 +2535,9 @@ fn openings_judged(
     let asked = opening.is_some();
     let to_cut = matches!(opening, Some(Ok(_))) && axis.is_some();
     let before = if to_cut { super::step_fit::sample(s, scan, solid) } else { None };
-    let kept = s.doc.clone();
+    let kept = s.keep_design();
     let back = move |s: &mut Session| {
-        s.doc = kept;
-        s.refresh();
+        s.put_back_design(&kept);
     };
     judged(s, scan, solid, asked, before, back, |s| openings_cut(s, opening, axis, spokes, solid))
 }
@@ -2732,15 +2725,16 @@ fn lofted_spokes(
     // 11 mm proud of the scan at every window, 2026-12-12). Where the kernel refuses the cut, the
     // hub stays as turned.
     if let Some(window) = wheel.window {
-        let before = s.doc.clone();
+        let before = s.keep_design();
         if cut_openings(s, window, axis, wheel.seen.len(), solid).is_err() {
-            s.doc = before;
-            s.refresh();
+            s.put_back_design(&before);
         }
     }
     let mut size = volume(s);
     let mut counts = Vec::new();
     let mut used: Vec<u64> = Vec::new();
+    // The spokes lofted as bodies of their own, joined to the hub together.
+    let mut apart: Vec<String> = Vec::new();
     for (index, spoke) in spokes.iter().enumerate() {
         let mut sections = Vec::new();
         for (k, section) in spoke.sections.iter().enumerate() {
@@ -2787,9 +2781,20 @@ fn lofted_spokes(
         }
         counts.push(sections.len());
         let name = if form == SpokesForm::Patterned { "Spoke".to_owned() } else { format!("Spoke {}", index + 1) };
+        used.extend(sections.iter().filter_map(|k| k.get("sketch").and_then(Value::as_u64)));
+        // Each spoke from its own sections is a body of its own, and the spokes are joined to the
+        // hub at the end in one step: joined one by one, each join cut the whole growing body
+        // again (a car rim's five spokes, twice over for the two root forms: 43 joins, 149 s of
+        // its 416, 2026-12-13). The spokes do not meet one another, only the hub.
+        if form == SpokesForm::Each {
+            let body = super::mesh::free_body_name(s, &format!("{solid} {name}"));
+            run(s, "solid.loft", json!({"sections": sections, "operation": "new", "body_name": body, "name": name}))
+                .map_err(|e| bad(cmd, format!("spoke {}, lofted: {e}", index + 1)))?;
+            apart.push(body);
+            continue;
+        }
         let loft = run(s, "solid.loft", json!({"sections": sections, "operation": "join", "targets": [solid], "name": name}))
             .map_err(|e| bad(cmd, format!("spoke {}, lofted onto the hub: {e}", index + 1)))?;
-        used.extend(sections.iter().filter_map(|k| k.get("sketch").and_then(Value::as_u64)));
         size = grown(s, size, "a lofted spoke")?;
         if form == SpokesForm::Patterned {
             let name = loft.get("name").and_then(Value::as_str).unwrap_or("Spoke").to_owned();
@@ -2797,6 +2802,11 @@ fn lofted_spokes(
                 .map_err(|e| bad(cmd, format!("the lofted spoke, patterned: {e}")))?;
             size = grown(s, size, "the pattern of the lofted spoke")?;
         }
+    }
+    if !apart.is_empty() {
+        run(s, "solid.combine", json!({"target": solid, "tools": apart, "operation": "join", "name": "Spokes"}))
+            .map_err(|e| bad(cmd, format!("the lofted spokes, joined to the hub: {e}")))?;
+        size = grown(s, size, "the lofted spokes")?;
     }
     turned(s, "barrel", "Barrel", join)?;
     grown(s, size, "the barrel turned onto the spokes' ends")?;
@@ -2884,16 +2894,14 @@ fn skin(s: &mut Session, sketch: u64, ends: [Vec2; 2], wall: f64, solid: &str, o
         let bbox = solidcraft_kernel::measure(&body.body).map_err(|e| EngineError::Other(e.to_string()))?.bbox;
         Ok(((bbox.max - bbox.min).len(), made))
     };
-    let before = s.doc.clone();
+    let before = s.keep_design();
     let (one, made) = across(s, wall)?;
-    let kept = s.doc.clone();
-    s.doc = before;
-    s.refresh();
+    let kept = s.keep_design();
+    s.put_back_design(&before);
     match across(s, -wall) {
         Ok((other, made)) if other < one => Ok(made),
         _ => {
-            s.doc = kept;
-            s.refresh();
+            s.put_back_design(&kept);
             Ok(made)
         }
     }
@@ -2916,12 +2924,11 @@ struct Window {
 /// the axis is cut straight through.
 fn cut_openings(s: &mut Session, window: &Window, axis: &solidcraft_scan::reconstruct::Axis, count: usize, solid: &str) -> Result<(usize, bool)> {
     if let Some(wall) = &window.wall {
-        let before = s.doc.clone();
+        let before = s.keep_design();
         if let Ok(n) = loft_openings(s, wall, &window.opening, axis, count, solid) {
             return Ok((n, true));
         }
-        s.doc = before;
-        s.refresh();
+        s.put_back_design(&before);
     }
     straight_openings(s, &window.opening, axis, count, solid).map(|n| (n, false))
 }

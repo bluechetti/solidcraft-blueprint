@@ -63,10 +63,6 @@ fn patch_face(net: &[cad_values::Vec3; 16]) -> solidcraft_kernel::FaceSpec {
 
 /// Most patches allowed, and the fewest a cap may ask for.
 const MOST_PATCHES: u64 = 60_000;
-/// A wrap of this many patches or more says how long its parts' background check takes, and
-/// [`CHECK_SECONDS_A_PATCH`] how long a patch takes (58,770 patches: 46 s, on an M-series laptop).
-const BACKGROUND_CHECK_NOTE: usize = 10_000;
-const CHECK_SECONDS_A_PATCH: f64 = 0.0008;
 const FEWEST_PATCHES: u64 = 300;
 
 fn wrap_scan(s: &mut Session, p: &Value) -> Result<Value> {
@@ -239,6 +235,7 @@ fn wrap_scan(s: &mut Session, p: &Value) -> Result<Value> {
     // show. Checked on the plan the view draws (display tolerance, as an import's parts are
     // checked), not on a standard export mesh: on a large scan's wrap (26,000 patches, 4 m) that
     // mesh took 1,450 s and 27 GB to say only that the wrap can be drawn.
+    let _span_mesh = solidcraft_profile::span("scan", "wrap cmd: after sew");
     let unmeshed = match sewn.mesh_plan(&solidcraft_kernel::display_tolerance(sewn.size())) {
         Ok(plan) => solidcraft_kernel::api::DisplayPlan::faces_with_triangles(&plan, sewn.face_count()).iter().filter(|h| !**h).count(),
         Err(e) => {
@@ -259,10 +256,6 @@ fn wrap_scan(s: &mut Session, p: &Value) -> Result<Value> {
             ),
         ));
     }
-    // The kernel's full check of the body kept, said in the reply: a wrap was kept on its patches
-    // sewing and drawing alone, and nothing said whether it is a valid body. Whether patches pass
-    // through each other is not checked by anything, and is said as unknown.
-    let checks = checks_of(&sewn);
     let step = solidcraft_kernel::step_export(&[&sewn], "SolidCraft").map_err(|e| bad(cmd, format!("the sewn patches could not be kept: {e}")))?;
     // A scan has one wrap: wrapped again (more patches, another tolerance), the new wrap takes
     // the earlier one's place, in its feature and under its name, so what was built on it
@@ -291,6 +284,24 @@ fn wrap_scan(s: &mut Session, p: &Value) -> Result<Value> {
             let kind = solidcraft_doc::FeatureKind::ScanSurface { file: "wrap".into(), step: step.into(), recipe: None };
             (super::super::features::add_feature(s, &json!({ "body_name": name, "name": "Auto Surface" }), kind)?, name)
         }
+    };
+    // The kernel's full check of the body kept, said in the reply: a wrap was kept on its patches
+    // sewing and drawing alone, and nothing said whether it is a valid body. The body kept is the
+    // one the design reads back from the wrap's STEP, healed where its check fails, which the
+    // import checks anyway: that check is waited for and said, not another of the sewn patches.
+    // Whether patches pass through each other is not checked by anything, and is said as unknown.
+    // Run inside another command (Scan to CAD's wrap step), which reads no checks, the import's
+    // check of the body kept is left to run in the background, as an import's does, beside the
+    // work after it: waited for here, it held Scan to CAD a minute on a car door (its check,
+    // heal and keep).
+    let checks = if crate::frames::depth() > 1 {
+        ScanWrapScanChecks {
+            validity: "unknown".to_owned(),
+            validity_detail: Some("the import checks the body kept in the background".to_owned()),
+            self_intersection: "unknown".to_owned(),
+        }
+    } else {
+        checks_of_kept(s, &name).unwrap_or_else(|| checks_of(&sewn))
     };
     let solid = s.model.state().body(&name).is_some_and(|b| b.is_closed());
     let short = !w.coarse.met;
@@ -329,15 +340,6 @@ fn wrap_scan(s: &mut Session, p: &Value) -> Result<Value> {
         notes.push(format!(
             "the body does not pass the kernel's validity check ({}): later features on it may be refused",
             checks.validity_detail.as_deref().unwrap_or("no reason given")
-        ));
-    }
-    // A large wrap's parts are checked on in the background, as an imported file's are (about
-    // 0.8 ms a patch: 46 s for 58,770), and a save while that runs keeps no model, so the design
-    // reads the wrap again on every open (38 s for that one, 1.6 s with the model kept).
-    if patch_count >= BACKGROUND_CHECK_NOTE {
-        notes.push(format!(
-            "its {patch_count} patches are checked in the background for about {:.0} s more: save after that, or the design reads them again each time it opens",
-            (patch_count as f64 * CHECK_SECONDS_A_PATCH).ceil()
         ));
     }
     let warning = (!notes.is_empty()).then(|| notes.join("; "));
@@ -398,9 +400,27 @@ fn wrap_scan(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// The kernel's full validity check of a wrap's sewn body, as the reply gives it. Faces passing
+/// [`checks_of`] the body the design keeps as the wrap `name`: its import's check waited for and
+/// what it healed taken into the model first, so the kernel's check of that body is the
+/// import's own (`after heal` said when the import healed it). `None` when the design holds no
+/// such wrap.
+fn checks_of_kept(s: &mut Session, name: &str) -> Option<ScanWrapScanChecks> {
+    let wrap = |f: &&solidcraft_doc::Feature| matches!(&f.kind, solidcraft_doc::FeatureKind::ScanSurface { file, .. } if file == "wrap");
+    let feature = s.doc.features.iter().filter(wrap).find(|f| !f.suppressed && f.body_names.iter().any(|n| n == name))?.id;
+    let found = s.model.result(feature).and_then(|r| r.import_report.clone()).and_then(|report| report.checks.wait());
+    s.settle_import_checks();
+    let kept = s.model.state().body(name)?.body.clone();
+    let mut checks = checks_of(&kept);
+    if found.is_some_and(|issues| issues.iter().any(|i| i.kind == solidcraft_doc::kernel::IssueKind::Repaired)) {
+        checks.validity_detail = Some(checks.validity_detail.map_or_else(|| "after heal".to_owned(), |why| format!("after heal: {why}")));
+    }
+    Some(checks)
+}
+
+/// The kernel's full validity check of a wrap's body, as the reply gives it. Faces passing
 /// through each other are checked by nothing yet: `unknown`.
 fn checks_of(sewn: &solidcraft_kernel::Body) -> ScanWrapScanChecks {
+    let _span = solidcraft_profile::span("scan", "wrap cmd: checks_of");
     use solidcraft_kernel::SmlibCheck;
     let validity = solidcraft_kernel::validity(sewn);
     let (state, detail) = match (&validity.record, &validity.smlib) {

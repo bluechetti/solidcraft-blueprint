@@ -180,7 +180,7 @@ mod tests {
             "scan.edit_surface",
             "scan.section_sketch",
             "scan.curve_on_scan",
-            "scan.flat_template",
+            "sketch.create",
             "scan.deviation",
             "scan.verdict",
             "scan.align_to_model",
@@ -289,6 +289,7 @@ mod tests {
             "scan.known_size",
             "scan.thread_it",
             "scan.bolt_pattern",
+            "scan.mating",
             "scan.cut_back_it",
         ];
         for c in specs.iter().filter(|c| c.id.starts_with("scan.")) {
@@ -298,6 +299,121 @@ mod tests {
             }
             assert_eq!(c.planned, Some("8615"), "{}", c.id);
             assert!(h.app.run(c.id, json!({})).is_err(), "{} refuses until it is built", c.id);
+        }
+    }
+
+    /// Each tool is listed once (controls audit 2026-12-10, step 5, the user's choice): the ways
+    /// the Align chooser offers are reached from it and from command search, not from the ALIGN
+    /// drop-down too.
+    #[test]
+    fn the_align_drop_down_leaves_the_ways_align_offers_to_it() {
+        let specs = solidcraft_engine::command_specs();
+        let app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let listed = crate::workspace::layout("SCAN", "ALIGN", &specs).map(|(c, _)| c.iter().map(|c| c.id).collect::<Vec<_>>());
+        assert_eq!(
+            listed.unwrap_or_default(),
+            [
+                "scan.align_datum",
+                "scan.align_scans",
+                "scan.stand_on_base",
+                "scan.combine",
+                "scan.symmetry",
+                "scan.square_to_symmetry",
+                "scan.rest_on_grid",
+                "scan.center"
+            ]
+        );
+        for (_, id) in solidcraft_engine::cmd::scan::align::ALIGN_METHODS {
+            let label = solidcraft_engine::find_command(id).map_or("", |c| c.label);
+            assert!(crate::shortcut_box::search(&app, label).iter().any(|row| row.0 == id), "search still finds {id} as {label:?}");
+        }
+    }
+
+    /// The van tools are not every scan's work (controls audit 2026-12-10, step 5, the user's
+    /// choice): New Sketch takes Flat Template's button, Flat Template is in the SKETCH drop-down,
+    /// and Furring Strips is on no ribbon, found by command search as Furring Proposals is.
+    #[test]
+    fn the_van_tools_leave_the_scan_sketch_buttons() {
+        let specs = solidcraft_engine::command_specs();
+        let app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let Some((sketch, promoted)) = crate::workspace::layout("SCAN", "SKETCH", &specs) else { panic!("the SKETCH panel") };
+        let ids: Vec<&str> = sketch.iter().map(|c| c.id).collect();
+        assert_eq!(ids[..promoted], ["scan.section_sketch", "scan.curve_on_scan", "sketch.create"]);
+        assert!(ids[promoted..].contains(&"scan.flat_template"), "Flat Template in the drop-down: {ids:?}");
+        let furring = solidcraft_engine::find_command("scan.furring").expect("the command stays");
+        assert_eq!(crate::workspace::destination(furring), None, "on no ribbon");
+        for panel in crate::workspace::panels("SCAN") {
+            let listed = crate::workspace::layout("SCAN", panel, &specs).map(|(c, _)| c.iter().any(|c| c.id == "scan.furring"));
+            assert_ne!(listed, Some(true), "Furring Strips off the Scan tab's {panel}");
+        }
+        assert!(crate::shortcut_box::search(&app, "Furring Strips").iter().any(|row| row.0 == "scan.furring"), "search still finds it");
+    }
+
+    /// The ribbon says each of these tools' own name, not a second short one (the user's choice,
+    /// 2026-12-14): Section to Sketch was Cut to Sketch on its button, Reconstruct Rebuild, Align to
+    /// Model Align to CAD, Square to Symmetry Square Up and Flat Template Template. In every
+    /// language the button reads the command's own translated label, whole (two lines at most),
+    /// but for a word wider than the button, which the ribbon shortens as it does any such label
+    /// (German Rekonstruieren, Polish Rekonstrukcja, Catalan Reconstrueix and Czech Rekonstrukce,
+    /// translated in v0.63.0 and v0.64.0) and the German "An Symmetrie ausrichten".
+    #[test]
+    fn the_scan_tabs_buttons_say_the_tools_own_names() {
+        let app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let names = [
+            ("scan.section_sketch", "Section to Sketch"),
+            ("scan.reconstruct", "Reconstruct"),
+            ("scan.align_to_model", "Align to Model"),
+            ("scan.square_to_symmetry", "Square to Symmetry"),
+            ("scan.flat_template", "Flat Template"),
+        ];
+        let ctx = crate::fonts::test_context();
+        let mut cut = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter().clone();
+            for (id, name) in names {
+                let Some(c) = solidcraft_engine::find_command(id) else { panic!("{id}") };
+                assert!(crate::workspace::FULL_NAMES_ON_RIBBON.contains(&id), "{id}");
+                assert_eq!(crate::toolbar::persistent_button_name(&app, c), name, "{id}'s button");
+                for catalog in crate::i18n::LOCALES {
+                    let locale = solidcraft_ui_text::Locale::for_language(catalog.id);
+                    let label = locale.command(id, crate::toolbar::button_label(c, c.label));
+                    assert_eq!(label, locale.command(id, c.label), "{id} in {}", catalog.id);
+                    let width = crate::ribbon::button_width(&painter, label) - crate::ribbon::BUTTON_LABEL_PADDING;
+                    let lines = crate::ribbon::button_lines(&painter, label, width);
+                    let known = [
+                        ("scan.reconstruct", "ca"),
+                        ("scan.reconstruct", "cs"),
+                        ("scan.reconstruct", "de"),
+                        ("scan.reconstruct", "pl"),
+                        ("scan.square_to_symmetry", "de"),
+                    ];
+                    if (lines.len() > 2 || lines.iter().any(|l| l.contains('…'))) && !known.contains(&(id, catalog.id)) {
+                        cut.push(format!("{id} in {}: {lines:?}", catalog.id));
+                    }
+                }
+            }
+        });
+        output.textures_delta.clear();
+        assert!(cut.is_empty(), "labels cut short: {cut:#?}");
+    }
+
+    /// Tools for other work stay on their home tabs, not the Scan tab (controls audit 2026-12-10,
+    /// step 5, the user's choice): Convert Mesh (Surface), Fit Curves to Mesh Section (Sketch) and
+    /// Compare Bodies (Inspect). Command search still finds each.
+    #[test]
+    fn fit_curves_convert_mesh_and_compare_stay_on_their_home_tabs() {
+        let specs = solidcraft_engine::command_specs();
+        let app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        for (id, home) in [("mesh.convert", "SURFACE"), ("sketch.fit_curves_to_section", "SKETCH"), ("inspect.compare", "INSPECT")] {
+            for panel in crate::workspace::panels("SCAN") {
+                let listed = crate::workspace::layout("SCAN", panel, &specs).map(|(c, _)| c.iter().any(|c| c.id == id));
+                assert_ne!(listed, Some(true), "{id} off the Scan tab's {panel}");
+            }
+            let Some(c) = solidcraft_engine::find_command(id) else { panic!("{id} stays a command") };
+            let (tab, panel) = crate::workspace::destination(c).unwrap_or_default();
+            assert_eq!(tab, home, "{id}'s home");
+            assert!(crate::workspace::layout(tab, panel, &specs).is_some_and(|(cmds, _)| cmds.iter().any(|x| x.id == id)), "{id} on {tab}/{panel}");
+            assert!(crate::shortcut_box::search(&app, c.label).iter().any(|row| row.0 == id), "search still finds {id}");
         }
     }
 

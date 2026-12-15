@@ -248,7 +248,7 @@ fn dimension_at_once(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, sizes:
     let mut of_size: Vec<usize> = Vec::new();
     for (i, k) in sizes.iter().enumerate() {
         let Some(v) = k.value() else { continue };
-        let (unit, e) = if k.is_angle() { ("deg".into(), format!("{} deg", (v.to_degrees() * 1e6).round() / 1e6)) } else { doc.design_length(v) };
+        let (unit, e) = if k.is_angle() { ("deg".into(), format!("{} deg", (v.to_degrees() * 1e6).round() / 1e6)) } else { doc.measured_length(v) };
         let Ok(pn) = doc.new_model_param(&e, &unit) else {
             *sk = saved;
             forget(doc, &made);
@@ -713,6 +713,10 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return Ok((driven, None));
         }
+        // A point that crossed the edge of a circle while its dimension only measured stays where
+        // it is once the dimension drives.
+        let mut kind = c.kind.clone();
+        solidcraft_sketch::settle_point_side(sk, &mut kind);
         let slot = sk.constraints.iter_mut().find(|c| c.id == cid).ok_or_else(|| bad(cmd, "constraint"))?;
         if driven {
             let old_param = slot.param.take();
@@ -743,6 +747,7 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
             if c.kind.is_angle() { ("deg".into(), format!("{} deg", (v.to_degrees() * 1e6).round() / 1e6)) } else { doc.design_length(v) };
         let old_driven = slot.driven_param.take();
         slot.driven = false;
+        slot.kind = kind;
         slot.param = Some(match old_driven {
             Some(old_name) => {
                 doc.params.push(solidcraft_doc::Param { name: old_name.clone(), expr: e, unit, comment: String::new(), model: true });

@@ -397,6 +397,28 @@ A file in which SolidCraft saves one design, with the `.sc` extension (`.solidcr
 - **For translators:** "file" is only for what is on disk: opening, saving, importing and
   exporting.
 
+### detail (of a scan surface)
+
+How many control points a surface fitted to a scan has each way, which sets how closely it can
+follow the scan.
+
+More detail follows the scan more closely and smooths less. Every scan fitter sets it in one
+Detail row: New Free Form as a count, Fit Surface and Fit Patches as Automatic (as many as the
+scan tolerance asks) or a count set, Wrap Surface as Low, Medium or Fine.
+
+The counts reach different heights: New Free Form's 4 to 12, as its faces are shaped by hand
+and joined into a network, where fewer points keep each face easy to drag; Fit Surface's and Fit
+Patches' 4 to 30, as they fit a region at once. More detail on a Free Form comes from more faces
+or Increase Resolution in Edit Surface, not a higher count.
+
+- **In SolidCraft:** the Detail row of New Free Form, Wrap Surface, Fit Surface and Fit Patches;
+  `count` of `scan.free_form`, `controls` of `scan.fit_surface` and `scan.fit_patches`, `details`
+  of `scan.wrap_surface`.
+- **Don't use:** points, details, control points (as the row's name).
+- **Elsewhere:** surface resolution, control point count, span count.
+- **For translators:** not a detail view of a drawing, nor a level of detail of the display.
+
+
 ### deviation
 
 How far each point of a scan is from a surface or body it is compared with, shown as colour.
@@ -524,6 +546,23 @@ A connection made by alternating rectangular projections on two parts.
 - **Elsewhere:** box joint, finger joint.
 - **For translators:** a woodworking connection, not an anatomical joint.
 
+### fit within
+
+How far what a scan or mesh tool makes (a curve, a sketch, faces) may stray from what it follows,
+set in that tool alone.
+
+Each tool that has one keeps its own: it is not the *scan tolerance*, which every tool that checks
+a result against the scan shares.
+
+- **In SolidCraft:** the Fit within row of Section to Sketch and Sections Along Curve
+  (`tolerance` of `scan.section_sketch`), Curve on Scan (`tolerance` of `scan.curve_on_scan`),
+  Curve from Selection Edge and Convert Mesh (`tolerance` of `mesh.convert`), Reduce Mesh's To a
+  distance (`within` of `scan.reduce`, which starts from a quarter of the scan tolerance).
+- **Don't use:** tolerance, within (for this value).
+- **Elsewhere:** fitting tolerance, chord tolerance, curve tolerance.
+- **For translators:** a distance one tool keeps to; translate apart from *scan tolerance*.
+
+
 ### flexible occurrence
 
 An occurrence of a linked subassembly that has the joints of the linked design, so that its components move.
@@ -599,6 +638,22 @@ features are computed.
 - **Elsewhere:** folder, group.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
+
+### Grow from Edge
+
+A mode of the Edit Surface dialog in which dragging a point on an *open edge* of a *Free Form*
+pulls a new face out of that edge, to where the pointer is let go.
+
+With it off, the same drag moves the point. It replaces the Alt-drag of earlier versions, as Alt
+takes points off the choice in the other scan tools.
+
+- **In SolidCraft:** the Grow from Edge button in the Edit Surface dialog (shown on points on the
+  surface when the Free Form has an open edge); it makes the face as `scan.add_face` does (`edge`,
+  `far`).
+- **Don't use:** extrude edge, Alt-drag (for this action).
+- **Elsewhere:** extend face, add patch, pull edge.
+- **For translators:** a mode that adds a face at an edge; not growing a region over the scan
+  (the Area row's Grow in the scan tools).
 
 ### interleaved grooves
 
@@ -1082,6 +1137,22 @@ dependents that were suppressed separately there in the same session.
 - **Elsewhere:** keep suppression state.
 - **For translators:** not Undo and not opening a saved version of a design.
 
+### revision tag
+
+A small triangle on a drawing sheet, placed at or near a change, that shows the revision the change
+belongs to.
+
+A tag is bound to one row of the drawing's revision table and shows that row's revision, unless
+text is typed over it. It sits on the sheet in paper millimetres. A tag whose row is deleted keeps
+showing the text it showed: the row's revision, or the text typed over it.
+
+- **In SolidCraft:** Revision Tag on the Review tab (`drawing.revision.tag.add.planned`),
+  `drawing.revision.tag.add`, `drawing.revision.tag.edit`, `drawing.revision.tag.delete`, and the
+  drawing's `revisions.tags` records.
+- **Don't use:** revision symbol, revision flag, delta (for this drawing annotation).
+- **Elsewhere:** revision triangle, revision balloon.
+- **For translators:** not a version of the design and not a label in the Browser.
+
 ### rigid occurrence
 
 An occurrence of a linked subassembly that moves as one body and shows the saved pose.
@@ -1136,12 +1207,29 @@ Merge Surfaces and Fit Patches, and edited by Edit Surface. Compare *Free Form*.
 - **Elsewhere:** NURBS surface fitted to a mesh, surface from scan.
 - **For translators:** a surface made from a scan, not the surface of a scan.
 
+### scan tolerance
+
+How far off a scan's surface still counts as on it, kept in the design for each scan.
+
+It is set once for a scan and every tool that checks a result against the scan reads it: New Free
+Form, Edit Surface, Fit Surface, Fit Patches, Fit Shape, Flat Template, the clean tools, Deviation
+and Model vs Scan Check. A tool changes it for the scan only with Keep for this scan ticked. With
+the preference *A scan's noise sets its tolerance*, a scan with none kept starts from three times
+its noise. Compare *fit within*.
+
+- **In SolidCraft:** `scan.tolerance`; the design file's `scan_tolerances`; the Scan tolerance
+  row.
+- **Don't use:** tolerance (for any other value of a scan tool), accuracy.
+- **Elsewhere:** scan accuracy, deviation tolerance, inspection tolerance.
+- **For translators:** the scan's own value; not a dimension's tolerance and not *fit within*.
+
+
 ### section
 
 The outline where a plane cuts a scan or a body, shown as a line or sketched as lines and arcs
 fitted to the cut.
 
-- **In SolidCraft:** `scan.section_sketch` (Cut to Sketch in SCAN › SKETCH), `inspect.section`
+- **In SolidCraft:** `scan.section_sketch` (Section to Sketch in SCAN › SKETCH), `inspect.section`
   (Section in the CHECK panel: a view of the cut, not a sketch).
 - **Don't use:** slice (for the cut), cross-section, profile.
 - **Elsewhere:** cross-section, slice, section to sketch.
@@ -1444,6 +1532,22 @@ The default. It mixes freely with a *Linked design*: a `.sc` may link part and a
 - **Don't use:** hybrid design, single-file mode.
 - **Elsewhere:** multi-body part file.
 - **For translators:** one file holds all of the design.
+
+### unroll (a scan region)
+
+To lay a curved region of a scan flat in a sketch, keeping its lengths and angles as well as they
+can be kept.
+
+Unroll sketches the region's outline in a sketch named `Unrolled Pattern`, and Roll onto Scan
+carries what is drawn on that pattern back onto the scan. It is not sheet metal's flat pattern,
+a sheet metal part laid flat by its bends.
+
+- **In SolidCraft:** `scan.flatten` (Unroll; labelled Flatten before 2026-12),
+  `scan.roll_onto_scan`; the design file's `scan_flat_patterns`. Pattern sketches made before 2026-12 are named
+  `Flat Pattern`, and still roll.
+- **Don't use:** flatten, flat pattern (for a scan region).
+- **Elsewhere:** flatten mesh, unwrap, develop a surface.
+- **For translators:** to unroll as a curved sheet is unrolled, not to undo or roll back.
 
 ### view angles
 

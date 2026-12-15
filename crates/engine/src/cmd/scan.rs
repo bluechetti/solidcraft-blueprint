@@ -150,7 +150,6 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ScanPlaceResult>)
         .params("body?: mesh body (default: the selected mesh body, else the design's only one): sideways until the middle of its box is over the origin, its height kept → body, moved, feature (the Move)"),
     CommandSpec::new("scan.quick_align", "Align to Own Axes", crate::checked!("scan.quick_align", quick_align))
-        .at("SCAN", "ALIGN")
         .icon("axis")
         .contract(&QUICK_ALIGN_CONTRACT)
         .output(output_schema_for::<ScanPlaceResult>)
@@ -172,7 +171,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("scan_mirror_fill")
         .contract(&COMPLETE_CONTRACT)
         .output(output_schema_for::<ScanCompleteResult>)
-        .params("body?: mesh body (default: the selected mesh body, else the design's only one); plane?: {point, normal: [x,y,z]} to reflect in (default: found near guide, else the best found; a one-sided scan is not refused for matching little, but `warning` says so); guide?: {from, to, toward?}; reach?: length a reflected triangle must lie from the scan to count as missing (default 1.5 typical edges or 3 × the plane's mismatch): the reflected triangles where the scan has nothing, as an amber mesh body `<scan> Mirror Fill` beside it (one undo step); a scan missing nothing is refused → body, fill, mirror, pieces, triangles, area, joined, reach, warning?, feature"),
+        .params("body?: mesh body (default: the selected mesh body, else the design's only one); plane?: {point, normal: [x,y,z]} to reflect in (default: found near guide, else the best found; a one-sided scan is not refused for matching little, but `warning` says so); guide?: {from, to, toward?}; reach?: length a reflected triangle must lie from the scan to count as missing (default 1.5 typical edges or 3 × the plane's mismatch): the reflected triangles where the scan has nothing, added to the scan as a Mirror Fill step after it (one undo step); a scan missing nothing is refused → body, fill, mirror, pieces, triangles, area, joined, reach, warning?, feature"),
     CommandSpec::new("scan.fit_together", "Fit Together", crate::checked!("scan.fit_together", together::fit_together))
         .at("SCAN", "RECONSTRUCT")
         .icon("c_parallel")
@@ -909,39 +908,42 @@ fn complete_by_mirroring(s: &mut Session, p: &Value) -> Result<Value> {
     guide(p, cmd)?;
     plane_param(p, cmd)?;
     let mesh = mesh(s, p, cmd)?;
-    let scan = mesh.scan();
     let reach = match crate::params::expr(p, "reach") {
         Some(_) => Some(length(s, p, "reach", 1.0, cmd)?),
         None => None,
     };
     // A scan seen from one side matches little of itself: the plane is used however little.
     let plane = chosen_mirror(s, &mesh, p, cmd, false, true, None)?;
-    let fill = solidcraft_scan::mirror_fill::complete(&scan, &plane, reach)
-        .ok_or_else(|| bad(cmd, "nothing is missing: every reflected triangle lands on the scan (a smaller reach finds smaller gaps)"))?;
-    let taken: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
-    let name = std::iter::once(format!("{} Mirror Fill", mesh.body))
-        .chain((2..).map(|i| format!("{} Mirror Fill {i}", mesh.body)))
-        .find(|n| !taken.contains(n))
-        .unwrap_or_else(|| "Mirror Fill".into());
-    let data = solidcraft_doc::MeshData {
-        name: name.clone(),
-        positions: fill.positions.iter().flat_map(|q| [q.x, q.y, q.z]).collect::<Vec<f64>>().into(),
-        triangles: fill.triangles.iter().flatten().copied().collect::<Vec<u32>>().into(),
-        corner_normals: Default::default(),
-        color: Some(FILL_COLOR),
-        fan_diagonals: Default::default(),
+    let body = mesh.body.clone();
+    // The plane as the step keeps it: in the scan's own frame (the step is made again on the scan
+    // in its component, wherever the component is placed).
+    let back = scan_frame(s, &body).and_then(|w| solidcraft_doc::mat_inverse(&w));
+    let point = back.as_ref().map_or(plane.point, |m| solidcraft_doc::apply_point(m, plane.point));
+    let normal = back
+        .as_ref()
+        .map_or(plane.normal, |m| solidcraft_doc::apply_vector(m, plane.normal))
+        .normalized()
+        .ok_or_else(|| bad(cmd, "the plane has no direction"))?;
+    // Added to the scan itself, a step of its own after it (controls audit 2026-12-10, problem
+    // 5: a body of its own beside the scan made two scans, and every later scan tool refused).
+    let step = solidcraft_doc::scan_clean::CleanStep::MirrorFill { point: [point.x, point.y, point.z], normal: [normal.x, normal.y, normal.z], reach };
+    let done = clean::apply(s, &json!({}), &body, step, cmd)?;
+    if let Some(why) = done.nothing {
+        return Err(bad(cmd, why));
+    }
+    let solidcraft_doc::scan_clean::Report::MirrorFill { pieces, added_triangles, area, joined, reach } = done.report else {
+        return Err(bad(cmd, "the step did something else"));
     };
-    let kind = solidcraft_doc::FeatureKind::MeshImport { file: format!("{} (mirror fill)", mesh.body), meshes: vec![data] };
-    let feature = super::features::add_feature(s, &json!({ "body_name": name, "name": "Complete by Mirroring" }), kind)?;
+    let feature = done.added.ok_or_else(|| bad(cmd, "the step was not added"))?;
     let reply = ScanCompleteResult {
-        body: mesh.body,
-        fill: name,
+        body: body.clone(),
+        fill: body,
         mirror: mirror_reply(&plane, true),
-        pieces: fill.pieces,
-        triangles: fill.triangles.len(),
-        area: fill.area,
-        joined: fill.joined,
-        reach: fill.reach,
+        pieces,
+        triangles: added_triangles,
+        area,
+        joined,
+        reach,
         warning: (!plane.is_whole()).then(|| unlike(&plane)),
         feature,
         param_warnings: Vec::new(),
@@ -1455,9 +1457,14 @@ fn read_deviation(s: &mut Session, p: &Value, clearance: bool) -> Result<Value> 
                 .collect();
             selected.sort_unstable();
             selected.dedup();
+            // With several and none selected, what Reconstruct and Scan to CAD built on this scan:
+            // fitted faces beside it are what it was built from, not another model (controls
+            // audit 2026-12-10, problem 8: the Verdict refused after any Fit).
+            let built = reconstruct::built_name(&mesh.body);
             match (selected.as_slice(), models.as_slice()) {
                 ([one], _) | ([], [one]) => (*one).to_owned(),
                 ([], []) => return Err(bad(cmd, "the design has no model to measure the scan against: build one, or insert the model's mesh")),
+                ([], several) if several.contains(&built.as_str()) => built,
                 _ => return Err(bad(cmd, "select the model (a solid, surface or mesh body) to measure the scan against")),
             }
         }
@@ -1504,13 +1511,17 @@ fn read_deviation(s: &mut Session, p: &Value, clearance: bool) -> Result<Value> 
     // missing, made up or of another shape does, however wide the colour scale's limit is.
     let far = (FAR_TOLERANCES * tolerance).min(limit);
     // Why it is off, face by face of the model: against a solid or surface, whose faces have shapes.
-    let mut form = (crate::params::bool_(p, "form") == Some(true) && !model.body.is_mesh())
-        .then(|| form::read(&model.body, &mesh.positions, &mesh.triangles, &d.values, &nearest_faces, tolerance, far));
+    let (mut form, tilts) = match (crate::params::bool_(p, "form") == Some(true) && !model.body.is_mesh())
+        .then(|| form::read(&model.body, &mesh.positions, &mesh.triangles, &d.values, &nearest_faces, tolerance, far))
+    {
+        Some((form, tilts)) => (Some(form), tilts),
+        None => (None, Vec::new()),
+    };
     drop(nearest_faces);
     // And the other way round, by the features that made the model's faces.
     if let (Some(form), Some(scan)) = (form.as_mut(), shown_mesh(s, &mesh.body)) {
         let feature_name = |id: u64| s.doc.features.iter().find(|f| f.id == id).map(|f| f.name.clone());
-        form.model = Some(form::model_side(model, &feature_name, &surface, &scan, tolerance, far, 4.0 * limit));
+        form.model = Some(form::model_side(model, &feature_name, &surface, &scan, tolerance, far, 4.0 * limit, &tilts));
     }
     // The other way round: the model's surface against the scan, which alone shows material the
     // scan does not have.
@@ -2698,6 +2709,9 @@ pub mod furring;
 
 #[path = "scan_made_from.rs"]
 pub mod made_from;
+
+#[path = "scan_mating.rs"]
+pub mod mating;
 
 #[path = "scan_mesh.rs"]
 pub mod mesh;
