@@ -269,7 +269,9 @@ impl PcbApp {
         let update = self.update_version_owned();
         let preferences_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_PREFERENCES);
         let assistant_shortcut = self.keymap.display_or_empty(crate::keymap::ASSISTANT_TOGGLE);
-        // BluePrint: embedded, the host shows its own bar (`embedded`).
+        let draw_views = self.view_controls();
+        let mut strip = None;
+        // BluePrint: embedded, the host shows its own bar (`embedded`); the view strip goes with it.
         if !self.embedded {
             shell::app_bar(
                 ui,
@@ -280,9 +282,12 @@ impl PcbApp {
                 |ui| {
                     menu::file(ui, |ui| self.file_menu(ui));
                 },
-                |_| {},
+                |ui| strip = draw_views(ui),
                 |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
             );
+        }
+        if let Some(action) = strip {
+            self.strip_action(ui.ctx(), action);
         }
         if home {
             self.show_home();
