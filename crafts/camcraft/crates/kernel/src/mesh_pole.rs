@@ -25,7 +25,8 @@ const SAME_POINT_MM: f64 = 1e-9;
 fn at(s: &EvalSurface, q: [f64; 2]) -> Option<([f64; 3], f64, f64)> {
     let (p, du, dv) = s.derivs(q[0], q[1])?;
     let p = [p.x, p.y, p.z];
-    let length = |d: solidcore::Vec3| (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
+    // BluePrint port (SolidCraft v0.64): the surface's derivatives are the record's Vec3.
+    let length = |d: solidcore_record::Vec3| (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
     p.iter().all(|c| c.is_finite()).then_some((p, length(du), length(dv)))
 }
 

@@ -225,7 +225,9 @@ pub fn project_sample(
     tp: P3,
     hint: Option<[f64; 2]>,
 ) -> Option<([f64; 2], f64)> {
-    let p = Vec3::new(tp[0], tp[1], tp[2]);
+    // BluePrint port (SolidCraft v0.64): the evaluator's projection takes the record's Vec3, no
+    // longer the kernel's (`solidcore::Vec3`).
+    let p: solidcore_record::Vec3 = Vec3::new(tp[0], tp[1], tp[2]).into();
     let mut best = hint.and_then(|h| {
         let (q, _, _) = s.derivs(h[0], h[1])?;
         let d = norm(sub([q.x, q.y, q.z], tp));
